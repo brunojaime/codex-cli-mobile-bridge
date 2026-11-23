@@ -491,6 +491,17 @@ class MessageService:
     def list_stored_jobs(self) -> list[Job]:
         return self._repository.list_jobs()
 
+    def workspace_has_activity(
+        self,
+        workspace_path: str,
+        *,
+        exclude_session_id: str | None = None,
+    ) -> bool:
+        return self._repository.workspace_has_activity(
+            workspace_path,
+            exclude_session_id=exclude_session_id,
+        )
+
     def list_summary_jobs(self) -> list[Job]:
         return self._repository.list_summary_jobs()
 
@@ -3746,9 +3757,12 @@ class MessageService:
             self._follow_up_reconciler_stop.wait(interval_seconds)
 
     def _reconcile_all_sessions(self) -> None:
-        for listed_session in self._repository.list_sessions():
-            session = self._repository.get_session(listed_session.id) or listed_session
-            self._reconcile_reserved_follow_ups(session)
+        # Only sessions holding reserved/submission-pending follow-ups can change
+        # here; decoding every session and transcript each pass kept a core busy.
+        for session_id in self._repository.list_session_ids_with_unbound_follow_ups():
+            session = self._repository.get_session(session_id)
+            if session is not None:
+                self._reconcile_reserved_follow_ups(session)
 
     def _cancel_reserved_follow_ups_for_inactive_runs(
         self,
