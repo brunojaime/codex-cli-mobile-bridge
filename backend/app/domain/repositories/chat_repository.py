@@ -126,6 +126,51 @@ class ChatRepository(ABC):
         for session in self.list_sessions():
             yield session, self.list_messages(session.id), len(self.list_turn_summaries(session.id))
 
+    def list_session_ids_with_unbound_follow_ups(self) -> list[str]:
+        """Sessions holding reserved or submission-pending follow-ups without a job.
+
+        Background reconcilers only act on those messages, so they must not
+        decode every session and transcript on each pass.
+        """
+        from backend.app.domain.entities.chat_message import ChatMessageStatus
+
+        pending = {ChatMessageStatus.RESERVED, ChatMessageStatus.SUBMISSION_PENDING}
+        return [
+            session.id
+            for session in self.list_sessions()
+            if any(
+                message.job_id is None and message.status in pending
+                for message in self.list_messages(session.id)
+            )
+        ]
+
+    def workspace_has_activity(
+        self,
+        workspace_path: str,
+        *,
+        exclude_session_id: str | None = None,
+    ) -> bool:
+        """True when another session in the workspace has an active run or open job."""
+        ids = {
+            session.id
+            for session in self.list_sessions()
+            if session.workspace_path == workspace_path
+            and session.id != exclude_session_id
+        }
+        if not ids:
+            return False
+        if any(
+            session.active_agent_run_id
+            for session in self.list_sessions()
+            if session.id in ids
+        ):
+            return True
+        return any(
+            not job.status.is_terminal
+            for job in self.list_jobs()
+            if job.session_id in ids
+        )
+
     def is_available(self) -> bool:
         return True
 
