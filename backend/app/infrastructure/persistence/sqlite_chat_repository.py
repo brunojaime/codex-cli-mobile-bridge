@@ -290,6 +290,44 @@ class SqliteChatRepository(ChatRepository):
             ).fetchall()
         return [self._session_from_row(row) for row in rows]
 
+    def list_session_ids_with_unbound_follow_ups(self) -> list[str]:
+        # Literal statuses keep the query matching the partial index below.
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT session_id FROM messages
+                WHERE job_id IS NULL
+                  AND status IN ('reserved', 'submission_pending')
+                """,
+            ).fetchall()
+        return [row[0] for row in rows]
+
+    def workspace_has_activity(
+        self,
+        workspace_path: str,
+        *,
+        exclude_session_id: str | None = None,
+    ) -> bool:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM sessions s
+                WHERE s.workspace_path = ?
+                  AND s.id IS NOT ?
+                  AND (
+                    COALESCE(s.active_agent_run_id, '') != ''
+                    OR EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.session_id = s.id
+                        AND j.status NOT IN ('completed', 'failed', 'cancelled')
+                    )
+                  )
+                LIMIT 1
+                """,
+                (workspace_path, exclude_session_id),
+            ).fetchone()
+        return row is not None
+
     def save_turn_summary(self, summary: ChatTurnSummary) -> None:
         with self._lock, self._connect() as connection:
             self._write_turn_summary(connection, summary)
@@ -618,6 +656,14 @@ class SqliteChatRepository(ChatRepository):
 
                 CREATE INDEX IF NOT EXISTS idx_jobs_session_updated_at
                 ON jobs(session_id, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_messages_unbound_follow_ups
+                ON messages(session_id)
+                WHERE job_id IS NULL AND status IN ('reserved', 'submission_pending');
+                CREATE INDEX IF NOT EXISTS idx_jobs_open_session
+                ON jobs(session_id)
+                WHERE status NOT IN ('completed', 'failed', 'cancelled');
+                CREATE INDEX IF NOT EXISTS idx_sessions_workspace_path
+                ON sessions(workspace_path);
 
                 """
             )

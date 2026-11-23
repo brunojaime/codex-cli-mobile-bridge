@@ -918,16 +918,10 @@ class WorkCoordinator:
         )
 
     def _active(self, workspace, own_session=None):
-        sessions = [
-            s
-            for s in self.messages.list_sessions()
-            if s.workspace_path == workspace and s.id != own_session
-        ]
-        ids = {s.id for s in sessions}
-        return any(s.active_agent_run_id for s in sessions) or any(
-            not j.status.is_terminal
-            for j in self.messages.list_stored_jobs()
-            if j.session_id in ids
+        # Indexed existence check; listing every session and job per tick and
+        # policy dominated the Bridge CPU while idle.
+        return self.messages.workspace_has_activity(
+            workspace, exclude_session_id=own_session
         )
 
     def _update(self, db, row, status, problem=None, **fields):
