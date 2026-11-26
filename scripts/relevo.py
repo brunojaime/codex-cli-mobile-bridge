@@ -841,9 +841,12 @@ def cmd_ir(args) -> int:
                 imported, notes = import_claude_chats(claude_chats, dest_bridge, socks,
                                                       me["projects_root"], dest["projects_root"])
                 row["claude"] = [f"{i['origen'][:8]} → {i['destino'][:8]} (misma sesión {i['claude'][:8]})" for i in imported] + notes
+                # El mensaje va al chat principal (el activo o el más reciente) sólo si ese se pudo retomar.
+                primary = max(claude_chats, key=lambda d: (bool(d.get("_was_active")), d.get("updated_at") or ""),
+                              default=None)
+                main = next((i for i in imported if primary and i["origen"] == primary["id"]), None)
                 try:
-                    if imported:
-                        main = max(imported, key=lambda i: (i["activo"], i["updated_at"]))
+                    if main:
                         session = {"id": main["destino"]}
                         old_ws = next(d["workspace_path"] for d in claude_chats if d["id"] == main["origen"])
                         msg = sync_context_message(info, head, dest_name, src, work, chats, services, worktrees,
@@ -858,7 +861,7 @@ def cmd_ir(args) -> int:
                     row["estado"] = f"ERROR: carpeta ya entregada por Syncthing, pero no pude abrir el chat en {dest_name} ({exc})"
                     continue
                 row.update(estado=(f"en {dest_name}: carpeta sincronizada ({head[:12]}) y "
-                                   + ("misma sesión de Claude retomada" if imported else "chat de continuación abierto")),
+                                   + ("misma sesión de Claude retomada" if main else "chat de continuación abierto con resumen")),
                            chat_destino=session["id"], job_destino=accepted.get("job_id"))
                 state["relevos"].append({"kind": "ir-sync", "at": stamp, "src": src, "dest": dest_name,
                                          "repo": info["path"], "name": info["name"], "commit": head,

@@ -190,9 +190,12 @@ def import_session(payload: ImportSessionRequest, service=Depends(get_message_se
     target_dir = claude_project_dir(str(workspace))
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{payload.claude_session_id}.jsonl"
-    if target.exists() and target.read_text(errors="ignore") != text:
-        # Nunca se pisa una sesión local distinta: se guarda aparte y se informa.
-        raise HTTPException(status_code=409, detail="Ya existe en este equipo una sesión de Claude con ese id y otro contenido")
+    if target.exists():
+        current = target.read_text(errors="ignore")
+        # Ida y vuelta: la copia local es el comienzo de la misma conversación, que siguió en otro
+        # equipo; se actualiza. Una sesión distinta con el mismo id nunca se pisa.
+        if not text.startswith(current):
+            raise HTTPException(status_code=409, detail="Ya existe en este equipo una sesión de Claude con ese id y otro contenido")
     tmp = target.with_suffix(".jsonl.tmp")
     tmp.write_text(text)
     tmp.replace(target)
