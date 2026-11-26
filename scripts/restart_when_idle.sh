@@ -8,9 +8,10 @@
 #
 # Usage: scripts/restart_when_idle.sh --url URL --service UNIT
 #          [--expect-commit PREFIX] [--max-wait SECONDS] [--poll SECONDS] [--system]
+#        scripts/restart_when_idle.sh --url URL --launchd LABEL ...   (macOS: launchctl kickstart)
 set -euo pipefail
 
-URL="" SERVICE="" EXPECT="" MAX_WAIT=86400 POLL=10 SCOPE=user
+URL="" SERVICE="" LAUNCHD="" EXPECT="" MAX_WAIT=86400 POLL=10 SCOPE=user
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --url) URL="$2"; shift 2 ;;
@@ -19,10 +20,11 @@ while [[ $# -gt 0 ]]; do
     --max-wait) MAX_WAIT="$2"; shift 2 ;;
     --poll) POLL="$2"; shift 2 ;;
     --system) SCOPE=system; shift ;;
+    --launchd) LAUNCHD="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-[[ -n "$URL" && -n "$SERVICE" ]] || { echo "--url and --service are required" >&2; exit 2; }
+[[ -n "$URL" && ( -n "$SERVICE" || -n "$LAUNCHD" ) ]] || { echo "--url and --service (or --launchd) are required" >&2; exit 2; }
 
 log() { printf '%s %s\n' "$(date -Is)" "$*"; }
 field() {
@@ -53,8 +55,9 @@ while :; do
     drain false >/dev/null || true
     continue
   fi
-  log "restarting $SERVICE"
-  if [[ "$SCOPE" == system ]]; then sudo -n systemctl restart "$SERVICE"; else systemctl --user restart "$SERVICE"; fi
+  log "restarting ${SERVICE:-$LAUNCHD}"
+  if [[ -n "$LAUNCHD" ]]; then launchctl kickstart -k "gui/$(id -u)/$LAUNCHD"
+  elif [[ "$SCOPE" == system ]]; then sudo -n systemctl restart "$SERVICE"; else systemctl --user restart "$SERVICE"; fi
   break
 done
 
