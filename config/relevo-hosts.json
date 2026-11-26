@@ -1,39 +1,54 @@
 {
-  "version": 1,
-  "hosts": {
-    "lenovo": {
-      "match_hostnames": [
-        "brunojaime-Lenovo-V15-G3-IAP",
-        "brunojaime-lenovo-v15-g3-iap"
-      ],
-      "bridges": [
-        "http://127.0.0.1:8000",
-        "http://127.0.0.1:8001"
-      ],
-      "projects_root": "/home/brunojaime/Documents/Projects",
-      "socks5": null,
-      "landing_workspace": "/home/brunojaime/Documents/Projects/cli-codex-project"
-    },
-    "batata": {
-      "match_hostnames": [
-        "batata",
-        "batata-default-string"
-      ],
-      "bridges": [
-        "http://batata-default-string.tail0302c4.ts.net:8000"
-      ],
-      "projects_root": "/home/batata/Projects",
-      "socks5": "127.0.0.1:1055",
-      "landing_workspace": "/home/batata/Projects/codex-cli-mobile-bridge"
-    },
-    "mac": {
-      "enabled": false,
-      "match_hostnames": [],
-      "bridges": [],
-      "projects_root": null,
-      "socks5": null,
-      "note": "Completar bridge (URL Tailscale) y projects_root cuando la Mac tenga Bridge instalado.",
-      "landing_workspace": null
-    }
+ "version": 2,
+ "hosts": {
+  "lenovo": {
+   "label": "Lenovo",
+   "match_hostnames": [
+    "brunojaime-Lenovo-V15-G3-IAP",
+    "brunojaime-lenovo-v15-g3-iap"
+   ],
+   "bridges": [
+    "http://127.0.0.1:8000",
+    "http://127.0.0.1:8001"
+   ],
+   "tailnet_bridge": "http://100.127.96.106:8000",
+   "projects_root": "/home/brunojaime/Documents/Projects",
+   "socks5": null,
+   "landing_workspace": "/home/brunojaime/Documents/Projects/cli-codex-project",
+   "syncthing_device": "7JCXGQX-2DXJ3FU-BVBSQNE-GJMW2HB-2DXM7UL-356FIDV-SV6VPP4-PVE2ZAJ"
+  },
+  "batata": {
+   "label": "Batata",
+   "match_hostnames": [
+    "batata",
+    "batata-default-string"
+   ],
+   "bridges": [
+    "http://127.0.0.1:8000"
+   ],
+   "tailnet_bridge": "http://100.109.101.93:8000",
+   "projects_root": "/home/batata/Projects",
+   "socks5": null,
+   "landing_workspace": "/home/batata/Projects/codex-cli-mobile-bridge",
+   "syncthing_device": "QOCZYHH-VFKSWCN-JJVHY36-2KQKW77-6EKYK3W-564LL23-4HW6HCX-OWBBDQW"
+  },
+  "mac": {
+   "label": "Mac",
+   "match_hostnames": [
+    "Mac-mini-de-Bruno",
+    "Mini-de-Bruno",
+    "mac-mini-de-bruno"
+   ],
+   "bridges": [
+    "http://127.0.0.1:8000"
+   ],
+   "tailnet_bridge": "http://100.83.181.33:8000",
+   "projects_root": "/Users/brunojaime/Projects",
+   "socks5": null,
+   "landing_workspace": "/Users/brunojaime/Projects",
+   "syncthing_device": "S76AFZD-USCB6BY-EHYUSKU-UPMIVQA-R24TR2C-FV2Y6DD-KB4JYQU-DX2GKQ5",
+   "note": "Bridge PROD único en la Mac (launchd com.nienfos.bridge-prod, ~/BridgeProd), proveedor Claude."
   }
+ },
+ "_doc": "Malla de relevo: cualquier equipo puede pasar trabajo a cualquier otro. bridges = URLs que usa el propio equipo para leer sus Bridges; tailnet_bridge = URL por IP de Tailscale con la que los OTROS equipos llegan a su Bridge PROD; socks5 = proxy que usa ESE equipo para salir a Tailscale (null = directo)."
 }

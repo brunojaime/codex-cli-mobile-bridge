@@ -1537,3 +1537,25 @@ def test_sqlite_legacy_enabled_session_with_existing_summary_keeps_unsummarized_
             "Post-upgrade new turn",
             "Completed: Post-upgrade new turn",
         }
+
+
+def test_create_session_resuming_provider_persists_native_claude_session(tmp_path) -> None:
+    (tmp_path / "rd").mkdir()
+    db = tmp_path / "bridge.sqlite3"
+    service = _build_sqlite_service(str(tmp_path), database_path=str(db))
+    session = service.create_session_resuming_provider(
+        title="rd", workspace_path=str(tmp_path / "rd"),
+        provider_session_id="claude:d6380de0-feac-40f5-af6f-bd08fb15fa11", model="claude-opus-5-5")
+    reloaded = _build_sqlite_service(str(tmp_path), database_path=str(db)).get_session(session.id)
+    assert reloaded is not None
+    assert reloaded.provider_session_id == "claude:d6380de0-feac-40f5-af6f-bd08fb15fa11"
+    assert reloaded.agent_configuration.agents["generator"].provider_session_id == reloaded.provider_session_id
+    assert reloaded.workspace_path == str(tmp_path / "rd")
+    try:
+        service.create_session_resuming_provider(
+            title="x", workspace_path=str(tmp_path / "rd"),
+            provider_session_id="thread-codex", model="claude-opus-5-5")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a non-Claude native id must not be adopted by a Claude agent")

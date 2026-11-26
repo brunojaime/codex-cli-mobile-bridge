@@ -5,7 +5,8 @@ import 'package:flutter/material.dart';
 import '../models/relevo.dart';
 import '../services/api_client.dart';
 
-/// «Pasar a Batata»: traslada TODO el trabajo en curso del sistema a otro equipo.
+/// «Pasar a otro equipo»: traslada TODO el trabajo en curso de este equipo a cualquier otro conectado
+/// (Lenovo, Batata, Mac…), según la configuración de equipos del Bridge.
 ///
 /// El Bridge ejecuta el relevo desacoplado: cierra ordenadamente todos los chats activos
 /// (también este), sube el trabajo y abre los chats de continuación en el destino.

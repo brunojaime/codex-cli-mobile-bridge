@@ -5298,7 +5298,7 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
             _buildAppBarOverflowMenuItem(
               action: _AppBarOverflowAction.relevo,
               icon: Icons.swap_horiz_rounded,
-              label: 'Pasar a Batata',
+              label: 'Pasar a otro equipo',
             ),
             _buildAppBarOverflowMenuItem(
               action: _AppBarOverflowAction.servers,

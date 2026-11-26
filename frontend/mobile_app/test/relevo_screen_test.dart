@@ -8,6 +8,50 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  testWidgets('Desde cualquier equipo se elige el destino y se usa su etiqueta', (tester) async {
+    final posts = <Map<String, dynamic>>[];
+    final client = MockClient((request) async {
+      final path = request.url.path;
+      if (path.endsWith('/relevo/destinations')) {
+        return _json({
+              'current': 'batata',
+              'destinations': [
+                {'name': 'lenovo', 'label': 'Lenovo', 'enabled': false, 'note': 'No responde ahora'},
+                {'name': 'mac', 'label': 'Mac', 'enabled': true},
+              ]
+            }, 200);
+      }
+      if (path.endsWith('/relevo/runs') && request.method == 'POST') {
+        posts.add(jsonDecode(request.body) as Map<String, dynamic>);
+        return _json({'id': 'r2', 'status': 'running', 'destination': 'mac', 'progress': <String>[]}, 202);
+      }
+      if (path.endsWith('/relevo/runs/latest')) {
+        return _json({'status': 'none'}, 200);
+      }
+      return http.Response('not found', 404);
+    });
+    await tester.pumpWidget(MaterialApp(
+      home: RelevoScreen(
+        client: ApiClient(baseUrl: 'http://bridge', client: client),
+        pollInterval: const Duration(milliseconds: 50),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    // El primer destino disponible queda elegido: la Mac (Lenovo no responde).
+    expect(find.text('Pasar a Mac'), findsOneWidget);
+    expect(find.text('No responde ahora'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('relevo-start')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('relevo-confirm')));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 5));
+    }
+    expect(posts, [
+      {'destination': 'mac'}
+    ]);
+  });
+
+
   testWidgets('Pasar a Batata pide confirmación, inicia el relevo y muestra el resultado', (tester) async {
     var latest = <String, dynamic>{'status': 'none'};
     final posts = <Map<String, dynamic>>[];

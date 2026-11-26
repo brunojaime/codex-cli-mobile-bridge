@@ -16,6 +16,10 @@ Garantías:
   de archivo y de variable para que el destino los compare.
 - El resumen de chats es determinista (sin llamar a un modelo).
 - La vuelta trae una rama aparte; nunca hace merge automático.
+- Proyectos sincronizados por Syncthing con el destino: no se usa GitHub. Se
+  espera a que Syncthing termine de entregar la carpeta (rama, commits y WIP) y
+  el chat de continuación se abre en la misma carpeta del destino. Si Syncthing
+  no llega a entregar a tiempo, se usa el camino por GitHub.
 """
 from __future__ import annotations
 
@@ -94,6 +98,22 @@ def self_host(hosts: dict) -> str:
     raise SystemExit(f"Este equipo ({name}) no figura en {HOSTS_FILE}")
 
 
+def remote_bridge(cfg: dict) -> str | None:
+    """URL con la que OTROS equipos llegan a este Bridge (IP de Tailscale); `bridges` es para uso local."""
+    return cfg.get("tailnet_bridge") or (cfg.get("bridges") or [None])[0]
+
+
+def claude_project_dir(workspace: str) -> Path:
+    """Carpeta donde Claude Code guarda las sesiones de un directorio de trabajo."""
+    base = Path(os.environ.get("CLAUDE_PROJECTS_DIR", Path.home() / ".claude" / "projects"))
+    return base / re.sub(r"[^A-Za-z0-9]", "-", workspace)
+
+
+def map_path(path: str, src_root: str, dest_root: str) -> str:
+    p, a = path.rstrip("/"), src_root.rstrip("/")
+    return dest_root.rstrip("/") + p[len(a):] if p == a or p.startswith(a + "/") else path
+
+
 def load_state() -> dict:
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text())
@@ -129,6 +149,212 @@ def http(method: str, url: str, body: dict | None = None, socks5: str | None = N
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
         return json.loads(raw) if raw else None
+
+
+# ------------------------------------------------------------ Syncthing
+def syncthing_api() -> tuple[str, str] | None:
+    for cfg in (Path.home() / ".local/state/syncthing/config.xml",
+                Path.home() / ".config/syncthing/config.xml",
+                Path.home() / "Library/Application Support/Syncthing/config.xml"):
+        if cfg.exists():
+            text = cfg.read_text(errors="replace")
+            key = re.search(r"<apikey>([^<]+)</apikey>", text)
+            addr = re.search(r"<gui[^>]*>.*?<address>([^<]+)</address>", text, re.S)
+            if key:
+                return f"http://{addr.group(1) if addr else '127.0.0.1:8384'}/rest", key.group(1)
+    return None
+
+
+def st(method: str, path: str, timeout: int = 20):
+    api = syncthing_api()
+    if not api:
+        raise RuntimeError("Syncthing no está configurado en este equipo")
+    req = urllib.request.Request(api[0] + path, method=method, headers={"X-API-Key": api[1]})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        return json.loads(raw) if raw.strip() else None
+
+
+def synced_folder(repo: Path, device: str | None) -> dict | None:
+    """Carpeta de Syncthing de este repo compartida con el equipo `device`, si existe."""
+    if not device:
+        return None
+    try:
+        folders = st("GET", "/config/folders")
+    except Exception:
+        return None
+    for f in folders:
+        if Path(f["path"]).resolve() == repo.resolve() and not f.get("paused") and \
+                any(d["deviceID"] == device for d in f.get("devices", [])):
+            return f
+    return None
+
+
+def wait_synced(folder_id: str, device: str, timeout_s: int) -> tuple[bool, str]:
+    """Reescanea y espera a que `device` tenga todo lo de esta carpeta."""
+    try:
+        conns = st("GET", "/system/connections")["connections"]
+        if not conns.get(device, {}).get("connected"):
+            return False, "el equipo destino no está conectado a Syncthing"
+        st("POST", f"/db/scan?folder={folder_id}", timeout=120)
+    except Exception as exc:
+        return False, f"Syncthing no respondió ({exc})"
+    deadline, last = time.time() + timeout_s, ""
+    time.sleep(2)
+    while time.time() < deadline:
+        try:
+            local = st("GET", f"/db/status?folder={folder_id}")
+            comp = st("GET", f"/db/completion?folder={folder_id}&device={device}")
+        except Exception as exc:
+            last = str(exc)
+        else:
+            last = f"{comp.get('completion', 0):.1f}% entregado, faltan {comp.get('needItems', 0)} archivo(s)"
+            if local.get("state") == "idle" and comp.get("completion") == 100 and not comp.get("needItems") \
+                    and not comp.get("needDeletes") and comp.get("remoteState", "valid") == "valid":
+                return True, "entregado al 100%"
+        time.sleep(3)
+    return False, f"no terminó en {timeout_s}s ({last})"
+
+
+def extra_worktrees(repo: Path) -> list[dict]:
+    """Copias de trabajo adicionales del repo (git worktree), p. ej. las de tmp/."""
+    out = git(repo, "worktree", "list", "--porcelain", check=False)
+    items, cur = [], {}
+    for line in out.splitlines() + [""]:
+        if not line.strip():
+            if cur:
+                items.append(cur)
+            cur = {}
+            continue
+        key, _, val = line.partition(" ")
+        cur[key] = val or True
+    found = []
+    for it in items[1:]:  # el primero es el checkout principal
+        path = Path(it.get("worktree", ""))
+        if not path.is_dir() or it.get("prunable") or it.get("bare"):
+            continue
+        try:
+            rel = str(path.resolve().relative_to(repo.resolve()))
+        except ValueError:
+            rel = f"tmp/relevo-wt/{path.name}"
+        branch = it.get("branch") if isinstance(it.get("branch"), str) else None
+        found.append({"path": path, "rel": rel,
+                      "branch": branch.removeprefix("refs/heads/") if branch else None,
+                      "head": it.get("HEAD") if isinstance(it.get("HEAD"), str) else None})
+    return found
+
+
+def snapshot_worktrees(repo: Path, stamp: str, src: str) -> list[dict]:
+    """Guarda el WIP de cada copia de trabajo en una rama propia (sin push ni tocar la copia)."""
+    out = []
+    for wt in extra_worktrees(repo):
+        dirty = bool(git(wt["path"], "status", "--porcelain", check=False))
+        snap = snapshot(wt["path"], stamp, src) if dirty else None
+        ref = None
+        if snap and snap["commit"] != snap["base"]:
+            safe = re.sub(r"[^A-Za-z0-9._-]", "-", Path(wt["rel"]).name)[:60]
+            ref = f"relevo/wt-{src}-{stamp}-{safe}"
+            git(repo, "update-ref", f"refs/heads/{ref}", snap["commit"])
+        out.append({**wt, "path": str(wt["path"]), "dirty": dirty, "snapshot_branch": ref,
+                    "commit": snap["commit"] if snap else wt["head"],
+                    "tree": snap["tree"] if snap else None,
+                    "wip": len(snap["wip_files"]) if snap else 0,
+                    "excluded": snap["excluded"] if snap else []})
+    return out
+
+
+def worktree_steps(work: str, worktrees: list[dict]) -> str:
+    if not worktrees:
+        return ""
+    lines = ["", "## Copias de trabajo (worktrees) a recrear antes de seguir",
+             "Syncthing no lleva `tmp/` ni los worktrees; sí lleva las ramas. Para cada una: si la carpeta ya existe "
+             "con cambios, NO la pises y avisá a Bruno.", ""]
+    for wt in worktrees:
+        dest = f"{work}/{wt['rel']}"
+        add = (f"git -C {work} worktree add {dest} {wt['branch']}" if wt["branch"]
+               else f"git -C {work} worktree add --detach {dest} {wt['head']}")
+        lines.append(f"- `{wt['rel']}` (rama `{wt['branch'] or 'detached'}`):")
+        lines.append(f"  1. `{add}` (si la rama ya está en uso: `--detach` sobre `{wt['head']}`)")
+        if wt["snapshot_branch"]:
+            lines.append(f"  2. traé los {wt['wip']} cambios sin commit: `git -C {dest} read-tree -u --reset "
+                         f"{wt['snapshot_branch']} && git -C {dest} reset -q`")
+            lines.append(f"  3. verificá: `cd {dest} && I=$(mktemp -u) && GIT_INDEX_FILE=$I git read-tree HEAD && "
+                         f"GIT_INDEX_FILE=$I git add -A && GIT_INDEX_FILE=$I git write-tree` = `{wt['tree']}`")
+            if wt["excluded"]:
+                lines.append(f"  (no viajaron: {', '.join(wt['excluded'][:8])})")
+        lines.append("  4. dependencias (`node_modules`, `.venv`) no viajan: reinstalalas si hacen falta.")
+    return "\n".join(lines) + "\n"
+
+
+def import_claude_chats(details: list[dict], dest_bridge: str, socks: str | None,
+                        src_root: str, dest_root: str) -> tuple[list[dict], list[str]]:
+    """Copia la sesión nativa de cada chat de Claude al destino y abre allí un chat que la retoma."""
+    import base64
+    import gzip
+    done, notes = [], []
+    for d in details:
+        psid = d.get("provider_session_id") or ""
+        if not psid.startswith("claude:"):
+            continue
+        sid = psid.split(":", 1)[1]
+        ws = d.get("workspace_path") or ""
+        f = claude_project_dir(ws) / f"{sid}.jsonl"
+        if not f.exists():
+            notes.append(f"{d['id'][:8]}: no encontré la sesión de Claude ({f.name}); va con resumen")
+            continue
+        model = next((a.get("model") for a in (d.get("agent_configuration") or {}).get("agents", [])
+                      if a.get("agent_id") == "generator"), None)
+        try:
+            res = http("POST", dest_bridge + "/relevo/import-session", {
+                "workspace_path": map_path(ws, src_root, dest_root),
+                "title": (d.get("title") or "Relevo")[:120],
+                "claude_session_id": sid, "model": model,
+                "transcript_gz_b64": base64.b64encode(gzip.compress(f.read_bytes())).decode(),
+                "path_from": src_root.rstrip("/"), "path_to": dest_root.rstrip("/")}, socks5=socks, timeout=180)
+        except Exception as exc:
+            notes.append(f"{d['id'][:8]}: no se pudo retomar la sesión en el destino ({exc}); va con resumen")
+            continue
+        done.append({"origen": d["id"], "destino": res["session_id"], "claude": sid,
+                     "updated_at": d.get("updated_at") or "", "activo": bool(active_jobs(d)) or bool(d.get("_was_active"))})
+    return done, notes
+
+
+def sync_context_message(info: dict, head: str, dest_name: str, src: str, work: str,
+                         chats: list[str], services: list[str], worktrees: list[dict] | None = None,
+                         resumed_from: str | None = None) -> str:
+    svc = "\n".join(f"- {s}" for s in services) or "- ninguno"
+    wt = worktree_steps(work, worktrees or [])
+    if resumed_from:
+        return f"""RELEVO desde {src}: esta es la MISMA conversación que venías teniendo en {src}; ahora seguís en {dest_name}.
+Las rutas cambiaron: antes `{resumed_from}`, ahora `{work}` (la carpeta está sincronizada por Syncthing con la misma rama, commits y cambios sin commit).
+En {src}: rama `{info['branch']}` · HEAD `{head}`.
+
+Ahora: comprobá `git rev-parse HEAD` = `{head}`, recreá las copias de trabajo de abajo si las hay, y respondé en pocas líneas (carpeta, hash ok, copias de trabajo ok, qué te quedaba pendiente). Después esperá instrucciones de Bruno: no retomes tareas largas por tu cuenta.
+Lo que hagas acá vuelve solo a {src} por Syncthing. Si aparecen `*.sync-conflict-*` o ramas `conflicto/*`, avisá.
+{wt}
+Servicios que corrían en {src} (levantalos sólo si Bruno lo pide):
+{svc}
+"""
+    body = f"""RELEVO desde {src}: Bruno sigue acá el trabajo de **{info['name']}**.
+Esta carpeta (`{work}`) está sincronizada en vivo con {src} por Syncthing: ya tiene la misma rama, commits, cambios sin commit y archivos de configuración. Syncthing confirmó la entrega completa antes de abrir este chat.
+En {src}: rama `{info['branch']}` · HEAD `{head}`.
+
+Ahora sólo: comprobá `git rev-parse HEAD` = `{head}` y `git rev-parse --abbrev-ref HEAD` = `{info['branch']}`; respondé en 2 líneas (carpeta, hash ok) y esperá instrucciones de Bruno.
+No hace falta subir ramas ni hacer push para volver: lo que hagas acá vuelve solo a {src} cuando tenga conexión. Si aparecen archivos `*.sync-conflict-*` o ramas `conflicto/*`, avisá a Bruno (`sync-conflictos estado`).
+
+Servicios que corrían en {src} (levantalos sólo si Bruno lo pide):
+{svc}
+{wt}
+## Contexto de los chats en {src}
+"""
+    budget = 9500 - len(body)
+    ctx = ""
+    for c in chats:
+        if len(ctx) + len(c) + 2 > budget:
+            ctx += "\n(…contexto recortado por tamaño)"
+            break
+        ctx += c + "\n\n"
+    return body + (ctx or "(sin chats recientes)")
 
 
 # ----------------------------------------------------------------- git
@@ -233,9 +459,16 @@ def ancestor_uuids() -> set[str]:
     pid = os.getpid()
     for _ in range(30):
         try:
-            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore")
+            if Path("/proc").is_dir():
+                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore")
+                ppid = int(re.search(r"PPid:\s+(\d+)", Path(f"/proc/{pid}/status").read_text()).group(1))
+            else:  # macOS: sin /proc, se usa ps
+                out = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)],
+                                     capture_output=True, text=True, timeout=5).stdout.strip()
+                ppid_s, _, cmd = out.partition(" ")
+                ppid = int(ppid_s)
             ids.update(UUID.findall(cmd))
-            pid = int(re.search(r"PPid:\s+(\d+)", Path(f"/proc/{pid}/status").read_text()).group(1))
+            pid = ppid
         except Exception:
             break
         if pid <= 1:
@@ -359,17 +592,45 @@ def close_sessions(items: list[tuple[str, dict]], wait_s: int, poll_s: int = 5) 
     return out
 
 
+def _process_cwds() -> list[tuple[str, list[str]]]:
+    """(cwd, argv) de los procesos del usuario; /proc en Linux, lsof+ps en macOS."""
+    found = []
+    if Path("/proc").is_dir():
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                argv = [a.decode(errors="ignore") for a in (proc / "cmdline").read_bytes().split(b"\0") if a]
+                found.append((os.readlink(proc / "cwd"), argv))
+            except Exception:
+                continue
+        return found
+    try:
+        lsof = subprocess.run(["lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpn"],
+                              capture_output=True, text=True, timeout=20).stdout
+    except Exception:
+        return found
+    pid = None
+    for line in lsof.splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+        elif line.startswith("n") and pid:
+            try:
+                cmd = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True,
+                                     text=True, timeout=5).stdout.strip()
+            except Exception:
+                cmd = ""
+            if cmd:
+                found.append((line[1:], cmd.split()))
+    return found
+
+
 def running_services(repo: Path) -> list[str]:
     out = []
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
-            continue
+    for cwd, argv in _process_cwds():
         try:
-            cwd = os.readlink(proc / "cwd")
             if not (cwd == str(repo) or cwd.startswith(str(repo) + "/")):
                 continue
-            argv = (proc / "cmdline").read_bytes().split(b"\0")
-            argv = [a.decode(errors="ignore") for a in argv if a]
             if not argv or Path(argv[0]).name in ("bash", "sh", "zsh", "git", "esbuild", "workerd",
                                                  "claude", "codex", "python3-relevo"):
                 continue
@@ -461,10 +722,13 @@ def cmd_ir(args) -> int:
     src = self_host(hosts)
     dest_name = args.destino
     dest = hosts.get(dest_name)
-    if not dest or dest.get("enabled") is False or not dest.get("bridges"):
+    if dest_name == src:
+        raise SystemExit(f"«{dest_name}» es este mismo equipo")
+    if not dest or dest.get("enabled") is False or not remote_bridge(dest):
         raise SystemExit(f"Destino «{dest_name}» no configurado en {HOSTS_FILE}")
     me = hosts[src]
-    dest_bridge, socks = dest["bridges"][0], dest.get("socks5")
+    # El proxy SOCKS es del equipo de origen (cómo sale él a Tailscale), no del destino.
+    dest_bridge, socks = remote_bridge(dest), me.get("socks5")
     stamp = now_stamp()
     branch = f"relevo/{src}-{stamp}"
     state = load_state()
@@ -529,11 +793,79 @@ def cmd_ir(args) -> int:
             chats.append(summarize_session(detail, closing=r.get("summary")))
         return chats, frozen
 
+    def project_details(*roots: Path) -> list[dict]:
+        wanted, out = {Path(r).resolve() for r in roots}, []
+        for s in sessions:
+            wp = s.get("workspace_path")
+            if not wp or Path(wp).resolve() not in wanted or not recent(s) or s["id"] in own_ids:
+                continue
+            d = http("GET", f"{s['_bridge']}/sessions/{s['id']}", timeout=30)
+            d["_was_active"] = s["id"] in closed
+            out.append(d)
+        return out
+
     report, pending, context_only = [], [], []
     for target in targets:
         info = repo_info(target)
         row = {"proyecto": str(target), "estado": "", "rama": None}
         report.append(row)
+        sync = synced_folder(Path(info["path"]), dest.get("syncthing_device")) if info else None
+        if sync:
+            repo = Path(info["path"])
+            worktrees = [] if args.simular else snapshot_worktrees(repo, stamp, src)
+            if args.simular:
+                worktrees = [{**w, "path": str(w["path"]), "dirty": bool(git(w["path"], "status", "--porcelain", check=False)),
+                              "snapshot_branch": None, "commit": w["head"], "tree": None, "wip": 0, "excluded": []}
+                             for w in extra_worktrees(repo)]
+                ok, why = True, "simulado"
+            else:
+                log(f"{info['name']}: esperando que Syncthing entregue la carpeta a {dest_name}…")
+                ok, why = wait_synced(sync["id"], dest["syncthing_device"], args.esperar_sync)
+            if ok:
+                head = git(repo, "rev-parse", "HEAD")
+                work = f"{dest['projects_root']}/{info['name']}"
+                chats, frozen = collect_chats(repo, Path(target))
+                services = running_services(repo)
+                details = project_details(repo, Path(target))
+                claude_chats = [d for d in details if (d.get("provider_session_id") or "").startswith("claude:")]
+                row.update(via="syncthing", syncthing=why, carpeta_destino=work, commit=head,
+                           rama=info["branch"], chats=frozen, servicios=services,
+                           worktrees=[{k: w[k] for k in ("rel", "branch", "dirty", "snapshot_branch", "wip")} for w in worktrees])
+                if args.simular:
+                    row.update(estado="simulado (Syncthing)",
+                               claude_retomables=[d["id"][:8] for d in claude_chats],
+                               mensaje=sync_context_message(info, head, dest_name, src, work, chats, services, worktrees))
+                    continue
+                imported, notes = import_claude_chats(claude_chats, dest_bridge, socks,
+                                                      me["projects_root"], dest["projects_root"])
+                row["claude"] = [f"{i['origen'][:8]} → {i['destino'][:8]} (misma sesión {i['claude'][:8]})" for i in imported] + notes
+                try:
+                    if imported:
+                        main = max(imported, key=lambda i: (i["activo"], i["updated_at"]))
+                        session = {"id": main["destino"]}
+                        old_ws = next(d["workspace_path"] for d in claude_chats if d["id"] == main["origen"])
+                        msg = sync_context_message(info, head, dest_name, src, work, chats, services, worktrees,
+                                                   resumed_from=old_ws)
+                    else:
+                        msg = sync_context_message(info, head, dest_name, src, work, chats, services, worktrees)
+                        session = http("POST", dest_bridge + "/sessions", {
+                            "title": f"Relevo {info['name']} desde {src}"[:120], "workspace_path": work}, socks5=socks)
+                    accepted = http("POST", dest_bridge + "/message", {
+                        "message": msg, "session_id": session["id"], "workspace_path": work}, socks5=socks, timeout=60)
+                except Exception as exc:
+                    row["estado"] = f"ERROR: carpeta ya entregada por Syncthing, pero no pude abrir el chat en {dest_name} ({exc})"
+                    continue
+                row.update(estado=(f"en {dest_name}: carpeta sincronizada ({head[:12]}) y "
+                                   + ("misma sesión de Claude retomada" if imported else "chat de continuación abierto")),
+                           chat_destino=session["id"], job_destino=accepted.get("job_id"))
+                state["relevos"].append({"kind": "ir-sync", "at": stamp, "src": src, "dest": dest_name,
+                                         "repo": info["path"], "name": info["name"], "commit": head,
+                                         "folder": sync["id"], "dest_bridge": dest_bridge,
+                                         "dest_workspace": work, "dest_session": session["id"], "phase": "listo"})
+                save_state(state)
+                continue
+            log(f"{info['name']}: Syncthing no entregó a {dest_name} ({why}); sigo por GitHub")
+            row["syncthing"] = why
         skip = None
         if not info or not info["remote"] or "github.com" not in info["remote"]:
             skip = "sin repositorio git con remoto GitHub"
@@ -676,6 +1008,21 @@ def cmd_volver(args) -> int:
     state = load_state()
     dest = hosts[args.destino]
     out = []
+    synced: dict[str, dict] = {}
+    for r in state["relevos"]:
+        if r["dest"] == args.destino and r.get("kind") == "ir-sync":
+            synced[r["repo"]] = r
+    for repo, r in synced.items():
+        if args.proyecto and Path(repo) not in {Path(p).resolve() for p in args.proyecto}:
+            continue
+        try:
+            status = st("GET", f"/db/status?folder={r['folder']}")
+            need = status.get("needFiles", 0) + status.get("needDeletes", 0)
+            estado = ("sincronizado por Syncthing: ya está todo lo de " + args.destino if not need else
+                      f"Syncthing todavía está trayendo {need} archivo(s) de {args.destino}; se completa solo")
+        except Exception as exc:
+            estado = f"no pude consultar Syncthing ({exc}); se pone al día solo al reconectar"
+        out.append({"proyecto": repo, "via": "syncthing", "estado": estado})
     latest: dict[str, dict] = {}
     for r in state["relevos"]:
         if r["dest"] == args.destino and r.get("kind") == "ir" and r.get("phase") == "listo":
@@ -693,7 +1040,7 @@ def cmd_volver(args) -> int:
                             "Frená lo que estés haciendo en un punto seguro. Respondé con rama y hash. Sin merge."),
                 "session_id": r["dest_session"], "workspace_path": r["dest_workspace"],
                 "codex_options": FULL_ACCESS},
-                socks5=dest.get("socks5"), timeout=60)
+                socks5=hosts[src].get("socks5"), timeout=60)
             deadline = time.time() + args.esperar
             while time.time() < deadline:
                 now = {l.split()[1] for l in git(Path(repo), "ls-remote", "origin",
@@ -728,6 +1075,8 @@ def main() -> int:
     ir.add_argument("--esperar", type=int, default=180,
                     help="segundos para que los agentes activos cierren solos tras el steering")
     ir.add_argument("--esperar-destino", type=int, default=420, help="segundos para que el destino prepare")
+    ir.add_argument("--esperar-sync", type=int, default=300,
+                    help="segundos para que Syncthing entregue la carpeta al destino")
     ir.add_argument("--simular", action="store_true")
     ir.add_argument("--forzar", action="store_true")
     ir.add_argument("--permitir-publico", action="store_true")
