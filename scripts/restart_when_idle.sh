@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$URL" && ( -n "$SERVICE" || -n "$LAUNCHD" ) ]] || { echo "--url and --service (or --launchd) are required" >&2; exit 2; }
 
-log() { printf '%s %s\n' "$(date -Is)" "$*"; }
+log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"; }
 field() {
   python3 -c 'import json,sys; v=json.load(sys.stdin).get(sys.argv[1]); print(str(v).lower() if isinstance(v,bool) else v)' "$1"
 }
