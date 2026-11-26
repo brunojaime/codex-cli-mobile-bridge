@@ -1,18 +1,22 @@
 /// Relevo entre equipos (`/relevo/*`): pasar todo el trabajo en curso a otro equipo.
 class RelevoDestination {
-  const RelevoDestination({required this.name, required this.enabled, this.note});
+  const RelevoDestination({required this.name, required this.enabled, this.note, String? label})
+      : _label = label;
 
   factory RelevoDestination.fromJson(Map<String, dynamic> json) => RelevoDestination(
         name: json['name'] as String,
         enabled: json['enabled'] as bool? ?? false,
         note: json['note'] as String?,
+        label: json['label'] as String?,
       );
 
   final String name;
   final bool enabled;
   final String? note;
+  final String? _label;
 
-  String get label => name.isEmpty ? name : name[0].toUpperCase() + name.substring(1);
+  String get label =>
+      (_label?.isNotEmpty ?? false) ? _label! : (name.isEmpty ? name : name[0].toUpperCase() + name.substring(1));
 }
 
 class RelevoProjectResult {

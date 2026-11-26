@@ -5,13 +5,6 @@ sin internet. No detecta conectividad: se dispara a mano.
 
 ## Cómo se usa
 
-- **App (todo el sistema):** menú ⋮ → **Pasar a Batata** → confirmar. El Bridge corre
-  `relevo ir batata --todo` desacoplado (`POST /relevo/runs`, una sola ejecución a la vez) y la
-  pantalla muestra el progreso y el resultado por proyecto (`GET /relevo/runs/latest`). Cierra
-  **todos** los chats activos de los Bridges 8000 y 8001, incluido el que tenés abierto. Los
-  proyectos que no pueden subir su WIP (repo público o sin remoto) igual cierran sus chats y
-  abren la continuación en Batata sólo con el contexto.
-
 - Desde cualquier chat en Lenovo: **"pasate a batata"**. El agente ejecuta `relevo ir batata`.
 - Para volver: **"volvemos a lenovo"** → `relevo volver batata`.
 - Terminal: `relevo ir batata [--proyecto RUTA] [--simular]`, `relevo volver batata`,
@@ -65,3 +58,21 @@ completar su URL de Bridge y la carpeta de proyectos.
 - La preparación usa `sandbox_mode=danger-full-access` sólo en ese mensaje acotado y en el
   pedido de vuelta. Los chats normales de Batata conservan su sandbox.
 - Estado local: `~/.local/state/relevo/relevos.json`.
+
+## Malla: de cualquier equipo a cualquier otro (v2, 26/11/2026)
+
+- `relevo ir <equipo>` funciona desde **Lenovo, Batata o Mac** hacia cualquiera de los otros. El origen se detecta
+  por el nombre del equipo (`match_hostnames`); no hay destinos fijos en el código.
+- `config/relevo-hosts.json` v2: `bridges` son las URLs que usa el propio equipo para leer sus Bridges;
+  `tailnet_bridge` es la URL por **IP de Tailscale** (`http://100.x.y.z:8000`) con la que los otros llegan a su
+  Bridge PROD (la Mac no resuelve los nombres `*.ts.net`, por eso IP). `socks5` es el proxy de salida de ESE equipo.
+- App: menú **«Pasar a otro equipo»**. Lista los otros equipos con su etiqueta; un equipo que no responde aparece
+  como «No responde ahora» y no se puede elegir. Nunca se ofrece el equipo actual.
+- **Misma sesión de Claude**: si el chat es de Claude, su transcripción (`~/.claude/projects/<carpeta>/<id>.jsonl`)
+  viaja a `POST /relevo/import-session` del destino, que reescribe las rutas del origen por las del destino, la
+  guarda en la carpeta de Claude del destino (sin pisar una sesión distinta con el mismo id: 409) y abre un chat cuyo
+  generador retoma esa sesión (`--resume`). Si no se puede, se usa el chat con resumen de siempre y se informa.
+- **Copias de trabajo** (`git worktree`, p. ej. `tmp/...`): Syncthing no las lleva. Antes de esperar a Syncthing,
+  el WIP de cada una se guarda como commit en `relevo/wt-<origen>-<fecha>-<nombre>` (sin push, sin tocar la copia);
+  el mensaje del destino trae los comandos para recrearla sobre su rama y verificar el árbol por hash.
+- Frases para los agentes: «pasate a la mac», «pasá a batata», «volvé a lenovo» → `relevo ir <equipo>`.

@@ -18,14 +18,17 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+
+from backend.app.api.routes import get_message_service
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / "scripts" / "relevo.py"
 _lock = threading.Lock()
 
 router = APIRouter(prefix="/relevo", tags=["relevo"])
+
 
 
 def runs_dir() -> Path:
@@ -95,22 +98,102 @@ class RelevoStartRequest(BaseModel):
     destination: str = Field(..., min_length=1, max_length=40, pattern=r"^[a-z0-9-]+$")
 
 
+def _remote_bridge(cfg: dict[str, Any]) -> str | None:
+    return cfg.get("tailnet_bridge") or (cfg.get("bridges") or [None])[0]
+
+
+def _reachable(url: str) -> bool:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=4) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
 @router.get("/destinations")
-def destinations() -> dict[str, Any]:
+def destinations(check: bool = True) -> dict[str, Any]:
     try:
         hosts = json.loads(hosts_file().read_text())["hosts"]
     except (OSError, ValueError, KeyError) as exc:
         raise HTTPException(status_code=503, detail=f"Configuración de equipos no disponible: {exc}") from exc
     import socket
+    from concurrent.futures import ThreadPoolExecutor
 
     me = socket.gethostname().lower()
-    items = []
+    current = None
+    candidates = []
     for name, cfg in hosts.items():
-        is_self = any(me == h.lower() for h in cfg.get("match_hostnames", []))
-        enabled = cfg.get("enabled", True) is not False and bool(cfg.get("bridges"))
-        if not is_self:
-            items.append({"name": name, "enabled": enabled, "note": cfg.get("note")})
-    return {"destinations": items}
+        if any(me == h.lower() for h in cfg.get("match_hostnames", [])):
+            current = name
+            continue
+        configured = cfg.get("enabled", True) is not False and bool(_remote_bridge(cfg))
+        candidates.append((name, cfg, configured))
+    with ThreadPoolExecutor(max_workers=max(1, len(candidates))) as pool:
+        reach = list(pool.map(
+            lambda c: _reachable(_remote_bridge(c[1])) if (check and c[2]) else c[2], candidates))
+    items = []
+    for (name, cfg, configured), ok in zip(candidates, reach):
+        note = cfg.get("note") if not configured else (None if ok else "No responde ahora")
+        items.append({"name": name, "label": cfg.get("label") or name.capitalize(),
+                      "enabled": bool(configured and ok), "configured": configured,
+                      "reachable": bool(ok), "note": note})
+    return {"current": current, "destinations": items}
+
+
+class ImportSessionRequest(BaseModel):
+    workspace_path: str = Field(..., min_length=1, max_length=1000)
+    title: str | None = Field(default=None, max_length=120)
+    claude_session_id: str = Field(..., pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    transcript_gz_b64: str = Field(..., min_length=1)
+    path_from: str | None = Field(default=None, max_length=1000)
+    path_to: str | None = Field(default=None, max_length=1000)
+    model: str | None = Field(default=None, max_length=120)
+
+
+def claude_projects_root() -> Path:
+    return Path(os.environ.get("CLAUDE_PROJECTS_DIR", Path.home() / ".claude" / "projects"))
+
+
+def claude_project_dir(workspace_path: str) -> Path:
+    import re
+
+    return claude_projects_root() / re.sub(r"[^A-Za-z0-9]", "-", workspace_path)
+
+
+@router.post("/import-session", status_code=201)
+def import_session(payload: ImportSessionRequest, service=Depends(get_message_service)) -> dict[str, Any]:
+    """Recibe la transcripción de una sesión de Claude de otro equipo y abre un chat que la retoma."""
+    import base64
+    import gzip
+
+    workspace = Path(payload.workspace_path)
+    if not workspace.is_dir():
+        raise HTTPException(status_code=404, detail=f"La carpeta {workspace} no existe en este equipo")
+    try:
+        text = gzip.decompress(base64.b64decode(payload.transcript_gz_b64)).decode("utf-8")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Transcripción ilegible: {exc}") from exc
+    if payload.path_from and payload.path_to and payload.path_from != payload.path_to:
+        text = text.replace(json.dumps(payload.path_from)[1:-1], json.dumps(payload.path_to)[1:-1])
+    target_dir = claude_project_dir(str(workspace))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{payload.claude_session_id}.jsonl"
+    if target.exists() and target.read_text(errors="ignore") != text:
+        # Nunca se pisa una sesión local distinta: se guarda aparte y se informa.
+        raise HTTPException(status_code=409, detail="Ya existe en este equipo una sesión de Claude con ese id y otro contenido")
+    tmp = target.with_suffix(".jsonl.tmp")
+    tmp.write_text(text)
+    tmp.replace(target)
+    try:
+        session = service.create_session_resuming_provider(
+            title=payload.title, workspace_path=str(workspace),
+            provider_session_id=f"claude:{payload.claude_session_id}", model=payload.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"session_id": session.id, "provider_session_id": session.provider_session_id,
+            "transcript_path": str(target), "lines": text.count("\n")}
 
 
 @router.post("/runs", status_code=202)
@@ -121,7 +204,7 @@ def start_run(payload: RelevoStartRequest) -> dict[str, Any]:
             view = _run_view(latest)
             if view["status"] == "running":
                 return {**view, "already_running": True}
-        names = {d["name"] for d in destinations()["destinations"] if d["enabled"]}
+        names = {d["name"] for d in destinations(check=False)["destinations"] if d["configured"]}
         if payload.destination not in names:
             raise HTTPException(status_code=400, detail=f"Destino no habilitado: {payload.destination}")
         run_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
