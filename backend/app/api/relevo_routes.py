@@ -106,7 +106,7 @@ def _reachable(url: str) -> bool:
     import urllib.request
 
     try:
-        with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=4) as resp:
+        with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=12) as resp:
             return 200 <= resp.status < 300
     except Exception:
         return False
