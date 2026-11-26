@@ -267,10 +267,12 @@ def worktree_steps(work: str, worktrees: list[dict]) -> str:
     if not worktrees:
         return ""
     lines = ["", "## Copias de trabajo (worktrees) a recrear antes de seguir",
-             "Syncthing no lleva `tmp/` ni los worktrees; sí lleva las ramas. Para cada una: si la carpeta ya existe "
-             "con cambios, NO la pises y avisá a Bruno.", ""]
+             "Las ramas viajan dentro de `.git`; las copias de trabajo no son utilizables tal cual en otro equipo. "
+             "Si la carpeta indicada YA existe (porque este proyecto sincroniza `tmp/`), no la toques ni ejecutes "
+             "`git worktree repair`/`prune` (sus datos son compartidos con el otro equipo): usá la ruta alternativa.", ""]
     for wt in worktrees:
         dest = f"{work}/{wt['rel']}"
+        lines.append(f"- Ruta: `{dest}`; si ya existe, usá `{dest}-{{este-equipo}}` (p. ej. `{dest}-mac`) en todos los pasos.")
         add = (f"git -C {work} worktree add {dest} {wt['branch']}" if wt["branch"]
                else f"git -C {work} worktree add --detach {dest} {wt['head']}")
         lines.append(f"- `{wt['rel']}` (rama `{wt['branch'] or 'detached'}`):")
