@@ -479,6 +479,33 @@ class MessageService:
         self._repository.save_session(session)
         return session
 
+    def create_session_resuming_provider(
+        self,
+        *,
+        title: str | None,
+        workspace_path: str,
+        provider_session_id: str,
+        model: str | None,
+    ) -> ChatSession:
+        """New chat whose generator continues an existing native agent session.
+
+        Used by relevo: the native transcript was copied to this machine, so the
+        first turn resumes that same conversation instead of starting fresh.
+        """
+        session = self.create_session(title=title, workspace_path=workspace_path)
+        generator = session.agent_configuration.agents.get("generator")
+        if generator is None:
+            raise ValueError("The session has no generator agent to resume.")
+        resolved = self._execution_provider.resolve_model(model or generator.model)
+        if not session_matches_model(provider_session_id, resolved):
+            raise ValueError("The native session does not match the agent model.")
+        generator.model = resolved
+        generator.provider_session_id = provider_session_id
+        session.provider_session_id = provider_session_id
+        session.touch()
+        self._repository.save_session(session)
+        return session
+
     def list_session_cards(self, **kwargs):
         return self._repository.list_session_cards(**kwargs)
 
