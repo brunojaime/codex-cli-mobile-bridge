@@ -171,8 +171,14 @@ def test_import_session_writes_transcript_with_new_paths_and_resumes(tmp_path, m
     assert service.calls[0]["provider_session_id"] == "claude:d6380de0-feac-40f5-af6f-bd08fb15fa11"
     # repetir con el mismo contenido es idempotente; con otro contenido no pisa
     assert client.post("/relevo/import-session", json=_payload(ws, text)).status_code == 201
-    assert client.post("/relevo/import-session", json=_payload(ws, text + "{}\n")).status_code == 409
-    assert saved.read_text() == content
+    # la misma conversación, continuada en otro equipo, actualiza la copia local
+    longer = text + '{"cwd":"/home/u/Projects/rd","turno":2}\n'
+    assert client.post("/relevo/import-session", json=_payload(ws, longer)).status_code == 201
+    updated = saved.read_text()
+    assert updated.startswith(content) and '"turno":2' in updated
+    # una conversación distinta con el mismo id no pisa nada
+    assert client.post("/relevo/import-session", json=_payload(ws, '{"otra":1}\n')).status_code == 409
+    assert saved.read_text() == updated
 
 
 def test_import_session_rejects_missing_folder_and_bad_id(tmp_path, monkeypatch):
