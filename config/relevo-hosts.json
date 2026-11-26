@@ -28,7 +28,7 @@
    ],
    "tailnet_bridge": "http://100.109.101.93:8000",
    "projects_root": "/home/batata/Projects",
-   "socks5": null,
+   "socks5": "127.0.0.1:1055",
    "landing_workspace": "/home/batata/Projects/codex-cli-mobile-bridge",
    "syncthing_device": "QOCZYHH-VFKSWCN-JJVHY36-2KQKW77-6EKYK3W-564LL23-4HW6HCX-OWBBDQW"
   },

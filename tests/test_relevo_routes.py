@@ -10,7 +10,7 @@ from backend.app.api import relevo_routes
 
 
 def _client(tmp_path, monkeypatch, script_body: str, self_name: str = "lenovo", hosts=None,
-            reachable=lambda url: True) -> TestClient:
+            reachable=lambda url, socks5=None: True) -> TestClient:
     hosts = hosts or {"hosts": {
         "lenovo": {"match_hostnames": ["lenovo-host"], "bridges": ["http://x"]},
         "batata": {"match_hostnames": ["batata"], "bridges": ["http://b"]},
@@ -107,12 +107,14 @@ def test_mesh_every_host_offers_the_other_two(tmp_path, monkeypatch):
 def test_unreachable_destination_is_flagged_and_probe_uses_tailnet_url(tmp_path, monkeypatch):
     probed = []
 
-    def reach(url):
+    def reach(url, socks5=None):
         probed.append(url)
+        assert socks5 == "127.0.0.1:1055"
         return url != "http://10.0.0.3:8000"
 
-    client = _client(tmp_path, monkeypatch, SLOW, self_name="batata", hosts=json.loads(json.dumps(MESH)),
-                     reachable=reach)
+    hosts = json.loads(json.dumps(MESH))
+    hosts["hosts"]["batata"]["socks5"] = "127.0.0.1:1055"
+    client = _client(tmp_path, monkeypatch, SLOW, self_name="batata", hosts=hosts, reachable=reach)
     items = {d["name"]: d for d in client.get("/relevo/destinations").json()["destinations"]}
     assert items["mac"]["enabled"] is False and items["mac"]["note"] == "No responde ahora"
     assert items["lenovo"]["enabled"] is True
