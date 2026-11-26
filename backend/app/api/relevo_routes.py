@@ -102,9 +102,18 @@ def _remote_bridge(cfg: dict[str, Any]) -> str | None:
     return cfg.get("tailnet_bridge") or (cfg.get("bridges") or [None])[0]
 
 
-def _reachable(url: str) -> bool:
+def _reachable(url: str, socks5: str | None = None) -> bool:
     import urllib.request
 
+    if socks5:  # equipos con Tailscale en modo userspace salen por su proxy SOCKS
+        try:
+            res = subprocess.run(
+                ["curl", "-s", "-m", "12", "-o", "/dev/null", "-w", "%{http_code}",
+                 "--socks5-hostname", socks5, url.rstrip("/") + "/health"],
+                capture_output=True, text=True, timeout=20)
+            return res.stdout.strip().startswith("2")
+        except Exception:
+            return False
     try:
         with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=12) as resp:
             return 200 <= resp.status < 300
@@ -123,16 +132,17 @@ def destinations(check: bool = True) -> dict[str, Any]:
 
     me = socket.gethostname().lower()
     current = None
+    socks = None
     candidates = []
     for name, cfg in hosts.items():
         if any(me == h.lower() for h in cfg.get("match_hostnames", [])):
-            current = name
+            current, socks = name, cfg.get("socks5")
             continue
         configured = cfg.get("enabled", True) is not False and bool(_remote_bridge(cfg))
         candidates.append((name, cfg, configured))
     with ThreadPoolExecutor(max_workers=max(1, len(candidates))) as pool:
         reach = list(pool.map(
-            lambda c: _reachable(_remote_bridge(c[1])) if (check and c[2]) else c[2], candidates))
+            lambda c: _reachable(_remote_bridge(c[1]), socks) if (check and c[2]) else c[2], candidates))
     items = []
     for (name, cfg, configured), ok in zip(candidates, reach):
         note = cfg.get("note") if not configured else (None if ok else "No responde ahora")
