@@ -38,7 +38,9 @@ def runs_dir() -> Path:
 
 
 def hosts_file() -> Path:
-    return Path(os.environ.get("RELEVO_HOSTS_FILE", REPO_ROOT / "config" / "relevo-hosts.json"))
+    """Registro local de equipos, compartido con la flota (fuera del repo)."""
+    return Path(os.environ.get("RELEVO_HOSTS_FILE") or os.environ.get("FLEET_REGISTRY")
+                or Path.home() / ".config" / "codex-bridge" / "flota.json")
 
 
 def _alive(pid: int) -> bool:

@@ -39,7 +39,9 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOSTS_FILE = Path(os.environ.get("RELEVO_HOSTS_FILE", ROOT / "config" / "relevo-hosts.json"))
+# Registro local de equipos, compartido con la flota (fuera del repo; ver `scripts/flota`).
+HOSTS_FILE = Path(os.environ.get("RELEVO_HOSTS_FILE") or os.environ.get("FLEET_REGISTRY")
+                  or Path.home() / ".config" / "codex-bridge" / "flota.json")
 STATE_FILE = Path(os.environ.get("RELEVO_STATE_FILE", Path.home() / ".local/state/relevo/relevos.json"))
 
 SECRET_PATTERNS = [
@@ -87,6 +89,9 @@ def is_secret_path(rel: str) -> bool:
 
 
 def load_hosts() -> dict:
+    if not HOSTS_FILE.exists():
+        raise SystemExit(f"Sin registro de equipos en {HOSTS_FILE}: asocialos con `flota asociar` "
+                         "o `flota importar` (ver docs/flota.md).")
     return json.loads(HOSTS_FILE.read_text())["hosts"]
 
 

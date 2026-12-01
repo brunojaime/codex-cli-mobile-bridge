@@ -11,6 +11,10 @@ Endpoints (todos bajo /fleet):
 - POST /preferences               «Sí por 4 horas» propagado entre equipos
 - POST /mirror, GET /mirror/{origin}/hashes   espejo de chats activos de otro equipo
 - POST /adopt, GET/POST /adoptions            continuidad cuando un equipo deja de responder
+
+Sólo existe si el equipo tiene registro local (~/.config/codex-bridge/flota.json) con clave de
+flota. Los endpoints entre Bridges exigen la cabecera X-Fleet-Key; los que usa el front
+(overview, crear/consultar/responder una ubicación) quedan abiertos como el resto del Bridge.
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from backend.app.application.services import fleet_service as fs
@@ -851,24 +855,36 @@ class Fleet:
         self.tracker.stop()
 
 
+def require_fleet_key(x_fleet_key: str | None = Header(default=None, alias=fs.KEY_HEADER)) -> None:
+    if not fs.key_matches(x_fleet_key):
+        raise HTTPException(status_code=403, detail="Falta la clave de la flota o no coincide")
+
+
 def install_fleet(app: FastAPI, container: Any) -> Fleet | None:
+    if not fs.registry_file().exists():
+        log.info("fleet: sin registro de equipos; el Bridge funciona solo")
+        return None
+    if not fs.fleet_key():
+        log.warning("fleet: el registro no tiene clave de flota; la flota queda deshabilitada")
+        return None
     try:
         fleet = Fleet(container)
     except (OSError, ValueError, KeyError) as exc:
-        log.warning("fleet: sin configuración de equipos (%s); la flota queda deshabilitada", exc)
+        log.warning("fleet: registro de equipos inválido (%s); la flota queda deshabilitada", exc)
         return None
     app.state.fleet = fleet
     router = APIRouter(prefix="/fleet", tags=["fleet"])
+    key = Depends(require_fleet_key)
 
-    @router.get("/status")
+    @router.get("/status", dependencies=[key])
     def status() -> dict[str, Any]:
         return fleet.peer_status(fleet.config[2], fresh=True) or {}
 
-    @router.get("/path")
+    @router.get("/path", dependencies=[key])
     def path_info(path: str = Query(..., min_length=1, max_length=1000)) -> dict[str, Any]:
         return {"exists": Path(path).is_dir()}
 
-    @router.get("/peers")
+    @router.get("/peers", dependencies=[key])
     def peers(fresh: bool = False) -> dict[str, Any]:
         return {"self": fleet.config[2], "statuses": fleet.statuses(fresh=fresh)}
 
@@ -880,7 +896,7 @@ def install_fleet(app: FastAPI, container: Any) -> Fleet | None:
     def create(payload: PlacementRequest) -> dict[str, Any]:
         return fleet.create_placement(payload)
 
-    @router.get("/placements")
+    @router.get("/placements", dependencies=[key])
     def placements(status: str | None = None, limit: int = Query(default=50, ge=1, le=500)) -> list[dict]:
         return fleet.list_placements(status, limit)
 
@@ -892,20 +908,20 @@ def install_fleet(app: FastAPI, container: Any) -> Fleet | None:
     def answer(placement_id: str, payload: AnswerRequest) -> dict[str, Any]:
         return fleet.answer(placement_id, payload.choice, payload.by)
 
-    @router.post("/overload")
+    @router.post("/overload", dependencies=[key])
     def overload(payload: OverloadRequest) -> dict[str, Any]:
         data = {"until": time.time() + payload.minutes * 60, "reason": payload.reason, "since": time.time()}
         fs.force_file().write_text(json.dumps(data))
         fleet.invalidate("status")
         return data
 
-    @router.delete("/overload")
+    @router.delete("/overload", dependencies=[key])
     def clear_overload() -> dict[str, Any]:
         fs.force_file().unlink(missing_ok=True)
         fleet.invalidate("status")
         return {"cleared": True}
 
-    @router.post("/simulate-down")
+    @router.post("/simulate-down", dependencies=[key])
     def simulate_down(payload: SimulateDownRequest) -> dict[str, Any]:
         rec = {"until": time.time() + payload.minutes * 60, "since": time.time(),
                "only_sessions": payload.only_sessions, "reason": payload.reason}
@@ -913,43 +929,43 @@ def install_fleet(app: FastAPI, container: Any) -> Fleet | None:
         fleet.invalidate("status")
         return rec
 
-    @router.delete("/simulate-down/{host}")
+    @router.delete("/simulate-down/{host}", dependencies=[key])
     def end_simulation(host: str) -> dict[str, Any]:
         fleet.simulation.update(lambda d: d.setdefault("down", {}).pop(host, None))
         fleet.invalidate("status")
         return {"ended": host}
 
-    @router.delete("/preferences/{host}")
+    @router.delete("/preferences/{host}", dependencies=[key])
     def forget(host: str) -> dict[str, Any]:
         fleet.prefs.update(lambda d: d.setdefault("remember", {}).pop(host, None))
         return {"remember": fleet.remembered()}
 
-    @router.post("/preferences")
+    @router.post("/preferences", dependencies=[key])
     def preferences(payload: PreferencesRequest) -> dict[str, Any]:
         return {"remember": fleet.merge_remember(payload.remember)}
 
-    @router.post("/mirror")
+    @router.post("/mirror", dependencies=[key])
     def mirror(payload: MirrorRequest) -> dict[str, Any]:
         return fleet.store_mirror(payload)
 
-    @router.get("/mirror/{origin}/hashes")
+    @router.get("/mirror/{origin}/hashes", dependencies=[key])
     def mirror_hashes(origin: str) -> dict[str, Any]:
         return fleet.mirror_hashes(origin)
 
-    @router.post("/adopt")
+    @router.post("/adopt", dependencies=[key])
     def adopt(payload: AdoptRequest) -> dict[str, Any]:
         return fleet.adopt(payload)
 
-    @router.get("/adoptions")
+    @router.get("/adoptions", dependencies=[key])
     def adoptions(origin: str | None = None) -> list[dict[str, Any]]:
         items = fleet.adoptions.read()["items"]
         return [a for a in items if origin is None or a.get("origin") == origin]
 
-    @router.post("/adoptions")
+    @router.post("/adoptions", dependencies=[key])
     def record(payload: AdoptionRecord) -> dict[str, Any]:
         return {"added": fleet.record_adoptions(payload.items)}
 
-    @router.post("/monitor/pass")
+    @router.post("/monitor/pass", dependencies=[key])
     def monitor_now() -> dict[str, Any]:
         return fleet.monitor_pass()
 

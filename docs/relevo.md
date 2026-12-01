@@ -44,7 +44,7 @@ con hash verificado y resumen de cambios. Nunca hace merge ni toca el árbol loc
 
 ## Equipos
 
-Se configuran en `config/relevo-hosts.json`: bridges, `projects_root`, proxy SOCKS de
+Se configuran en el registro local `~/.config/codex-bridge/flota.json` (comando `flota`, ver `docs/flota.md`): bridges, `projects_root`, proxy SOCKS de
 Tailscale y `landing_workspace`. La Mac ya tiene su entrada (`enabled: false`): sólo falta
 completar su URL de Bridge y la carpeta de proyectos.
 
@@ -63,7 +63,7 @@ completar su URL de Bridge y la carpeta de proyectos.
 
 - `relevo ir <equipo>` funciona desde **Lenovo, Batata o Mac** hacia cualquiera de los otros. El origen se detecta
   por el nombre del equipo (`match_hostnames`); no hay destinos fijos en el código.
-- `config/relevo-hosts.json` v2: `bridges` son las URLs que usa el propio equipo para leer sus Bridges;
+- Registro (antes `config/relevo-hosts.json`) v2: `bridges` son las URLs que usa el propio equipo para leer sus Bridges;
   `tailnet_bridge` es la URL por **IP de Tailscale** (`http://100.x.y.z:8000`) con la que los otros llegan a su
   Bridge PROD (la Mac no resuelve los nombres `*.ts.net`, por eso IP). `socks5` es el proxy de salida de ESE equipo.
 - App: menú **«Pasar a otro equipo»**. Lista los otros equipos con su etiqueta; un equipo que no responde aparece

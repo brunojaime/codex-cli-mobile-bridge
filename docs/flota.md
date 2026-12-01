@@ -3,9 +3,37 @@
 01/12/2026. Los tres Bridges PROD (Lenovo, Mac, Batata) trabajan como una sola flota. El front
 muestra en una sola lista los chats de los tres, con la etiqueta del equipo donde corre cada uno.
 
+## Registro local de equipos (sin equipos en el código)
+
+- Cada equipo tiene su registro privado en `~/.config/codex-bridge/flota.json` (carpeta 700,
+  archivo 600; `FLEET_REGISTRY` lo cambia). Lo usan la flota del Bridge y `relevo`. El repo no
+  trae ningún equipo: `config/relevo-hosts.json` salió del repositorio.
+- **Sin registro el Bridge funciona solo**, como siempre: `/fleet` no existe (404), no hay
+  vigilancia, espejo ni preguntas, el front no muestra el panel de equipos y los chats se crean en
+  ese Bridge. Es el caso de un Bridge en una sola PC.
+- **Clave de la flota** (`fleet_key` en el registro, o `FLEET_KEY`): los endpoints entre Bridges
+  (`status`, `peers`, `path`, listado de `placements`, `preferences`, `mirror`, `adopt`, `adoptions`,
+  `monitor/pass`, `overload`, `simulate-down`) exigen la cabecera `X-Fleet-Key`; sin ella o con otra
+  responden 403. Lo que usa el front (`overview`, crear/consultar/responder una ubicación) queda
+  abierto como el resto del Bridge. Un registro sin clave deja la flota deshabilitada. La clave no se
+  imprime ni se registra; entre equipos viaja en cabecera (a curl, por archivo temporal 600).
+- Comando `flota` (`scripts/flota.py`):
+
+  ```
+  flota listar | estado | ruta
+  flota asociar mac --label Mac --tailnet-bridge https://mac…:8444 --app-url … --hostname mac-mini --ssh usuario@mac
+  flota asociar lenovo … --preguntar      # Lenovo con asterisco
+  flota quitar batata
+  flota clave nueva | huella               # sólo muestra la huella
+  flota importar viejo.json                # migrar un archivo de equipos
+  flota copiar batata                      # copia el registro (con la clave) por ssh
+  ```
+
+  Después de asociar, quitar o rotar la clave, copiá el registro a los demás equipos.
+
 ## Reglas
 
-- **Orden**: Mac → Lenovo* → Batata (`fleet.order` en `config/relevo-hosts.json`).
+- **Orden**: Mac → Lenovo* → Batata (`fleet.order` en el registro local).
 - **La Mac atiende siempre** salvo «cargada»: memoria libre < 12 % (macOS: nivel de memoria < 15),
   presión de memoria PSI > 25 sostenida durante 2 minutos, o 3 trabajos o más en cola.
   No se cambia de equipo para ganar velocidad.
