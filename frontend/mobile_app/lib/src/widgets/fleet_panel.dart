@@ -125,7 +125,9 @@ class FleetPanel extends StatelessWidget {
                       ),
                       title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                       subtitle: Text(
-                        s.workspaceName,
+                        s.placementReason == null
+                            ? s.workspaceName
+                            : '${s.workspaceName} · ${s.placementReason}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 11),
