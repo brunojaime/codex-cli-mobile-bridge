@@ -510,8 +510,14 @@ class Fleet:
                 got_sessions, got_questions = [], []
                 if with_sessions:
                     try:
-                        rows = fs.http_json("GET", url.rstrip("/") + "/sessions?compact=true",
-                                            socks5=peer_socks, timeout=12) or []
+                        try:  # listado paginado: liviano aunque el equipo tenga cientos de chats
+                            rows = (fs.http_json("GET", url.rstrip("/") + f"/sessions/page?limit={min(limit, 100)}",
+                                                 socks5=peer_socks, timeout=12) or {}).get("items") or []
+                        except fs.FleetHttpError as exc:
+                            if exc.status not in (404, 405):
+                                raise
+                            rows = fs.http_json("GET", url.rstrip("/") + "/sessions?compact=true",
+                                                socks5=peer_socks, timeout=20) or []
                         rows = [r for r in rows if not r.get("archived_at")][:limit]
                         for r in rows:
                             got_sessions.append({
@@ -525,7 +531,7 @@ class Fleet:
                                 "last_message_preview": r.get("last_message_preview"),
                                 "running": bool(r.get("has_pending_messages")),
                             })
-                    except fs.FleetHttpError as exc:
+                    except Exception as exc:  # un equipo lento o raro no tumba el panel
                         log.info("fleet overview: sesiones de %s no disponibles: %s", name, exc)
                 if name == me:
                     got_questions = self.list_placements("question", 20)

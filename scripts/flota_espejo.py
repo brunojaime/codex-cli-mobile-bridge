@@ -75,10 +75,13 @@ def collect(bridges: list[str], recent_s: float, fenced: dict) -> list[dict]:
     out = []
     for base in bridges:
         try:
-            rows = fs.http_json("GET", base.rstrip("/") + "/sessions?compact=true", timeout=20) or []
+            rows = (fs.http_json("GET", base.rstrip("/") + "/sessions/page?limit=100", timeout=20) or {}).get("items") or []
         except fs.FleetHttpError as exc:
-            log(f"aviso: no pude leer {base}: {exc}")
-            continue
+            try:
+                rows = fs.http_json("GET", base.rstrip("/") + "/sessions?compact=true", timeout=30) or []
+            except fs.FleetHttpError:
+                log(f"aviso: no pude leer {base}: {exc}")
+                continue
         for s in rows:
             if s.get("archived_at") or s["id"] in fenced:
                 continue
@@ -90,8 +93,8 @@ def collect(bridges: list[str], recent_s: float, fenced: dict) -> list[dict]:
                                       timeout=20)
             except fs.FleetHttpError:
                 detail = None
-            provider = s.get("provider_session_id") or ""
-            agents = (s.get("agent_configuration") or {}).get("agents") or []
+            provider = (detail or {}).get("provider_session_id") or s.get("provider_session_id") or ""
+            agents = ((detail or s).get("agent_configuration") or {}).get("agents") or []
             if isinstance(agents, dict):
                 agents = list(agents.values())
             generator = next((a for a in agents if a.get("agent_id") == "generator"), {})
