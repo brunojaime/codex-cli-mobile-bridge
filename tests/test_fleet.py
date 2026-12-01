@@ -145,6 +145,9 @@ class FakeNet:
             return {"job_id": "job-x"}
         if url.endswith("/fleet/preferences") or url.endswith("/fleet/adoptions"):
             return {"ok": True}
+        if "/sessions/page" in url:
+            return {"items": [{"id": f"{host}-old", "title": "t", "updated_at": "2026-12-01T00:00:00Z",
+                               "has_pending_messages": host == "lenovo"}]}
         if "/sessions?compact" in url:
             return [{"id": f"{host}-old", "title": "t", "updated_at": "2026-12-01T00:00:00Z",
                      "has_pending_messages": host == "lenovo"}]
