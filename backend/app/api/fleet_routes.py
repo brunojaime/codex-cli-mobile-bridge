@@ -84,6 +84,9 @@ class MirrorSession(BaseModel):
     bridge: str | None = None
     transcript_sha: str | None = None
     transcript_gz_b64: str | None = None
+    # envío incremental: sólo lo agregado al final desde `transcript_offset` (bytes)
+    transcript_append_gz_b64: str | None = None
+    transcript_offset: int | None = None
 
 
 class MirrorRequest(BaseModel):
@@ -101,6 +104,14 @@ class AdoptRequest(BaseModel):
 
 class AdoptionRecord(BaseModel):
     items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class Fleet:
@@ -584,23 +595,43 @@ class Fleet:
                 except ValueError:
                     meta = {}
             # sólo se actualizan los campos enviados: un aviso «ya no está activo» no borra el resto
-            meta.update({k: v for k, v in s.model_dump(exclude={"transcript_gz_b64"}).items()
+            transcript_fields = {"transcript_gz_b64", "transcript_append_gz_b64", "transcript_offset",
+                                 "transcript_sha"}
+            meta.update({k: v for k, v in s.model_dump(exclude=transcript_fields).items()
                          if v is not None or k not in meta})
             meta["received_at"] = time.time()
+            raw_path = folder / f"{s.id}.jsonl"
             if s.transcript_gz_b64:
-                blob = base64.b64decode(s.transcript_gz_b64)
-                raw = gzip.decompress(blob)
+                raw = gzip.decompress(base64.b64decode(s.transcript_gz_b64))
                 if s.transcript_sha and hashlib.sha256(raw).hexdigest() != s.transcript_sha:
                     raise HTTPException(422, f"Transcripción alterada en {s.id}")
-                tmp = folder / f"{s.id}.jsonl.gz.tmp"
-                tmp.write_bytes(blob)
-                tmp.replace(folder / f"{s.id}.jsonl.gz")
+                tmp = folder / f"{s.id}.jsonl.tmp"
+                tmp.write_bytes(raw)
+                tmp.replace(raw_path)
+                (folder / f"{s.id}.jsonl.gz").unlink(missing_ok=True)
+                meta["transcript_sha"] = hashlib.sha256(raw).hexdigest()
+                meta["transcript_size"] = len(raw)
+                stored += 1
+            elif s.transcript_append_gz_b64:
+                extra = gzip.decompress(base64.b64decode(s.transcript_append_gz_b64))
+                current = raw_path.stat().st_size if raw_path.exists() else -1
+                if current != s.transcript_offset:
+                    raise HTTPException(409, f"Desfase en {s.id}: tengo {current} bytes, llegó desde {s.transcript_offset}")
+                with open(raw_path, "ab") as fh:
+                    fh.write(extra)
+                digest = file_sha256(raw_path)
+                if s.transcript_sha and digest != s.transcript_sha:
+                    with open(raw_path, "r+b") as fh:
+                        fh.truncate(current)
+                    raise HTTPException(422, f"Transcripción alterada en {s.id}")
+                meta["transcript_sha"] = digest
+                meta["transcript_size"] = current + len(extra)
                 stored += 1
             meta_path.write_text(json.dumps(meta, ensure_ascii=False))
         self._mark_seen(req.origin, "mirror")
         return {"origin": req.origin, "sessions": len(req.sessions), "transcripts": stored}
 
-    def mirror_hashes(self, origin: str) -> dict[str, str | None]:
+    def mirror_hashes(self, origin: str) -> dict[str, dict | None]:
         folder = fs.mirror_dir(origin)
         out = {}
         for meta_path in folder.glob("*.json"):
@@ -608,8 +639,11 @@ class Fleet:
                 meta = json.loads(meta_path.read_text())
             except ValueError:
                 continue
-            has_transcript = (folder / f"{meta['id']}.jsonl.gz").exists()
-            out[meta["id"]] = meta.get("transcript_sha") if has_transcript else None
+            raw_path = folder / f"{meta['id']}.jsonl"
+            if raw_path.exists() and meta.get("transcript_sha"):
+                out[meta["id"]] = {"sha": meta["transcript_sha"], "size": raw_path.stat().st_size}
+            else:
+                out[meta["id"]] = None
         return out
 
     def _mark_seen(self, host: str, how: str) -> None:
@@ -667,11 +701,13 @@ class Fleet:
                 continue
             title = f"{(meta.get('title') or 'Chat')[:150]} (desde {fs.label(hosts, req.origin)})"
             provider = meta.get("provider_session_id") or ""
-            transcript = folder / f"{sid}.jsonl.gz"
+            transcript = folder / f"{sid}.jsonl"
+            legacy = folder / f"{sid}.jsonl.gz"
             try:
-                if provider.startswith("claude:") and transcript.exists():
+                if provider.startswith("claude:") and (transcript.exists() or legacy.exists()):
                     claude_id = provider.split(":", 1)[1]
-                    text = gzip.decompress(transcript.read_bytes()).decode("utf-8", errors="replace")
+                    blob = transcript.read_bytes() if transcript.exists() else gzip.decompress(legacy.read_bytes())
+                    text = blob.decode("utf-8", errors="replace")
                     src_ws = meta.get("workspace_path") or ""
                     if src_ws and src_ws != workspace:
                         text = text.replace(json.dumps(src_ws)[1:-1], json.dumps(workspace)[1:-1])
