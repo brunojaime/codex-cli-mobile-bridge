@@ -13,6 +13,7 @@ from backend.app.api.routes import ensure_dev_stage_chat_run, get_container, rou
 from backend.app.api.objective_team_routes import router as objective_team_router
 from backend.app.api.quality_routes import router as quality_router
 from backend.app.api.relevo_routes import router as relevo_router
+from backend.app.api.fleet_routes import install_fleet
 from backend.app.api.agent_launch_routes import router as agent_launch_router
 from backend.app.api.agent_proposal_routes import router as agent_proposal_router
 from backend.app.api.work_routes import router as work_router, get_work
@@ -50,6 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(work_router, prefix="/api/v1")
     app.include_router(meeting_intake_router)
     app.include_router(meeting_intake_router, prefix="/api/v1")
+    install_fleet(app, container)
     return app
 
 

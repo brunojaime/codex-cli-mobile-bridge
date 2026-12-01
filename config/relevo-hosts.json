@@ -15,7 +15,13 @@
    "projects_root": "/home/brunojaime/Documents/Projects",
    "socks5": null,
    "landing_workspace": "/home/brunojaime/Documents/Projects/cli-codex-project",
-   "syncthing_device": "7JCXGQX-2DXJ3FU-BVBSQNE-GJMW2HB-2DXM7UL-356FIDV-SV6VPP4-PVE2ZAJ"
+   "syncthing_device": "7JCXGQX-2DXJ3FU-BVBSQNE-GJMW2HB-2DXM7UL-356FIDV-SV6VPP4-PVE2ZAJ",
+   "app_url": "https://brunojaime-lenovo-v15-g3-iap.tail0302c4.ts.net",
+   "mirror": true,
+   "mirror_bridges": [
+    "http://127.0.0.1:8000",
+    "http://127.0.0.1:8001"
+   ]
   },
   "batata": {
    "label": "Batata",
@@ -30,7 +36,8 @@
    "projects_root": "/home/batata/Projects",
    "socks5": "127.0.0.1:1055",
    "landing_workspace": "/home/batata/Projects/codex-cli-mobile-bridge",
-   "syncthing_device": "QOCZYHH-VFKSWCN-JJVHY36-2KQKW77-6EKYK3W-564LL23-4HW6HCX-OWBBDQW"
+   "syncthing_device": "QOCZYHH-VFKSWCN-JJVHY36-2KQKW77-6EKYK3W-564LL23-4HW6HCX-OWBBDQW",
+   "app_url": "http://batata-default-string.tail0302c4.ts.net:8000"
   },
   "mac": {
    "label": "Mac",
@@ -47,8 +54,29 @@
    "socks5": null,
    "landing_workspace": "/Users/brunojaime/Projects",
    "syncthing_device": "S76AFZD-USCB6BY-EHYUSKU-UPMIVQA-R24TR2C-FV2Y6DD-KB4JYQU-DX2GKQ5",
-   "note": "Bridge PROD único en la Mac (launchd com.nienfos.bridge-prod, ~/BridgeProd), proveedor Claude."
+   "note": "Bridge PROD único en la Mac (launchd com.nienfos.bridge-prod, ~/BridgeProd), proveedor Claude.",
+   "app_url": "https://mac-mini-bruno.tail0302c4.ts.net:8444"
   }
  },
- "_doc": "Malla de relevo: cualquier equipo puede pasar trabajo a cualquier otro. bridges = URLs que usa el propio equipo para leer sus Bridges; tailnet_bridge = URL por IP de Tailscale con la que los OTROS equipos llegan a su Bridge PROD; socks5 = proxy que usa ESE equipo para salir a Tailscale (null = directo)."
+ "_doc": "Malla de relevo: cualquier equipo puede pasar trabajo a cualquier otro. bridges = URLs que usa el propio equipo para leer sus Bridges; tailnet_bridge = URL por IP de Tailscale con la que los OTROS equipos llegan a su Bridge PROD; socks5 = proxy que usa ESE equipo para salir a Tailscale (null = directo).",
+ "fleet": {
+  "order": [
+   "mac",
+   "lenovo",
+   "batata"
+  ],
+  "confirm_hosts": [
+   "lenovo"
+  ],
+  "question_timeout_s": 180,
+  "remember_hours": 4,
+  "sustain_s": 120,
+  "min_available_pct": 12,
+  "max_psi_some_avg60": 25,
+  "min_macos_memory_level": 15,
+  "queue_limit": 3,
+  "adopt_after_s": 300,
+  "mirror_recent_s": 7200
+ },
+ "_fleet_doc": "Flota: orden Mac → Lenovo* → Batata. Lenovo (confirm_hosts) pide confirmación antes de usarse; sin respuesta en question_timeout_s va al siguiente. app_url = URL que usa el celular; mirror = equipo cuyos chats activos se copian para continuidad."
 }
