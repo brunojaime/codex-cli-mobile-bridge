@@ -21,6 +21,8 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_session_summary.dart';
+import '../models/fleet.dart';
+import '../widgets/fleet_panel.dart';
 import '../models/chat_message.dart';
 import '../models/chat_turn_summary.dart';
 import '../models/agent_configuration.dart';
@@ -512,6 +514,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Map<String, DateTime> _sessionReadMarkers = <String, DateTime>{};
   final Map<String, int> _visibleSessionLimitsByGroup = <String, int>{};
   ServerProfile? _activeServer;
+  FleetOverview? _fleetOverview;
+  Timer? _fleetTimer;
+  bool _fleetRefreshing = false;
+  final Set<String> _fleetBusyQuestions = <String>{};
+  final Set<String> _fleetNotifiedQuestions = <String>{};
   ServerHealth? _activeServerHealth;
   ProdUpdateStatus? _prodUpdateStatus;
   ServerCapabilities? _activeServerCapabilities;
@@ -947,7 +954,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         if (!mounted) return;
         _notificationsReady = true;
         await _openPendingChatNotification();
+        unawaited(_refreshFleet());
       });
+      _fleetTimer = Timer.periodic(
+          const Duration(seconds: 20), (_) => unawaited(_refreshFleet()));
     } else {
       _notificationsReady = true;
       WidgetsBinding.instance.addPostFrameCallback((_) => _openPendingChatNotification());
@@ -956,6 +966,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _fleetTimer?.cancel();
     HardwareKeyboard.instance.removeHandler(_handleGlobalShortcut);
     _runsMonitor?.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -1169,7 +1180,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   if (_chatController.isLoadingSessionList)
                     const LinearProgressIndicator(),
                   Expanded(
-                    child: sessionGroups.isEmpty
+                    child: sessionGroups.isEmpty && _fleetOverview == null
                         ? Center(
                             child: Text(
                               _sidebarWorkspaces.isEmpty
@@ -1182,7 +1193,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               style: const TextStyle(color: Color(0xFF939BAD)),
                             ),
                           )
-                        : ListView(children: sessionGroups),
+                        : ListView(children: <Widget>[
+                            if (_fleetOverview != null) _buildFleetPanel(context),
+                            ...sessionGroups,
+                          ]),
                   ),
                 ],
               ),
@@ -4361,6 +4375,15 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     String? agentProfileId,
     bool turnSummariesEnabled = false,
   }) async {
+    final fleet = _fleetOverview;
+    if (fleet != null && fleet.hosts.length > 1) {
+      final handled = await _placeNewChat(
+        workspace,
+        agentProfileId: agentProfileId,
+        turnSummariesEnabled: turnSummariesEnabled,
+      );
+      if (handled) return;
+    }
     await _chatController.createNewSessionWithProfile(
       workspacePath: workspace.path,
       agentProfileId: agentProfileId,
@@ -4642,6 +4665,8 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     _lastObservedSessionId = null;
     _updateStickToBottom(true);
     await _serverProfileStore.saveActiveProfileId(profile.id);
+    if (_fleetOverview != null) setState(() => _fleetOverview = null);
+    unawaited(_refreshFleet());
 
     var didConnect = false;
     try {
@@ -5065,6 +5090,149 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     await _serverProfileStore.saveSidebarExpanded(nextValue);
   }
 
+  // ------------------------------------------------------------ flota de equipos
+  Future<void> _refreshFleet() async {
+    if (_fleetRefreshing || !mounted) return;
+    final controller = _chatController;
+    _fleetRefreshing = true;
+    try {
+      final overview = await controller.apiClient.fleetOverview();
+      if (!mounted || controller != _chatController) return;
+      setState(() => _fleetOverview = overview);
+      if (overview != null) _notifyFleetQuestions(overview);
+    } catch (_) {
+      // Informativo: si no responde se conserva lo último que se vio.
+    } finally {
+      _fleetRefreshing = false;
+    }
+  }
+
+  void _notifyFleetQuestions(FleetOverview overview) {
+    for (final q in overview.questions) {
+      if (!_fleetNotifiedQuestions.add(q.id)) continue;
+      unawaited(widget.notificationService.showChatCompleted(
+        ChatCompletedNotification(
+          id: q.id.hashCode & 0x7fffffff,
+          title: q.questionText ?? '¿Lo corro en la Lenovo?',
+          body: 'Sin respuesta va a ${q.fallbackLabel ?? 'Batata'} en '
+              '${((q.secondsLeft ?? 180) / 60).ceil()} min. Abrí la app para responder.',
+          channel: ChatNotificationChannel.generic,
+        ),
+      ).catchError((Object _) {}));
+    }
+  }
+
+  Widget _buildFleetPanel(BuildContext context) {
+    return FleetPanel(
+      key: const ValueKey('fleet-panel'),
+      overview: _fleetOverview!,
+      busyQuestionIds: _fleetBusyQuestions,
+      selectedSessionId: _chatController.selectedSessionId,
+      onOpenSession: (session) {
+        _closeSidebarIfDrawer(context);
+        unawaited(_openFleetSession(session));
+      },
+      onAnswer: (question, choice) => unawaited(_answerFleetQuestion(question, choice)),
+    );
+  }
+
+  String _normalizeUrl(String url) => url.trim().replaceAll(RegExp(r'/+$'), '');
+
+  Future<void> _openFleetSession(FleetSession session) async {
+    final url = session.appUrl;
+    if (url == null || url.isEmpty) {
+      _showNotificationNotice('No sé cómo llegar a ${session.hostLabel} desde la app.');
+      return;
+    }
+    final target = _normalizeUrl(url);
+    final active = _normalizeUrl(_activeServer?.baseUrl ?? widget.initialApiBaseUrl);
+    if (target != active) {
+      ServerProfile? profile =
+          _serverProfiles.where((p) => _normalizeUrl(p.baseUrl) == target).firstOrNull;
+      try {
+        profile ??= await _addServerProfile(session.hostLabel, target);
+      } catch (error) {
+        _showNotificationNotice('No pude conectar con ${session.hostLabel}.');
+        return;
+      }
+      if (profile == null || !await _switchToServer(profile)) return;
+    }
+    await _chatController.refreshSessions();
+    await _chatController.selectSession(session.id);
+  }
+
+  Future<void> _answerFleetQuestion(FleetPlacement question, String choice) async {
+    setState(() => _fleetBusyQuestions.add(question.id));
+    try {
+      final url = question.answerUrl;
+      final client = url == null || url.isEmpty
+          ? _chatController.apiClient
+          : ApiClient(baseUrl: _normalizeUrl(url));
+      final result = await client.answerPlacement(question.id, choice);
+      if (result.isPlaced) {
+        _showNotificationNotice('Chat nuevo en ${result.resultLabel}: ${result.reason ?? ''}');
+      } else if (result.isFailed) {
+        _showNotificationNotice('No se pudo crear el chat: ${result.error ?? ''}');
+      }
+    } catch (error) {
+      _showNotificationNotice('No pude responder la pregunta: $error');
+    } finally {
+      if (mounted) setState(() => _fleetBusyQuestions.remove(question.id));
+      unawaited(_refreshFleet());
+    }
+  }
+
+  /// Chat nuevo con el selector de equipo. Devuelve false si hay que crearlo como antes.
+  Future<bool> _placeNewChat(
+    Workspace workspace, {
+    String? agentProfileId,
+    bool turnSummariesEnabled = false,
+  }) async {
+    final client = _chatController.apiClient;
+    FleetPlacement placement;
+    try {
+      placement = await client.createPlacement(
+        workspacePath: workspace.path,
+        agentProfileId: agentProfileId,
+        turnSummariesEnabled: turnSummariesEnabled,
+        originHost: _fleetOverview?.self,
+        clientRequestId: 'app-${DateTime.now().microsecondsSinceEpoch}',
+      );
+    } catch (_) {
+      return false;
+    }
+    if (!mounted) return true;
+    if (placement.isQuestion) {
+      final resolved = await showDialog<FleetPlacement>(
+        context: context,
+        builder: (_) => FleetPlacementDialog(client: client, initial: placement),
+      );
+      unawaited(_refreshFleet());
+      if (resolved == null) return true; // sigue pendiente en el panel de equipos
+      placement = resolved;
+    }
+    final sessionId = placement.resultSessionId;
+    if (placement.isFailed || sessionId == null) {
+      _showNotificationNotice(
+          'No se pudo crear el chat en ${placement.resultLabel ?? 'otro equipo'}. ${placement.error ?? ''}');
+      return true;
+    }
+    _showNotificationNotice('Chat nuevo en ${placement.resultLabel}: ${placement.reason ?? ''}');
+    await _openFleetSession(FleetSession(
+      host: placement.resultHost ?? '',
+      hostLabel: placement.resultLabel ?? '',
+      appUrl: placement.resultHost == _fleetOverview?.self
+          ? (_activeServer?.baseUrl ?? widget.initialApiBaseUrl)
+          : placement.resultAppUrl,
+      id: sessionId,
+      title: '',
+      workspaceName: workspace.name,
+      running: false,
+    ));
+    unawaited(_refreshFleet());
+    return true;
+  }
+
   Future<ServerProfile?> _addServerProfile(String name, String baseUrl) async {
     final normalizedBaseUrl = baseUrl.trim().replaceAll(RegExp(r'/$'), '');
     final client = ApiClient(baseUrl: normalizedBaseUrl);
@@ -5111,6 +5279,13 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                     fontSize: 16, fontWeight: FontWeight.w600, letterSpacing: -0.1),
               ),
             ),
+            if (_fleetOverview != null && _fleetOverview!.selfLabel.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              FleetHostBadge(
+                key: const ValueKey('fleet-current-host'),
+                label: _fleetOverview!.selfLabel,
+              ),
+            ],
             if (_activeServerHealth?.environmentIdentity != null) ...[
               const SizedBox(width: 8),
               _EnvironmentIdentityBadge(
@@ -5139,9 +5314,11 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
 
   String _buildAppBarSubtitle({required bool isCompactAppBar}) {
     final segments = <String>[
-      _activeServer != null
-          ? 'Servidor: ${_activeServer!.name}'
-          : 'Los comandos corren en esta máquina',
+      _fleetOverview != null && _fleetOverview!.selfLabel.isNotEmpty
+          ? 'Corre en ${_fleetOverview!.selfLabel}'
+          : _activeServer != null
+              ? 'Servidor: ${_activeServer!.name}'
+              : 'Los comandos corren en esta máquina',
     ];
     final currentSession = _chatController.currentSession;
     if (currentSession != null) {
