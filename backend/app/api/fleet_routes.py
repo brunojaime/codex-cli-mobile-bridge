@@ -95,6 +95,13 @@ class MirrorRequest(BaseModel):
     sessions: list[MirrorSession] = Field(default_factory=list)
 
 
+class SimulateDownRequest(BaseModel):
+    host: str = Field(..., pattern=r"^[a-z0-9-]+$")
+    minutes: float = Field(default=15, gt=0, le=240)
+    only_sessions: list[str] | None = None
+    reason: str = Field(default="prueba de continuidad", max_length=200)
+
+
 class AdoptRequest(BaseModel):
     origin: str = Field(..., pattern=r"^[a-z0-9-]+$")
     session_ids: list[str] | None = None
@@ -127,6 +134,7 @@ class Fleet:
         self.prefs = fs.JsonStore(sd / "preferencias.json", {"remember": {}})
         self.adoptions = fs.JsonStore(sd / "adopciones.json", {"items": []})
         self.seen = fs.JsonStore(sd / "vistos.json", {"hosts": {}})
+        self.simulation = fs.JsonStore(sd / "simulacion.json", {"down": {}})
         self._cache: dict[str, tuple[float, Any]] = {}
         self._cache_lock = threading.Lock()
         self._stop = threading.Event()
@@ -203,8 +211,17 @@ class Fleet:
             "ts": time.time(),
         }
 
+    def simulated_down(self, host: str) -> dict[str, Any] | None:
+        """Corte simulado (pruebas): este Bridge trata a `host` como caído hasta `until`."""
+        rec = (self.simulation.read().get("down") or {}).get(host)
+        if rec and float(rec.get("until", 0)) > time.time():
+            return rec
+        return None
+
     def peer_status(self, host: str, *, fresh: bool = False) -> dict[str, Any] | None:
         hosts, _cfg, me = self.config
+        if host != me and self.simulated_down(host):
+            return None
         if host == me:
             return self._cached("status:self", 0 if fresh else 5, self.local_status)
 
@@ -647,6 +664,9 @@ class Fleet:
         return out
 
     def _mark_seen(self, host: str, how: str) -> None:
+        if self.simulated_down(host):
+            return
+
         def apply(data):
             rec = data["hosts"].setdefault(host, {})
             rec["last_ok"] = time.time()
@@ -771,6 +791,9 @@ class Fleet:
             pending = [json.loads(p.read_text()) for p in fs.mirror_dir(origin).glob("*.json")]
             adopted = self.adopted_ids(origin)
             todo = [m["id"] for m in pending if m.get("active") and m["id"] not in adopted]
+            simulated = self.simulated_down(origin)
+            if simulated and simulated.get("only_sessions") is not None:
+                todo = [sid for sid in todo if sid in simulated["only_sessions"]]
             if not todo:
                 continue
             coordinator = next((h for h in cfg["order"] if h != origin and statuses.get(h) is not None), None)
@@ -881,6 +904,25 @@ def install_fleet(app: FastAPI, container: Any) -> Fleet | None:
         fs.force_file().unlink(missing_ok=True)
         fleet.invalidate("status")
         return {"cleared": True}
+
+    @router.post("/simulate-down")
+    def simulate_down(payload: SimulateDownRequest) -> dict[str, Any]:
+        rec = {"until": time.time() + payload.minutes * 60, "since": time.time(),
+               "only_sessions": payload.only_sessions, "reason": payload.reason}
+        fleet.simulation.update(lambda d: d.setdefault("down", {}).__setitem__(payload.host, rec))
+        fleet.invalidate("status")
+        return rec
+
+    @router.delete("/simulate-down/{host}")
+    def end_simulation(host: str) -> dict[str, Any]:
+        fleet.simulation.update(lambda d: d.setdefault("down", {}).pop(host, None))
+        fleet.invalidate("status")
+        return {"ended": host}
+
+    @router.delete("/preferences/{host}")
+    def forget(host: str) -> dict[str, Any]:
+        fleet.prefs.update(lambda d: d.setdefault("remember", {}).pop(host, None))
+        return {"remember": fleet.remembered()}
 
     @router.post("/preferences")
     def preferences(payload: PreferencesRequest) -> dict[str, Any]:
