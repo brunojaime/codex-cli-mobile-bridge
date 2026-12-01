@@ -1,4 +1,5 @@
 import '../models/relevo.dart';
+import '../models/fleet.dart';
 import '../models/run_overview.dart';
 import 'dart:convert';
 
@@ -377,6 +378,74 @@ class ApiClient {
     });
     _historyQueue = operation.then<void>((_) {}, onError: (Object _, StackTrace __) {});
     return operation;
+  }
+
+  /// Flota: equipos, chats de todos y preguntas pendientes. Null si el Bridge no la tiene.
+  Future<FleetOverview?> fleetOverview({int limit = 40}) async {
+    final response = await _client
+        .get(Uri.parse('$baseUrl/fleet/overview?limit=$limit'))
+        .timeout(const Duration(seconds: 25));
+    if (response.statusCode == 404) return null;
+    if (response.statusCode != 200) {
+      throw Exception('Failed to fetch fleet overview: ${response.body}');
+    }
+    return FleetOverview.fromJson(
+      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+    );
+  }
+
+  /// Pide al selector de equipo un chat nuevo (Mac → Lenovo* → Batata).
+  Future<FleetPlacement> createPlacement({
+    String? title,
+    String? workspacePath,
+    String? agentProfileId,
+    bool turnSummariesEnabled = false,
+    String? originHost,
+    String? clientRequestId,
+  }) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/fleet/placements'),
+      headers: const {'Content-Type': 'application/json'},
+      body: jsonEncode(<String, dynamic>{
+        if (title != null) 'title': title,
+        if (workspacePath != null) 'workspace_path': workspacePath,
+        if (agentProfileId != null) 'agent_profile_id': agentProfileId,
+        'turn_summaries_enabled': turnSummariesEnabled,
+        if (originHost != null) 'origin_host': originHost,
+        if (clientRequestId != null) 'client_request_id': clientRequestId,
+      }),
+    );
+    if (response.statusCode != 201 && response.statusCode != 200) {
+      throw Exception('Failed to place chat: ${response.body}');
+    }
+    return FleetPlacement.fromJson(
+      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+    );
+  }
+
+  Future<FleetPlacement> getPlacement(String id) async {
+    final response = await _client.get(Uri.parse('$baseUrl/fleet/placements/$id'));
+    if (response.statusCode != 200) {
+      throw Exception('Failed to read placement: ${response.body}');
+    }
+    return FleetPlacement.fromJson(
+      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+    );
+  }
+
+  /// choice: `yes`, `yes_4h` o `no`.
+  Future<FleetPlacement> answerPlacement(String id, String choice) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/fleet/placements/$id/answer'),
+      headers: const {'Content-Type': 'application/json'},
+      body: jsonEncode(<String, dynamic>{'choice': choice, 'by': 'titular'}),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('Failed to answer placement: ${response.body}');
+    }
+    return FleetPlacement.fromJson(
+      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+    );
   }
 
   Future<ServerHealth> getHealth() async {
