@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Espejo de chats activos hacia los otros equipos (continuidad de la flota).
 
-Corre cada minuto en los equipos con `"mirror": true` en config/relevo-hosts.json (la Lenovo),
+Corre cada minuto en los equipos con `"mirror": true` en el registro local de equipos (~/.config/codex-bridge/flota.json) (la Lenovo),
 como proceso corto (timer de systemd/launchd): no queda nada residente en memoria.
 
 Cada pasada:

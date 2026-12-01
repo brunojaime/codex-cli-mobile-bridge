@@ -48,10 +48,41 @@ DEFAULT_FLEET = {
 
 
 # ------------------------------------------------------------------ configuración
-def hosts_file() -> Path:
-    return Path(os.environ.get("FLEET_HOSTS_FILE")
+# El registro de equipos vive FUERA del repo, en custodia de cada equipo (permisos 600). Sin
+# registro el Bridge funciona solo, como siempre: no hay /fleet, ni vigilancia, ni espejo.
+KEY_HEADER = "X-Fleet-Key"
+
+
+def registry_file() -> Path:
+    return Path(os.environ.get("FLEET_REGISTRY")
+                or os.environ.get("FLEET_HOSTS_FILE")
                 or os.environ.get("RELEVO_HOSTS_FILE")
-                or REPO_ROOT / "config" / "relevo-hosts.json")
+                or Path.home() / ".config" / "codex-bridge" / "flota.json")
+
+
+hosts_file = registry_file  # nombre anterior
+
+
+def read_registry() -> dict[str, Any]:
+    return json.loads(registry_file().read_text())
+
+
+def fleet_key() -> str | None:
+    """Clave compartida de la flota (nunca se imprime ni se registra)."""
+    key = os.environ.get("FLEET_KEY")
+    if key:
+        return key.strip() or None
+    try:
+        key = read_registry().get("fleet_key")
+    except (OSError, ValueError):
+        return None
+    return key.strip() if isinstance(key, str) and key.strip() else None
+
+
+def key_matches(given: str | None) -> bool:
+    import hmac
+    key = fleet_key()
+    return bool(key and given and hmac.compare_digest(key.encode(), given.encode()))
 
 
 def state_dir() -> Path:
@@ -61,7 +92,7 @@ def state_dir() -> Path:
 
 
 def load_config() -> tuple[dict[str, dict], dict[str, Any]]:
-    raw = json.loads(hosts_file().read_text())
+    raw = read_registry()
     fleet = {**DEFAULT_FLEET, **(raw.get("fleet") or {})}
     return raw["hosts"], fleet
 
@@ -107,14 +138,29 @@ class FleetHttpError(RuntimeError):
 
 def http_json(method: str, url: str, body: Any = None, *, socks5: str | None = None,
               timeout: float = 10) -> Any:
-    """JSON por HTTP. Con `socks5` (Tailscale userspace) se usa curl con el proxy."""
+    """JSON por HTTP con la clave de la flota. Con `socks5` (Tailscale userspace) usa curl.
+
+    La clave nunca va en la línea de comandos: a curl se le pasa en un archivo temporal 600.
+    """
+    key = fleet_key()
     if socks5:
+        import tempfile
         cmd = ["curl", "-sS", "-m", str(int(timeout)), "--socks5-hostname", socks5, "-X", method,
                "-H", "Content-Type: application/json", "-w", "\n%{http_code}", url]
         if body is not None:
             cmd += ["--data-binary", "@-"]
-        res = subprocess.run(cmd, input=json.dumps(body) if body is not None else None,
-                             text=True, capture_output=True, timeout=timeout + 5)
+        conf = None
+        try:
+            if key:
+                fd, conf = tempfile.mkstemp(prefix="flota-", suffix=".curl")
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(f'header = "{KEY_HEADER}: {key}"\n')
+                cmd += ["-K", conf]
+            res = subprocess.run(cmd, input=json.dumps(body) if body is not None else None,
+                                 text=True, capture_output=True, timeout=timeout + 5)
+        finally:
+            if conf:
+                Path(conf).unlink(missing_ok=True)
         if res.returncode != 0:
             raise FleetHttpError(f"{url}: {res.stderr.strip()[-200:]}")
         payload, _, code = res.stdout.rpartition("\n")
@@ -122,8 +168,10 @@ def http_json(method: str, url: str, body: Any = None, *, socks5: str | None = N
             raise FleetHttpError(f"{url}: HTTP {code} {payload[:300]}", int(code or 0))
         return json.loads(payload) if payload else None
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers[KEY_HEADER] = key
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
