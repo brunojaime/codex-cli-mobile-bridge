@@ -54,6 +54,23 @@ def parse_ts(value: str | None) -> float:
         return 0.0
 
 
+def sha256_file_upto(path: Path, size: int) -> str:
+    digest = hashlib.sha256()
+    left = size
+    with open(path, "rb") as fh:
+        while left > 0:
+            chunk = fh.read(min(1 << 20, left))
+            if not chunk:
+                break
+            digest.update(chunk)
+            left -= len(chunk)
+    return digest.hexdigest()
+
+
+def prefix_sha256(path: Path, size: int) -> str:
+    return sha256_file_upto(path, size)
+
+
 def summarize(detail: dict, limit: int = 6) -> str:
     msgs = [m for m in detail.get("messages", []) if m.get("visibility", "visible") == "visible"
             and m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()]
@@ -215,9 +232,26 @@ def main() -> int:
         for item in by_id.values():
             entry = dict(item)
             got = texts.get(item["id"])
-            if got and known.get(item["id"]) != got[1]:
-                entry["transcript_gz_b64"] = base64.b64encode(gzip.compress(got[0].read_bytes())).decode()
-                sent_bytes += len(entry["transcript_gz_b64"])
+            have = known.get(item["id"])
+            if isinstance(have, str):  # receptor anterior: sólo informa el hash
+                have = {"sha": have, "size": None}
+            if got and (not have or have.get("sha") != got[1]):
+                path, _sha = got
+                size = path.stat().st_size
+                offset = (have or {}).get("size")
+                if offset and offset < size and prefix_sha256(path, offset) == have.get("sha"):
+                    with open(path, "rb") as fh:
+                        fh.seek(offset)
+                        extra = fh.read(size - offset)
+                    entry["transcript_append_gz_b64"] = base64.b64encode(gzip.compress(extra)).decode()
+                    entry["transcript_offset"] = offset
+                    entry["transcript_sha"] = sha256_file_upto(path, size)
+                    sent_bytes += len(entry["transcript_append_gz_b64"])
+                else:
+                    data = path.read_bytes()  # el archivo sigue creciendo: hash de lo que se manda
+                    entry["transcript_sha"] = hashlib.sha256(data).hexdigest()
+                    entry["transcript_gz_b64"] = base64.b64encode(gzip.compress(data)).decode()
+                    sent_bytes += len(entry["transcript_gz_b64"])
             payload.append(entry)
         if args.dry_run:
             report["peers"][name] = f"dry-run: {len(payload)} chats"
