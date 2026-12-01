@@ -2,6 +2,7 @@ import base64
 import gzip
 import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -156,12 +157,15 @@ class FakeNet:
         raise AssertionError(f"llamada inesperada {method} {url}")
 
 
+TEST_KEY = "clave-de-prueba-no-real"
+
+
 @pytest.fixture()
 def fleet_env(tmp_path, monkeypatch):
     hosts = json.loads(json.dumps(HOSTS))
     hosts["mac"]["projects_root"] = str(tmp_path / "mac")
     (tmp_path / "mac" / "patsa").mkdir(parents=True)
-    cfg = {"hosts": hosts, "fleet": {"question_timeout_s": 180}}
+    cfg = {"hosts": hosts, "fleet": {"question_timeout_s": 180}, "fleet_key": TEST_KEY}
     path = tmp_path / "hosts.json"
     path.write_text(json.dumps(cfg))
     monkeypatch.setenv("FLEET_HOSTS_FILE", str(path))
@@ -176,7 +180,8 @@ def fleet_env(tmp_path, monkeypatch):
     app = FastAPI()
     fleet = fleet_routes.install_fleet(app, container)
     fleet.tracker.sample = lambda: {"available_pct": 50}
-    return SimpleNamespace(client=TestClient(app), fleet=fleet, net=net, service=service, tmp=tmp_path)
+    return SimpleNamespace(client=TestClient(app, headers={fs.KEY_HEADER: TEST_KEY}),
+                           anon=TestClient(app), app=app, fleet=fleet, net=net, service=service, tmp=tmp_path)
 
 
 def overload_mac(env):
@@ -292,7 +297,7 @@ def test_mirror_then_monitor_adopts_on_mac_once(fleet_env, monkeypatch):
     (mac_root / "patsa").mkdir(parents=True)
     hosts = json.loads(json.dumps(HOSTS))
     hosts["mac"]["projects_root"] = str(mac_root)
-    (fleet_env.tmp / "hosts.json").write_text(json.dumps({"hosts": hosts}))
+    (fleet_env.tmp / "hosts.json").write_text(json.dumps({"hosts": hosts, "fleet_key": TEST_KEY}))
     src_ws = "/home/u/Documents/Projects/patsa"
     text = json.dumps({"cwd": src_ws, "msg": "hola"}) + "\n"
     r = fleet_env.client.post("/fleet/mirror", json=_mirror_payload(src_ws, text)).json()
@@ -387,3 +392,90 @@ def test_mirror_rejects_tampered_transcript(fleet_env):
 def test_pack_roundtrip():
     assert fs.unpack_text(fs.pack_text("ñandú")) == "ñandú"
     assert gzip.decompress(base64.b64decode(fs.pack_text("a"))) == b"a"
+
+
+# ------------------------------------------------------------------ registro local y clave
+def test_peer_endpoints_require_the_fleet_key(fleet_env):
+    anon, wrong = fleet_env.anon, TestClient(fleet_env.app, headers={fs.KEY_HEADER: "otra"})
+    for method, path, body in [("get", "/fleet/status", None), ("get", "/fleet/peers", None),
+                               ("get", "/fleet/path?path=/tmp", None),
+                               ("get", "/fleet/placements?status=question", None),
+                               ("post", "/fleet/mirror", {"origin": "lenovo", "sessions": []}),
+                               ("get", "/fleet/mirror/lenovo/hashes", None),
+                               ("post", "/fleet/adopt", {"origin": "lenovo"}),
+                               ("get", "/fleet/adoptions", None),
+                               ("post", "/fleet/preferences", {"remember": {"lenovo": 1}}),
+                               ("post", "/fleet/overload", {"minutes": 1}),
+                               ("post", "/fleet/simulate-down", {"host": "lenovo", "minutes": 1}),
+                               ("post", "/fleet/monitor/pass", None)]:
+        for client in (anon, wrong):
+            res = getattr(client, method)(path, **({"json": body} if body is not None else {}))
+            assert res.status_code == 403, (path, res.status_code)
+    # lo que usa el front sigue abierto como el resto del Bridge
+    assert anon.get("/fleet/overview?sessions=false").status_code == 200
+    placed = anon.post("/fleet/placements", json={"title": "abierto"})
+    assert placed.status_code == 201
+    assert anon.get(f"/fleet/placements/{placed.json()['id']}").status_code == 200
+
+
+def test_without_registry_the_bridge_works_alone(tmp_path, monkeypatch):
+    for var in ("FLEET_HOSTS_FILE", "RELEVO_HOSTS_FILE", "FLEET_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("FLEET_REGISTRY", str(tmp_path / "no-existe" / "flota.json"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app = FastAPI()
+    assert fleet_routes.install_fleet(app, SimpleNamespace()) is None
+    client = TestClient(app)
+    assert client.get("/fleet/status").status_code == 404
+    assert client.get("/fleet/overview").status_code == 404
+    assert fs.registry_file() == tmp_path / "no-existe" / "flota.json"
+    monkeypatch.delenv("FLEET_REGISTRY")
+    assert fs.registry_file() == tmp_path / ".config" / "codex-bridge" / "flota.json"
+
+
+def test_registry_without_key_disables_the_fleet(tmp_path, monkeypatch):
+    path = tmp_path / "flota.json"
+    path.write_text(json.dumps({"hosts": HOSTS}))
+    monkeypatch.delenv("FLEET_KEY", raising=False)
+    monkeypatch.setenv("FLEET_REGISTRY", str(path))
+    monkeypatch.setenv("FLEET_STATE_DIR", str(tmp_path / "state"))
+    assert fleet_routes.install_fleet(FastAPI(), SimpleNamespace()) is None
+
+
+def test_http_json_sends_key_without_exposing_it_on_the_command_line(tmp_path, monkeypatch):
+    path = tmp_path / "flota.json"
+    path.write_text(json.dumps({"hosts": {}, "fleet_key": TEST_KEY}))
+    monkeypatch.setenv("FLEET_REGISTRY", str(path))
+    seen = {}
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_urlopen(req, timeout):
+        seen["header"] = req.get_header(fs.KEY_HEADER.capitalize())
+        return Resp()
+
+    monkeypatch.setattr(fs.urllib.request, "urlopen", fake_urlopen)
+    real = fs.http_json
+    assert real("GET", "http://peer/fleet/status") == {"ok": True}
+    assert seen["header"] == TEST_KEY
+
+    def fake_run(cmd, **kw):
+        seen["argv"] = list(cmd)
+        conf = cmd[cmd.index("-K") + 1]
+        seen["conf"] = Path(conf).read_text()
+        seen["conf_mode"] = Path(conf).stat().st_mode & 0o777
+        return SimpleNamespace(returncode=0, stdout='{"ok": 1}\n200', stderr="")
+
+    monkeypatch.setattr(fs.subprocess, "run", fake_run)
+    assert real("GET", "http://peer/fleet/status", socks5="127.0.0.1:1055") == {"ok": 1}
+    assert TEST_KEY not in " ".join(seen["argv"])
+    assert TEST_KEY in seen["conf"] and seen["conf_mode"] == 0o600
+    assert not Path(seen["argv"][seen["argv"].index("-K") + 1]).exists()
