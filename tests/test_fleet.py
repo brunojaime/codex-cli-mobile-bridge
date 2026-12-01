@@ -297,7 +297,8 @@ def test_mirror_then_monitor_adopts_on_mac_once(fleet_env, monkeypatch):
     text = json.dumps({"cwd": src_ws, "msg": "hola"}) + "\n"
     r = fleet_env.client.post("/fleet/mirror", json=_mirror_payload(src_ws, text)).json()
     assert r["transcripts"] == 1
-    assert fleet_env.client.get("/fleet/mirror/lenovo/hashes").json() == {"chat-1": fs.sha256(text)}
+    assert fleet_env.client.get("/fleet/mirror/lenovo/hashes").json() == {
+        "chat-1": {"sha": fs.sha256(text), "size": len(text.encode())}}
     # la Lenovo deja de responder: primera pasada marca el corte, sin adoptar
     fleet_env.net.status["lenovo"] = None
     first = fleet_env.fleet.monitor_pass()
@@ -328,6 +329,28 @@ def test_adopt_skips_missing_folder_and_idle_chats(fleet_env):
     assert res["results"][0]["status"] == "failed" and "no existe" in res["results"][0]["error"]
     fleet_env.client.post("/fleet/mirror", json=_mirror_payload("/x", text, active=False))
     assert fleet_env.client.post("/fleet/adopt", json={"origin": "lenovo"}).json()["results"] == []
+
+
+def test_mirror_appends_only_the_new_tail(fleet_env):
+    first = "uno\n"
+    fleet_env.client.post("/fleet/mirror", json=_mirror_payload("/x", first))
+    full = first + "dos\n"
+    tail = {"origin": "lenovo", "sessions": [{
+        "id": "chat-1", "active": True, "transcript_sha": fs.sha256(full), "transcript_offset": len(first),
+        "transcript_append_gz_b64": fs.pack_text("dos\n")}]}
+    assert fleet_env.client.post("/fleet/mirror", json=tail).json()["transcripts"] == 1
+    stored = fs.mirror_dir("lenovo") / "chat-1.jsonl"
+    assert stored.read_text() == full
+    meta = json.loads((fs.mirror_dir("lenovo") / "chat-1.json").read_text())
+    assert meta["title"] == "Arreglo" and meta["transcript_size"] == len(full)
+    # un desfase se rechaza sin tocar lo guardado
+    tail["sessions"][0]["transcript_offset"] = 1
+    assert fleet_env.client.post("/fleet/mirror", json=tail).status_code == 409
+    # un agregado con hash incorrecto se deshace
+    bad = {"origin": "lenovo", "sessions": [{"id": "chat-1", "transcript_sha": "x" * 64,
+           "transcript_offset": len(full), "transcript_append_gz_b64": fs.pack_text("tres\n")}]}
+    assert fleet_env.client.post("/fleet/mirror", json=bad).status_code == 422
+    assert stored.read_text() == full
 
 
 def test_mirror_rejects_tampered_transcript(fleet_env):
