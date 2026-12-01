@@ -322,6 +322,31 @@ def test_mirror_then_monitor_adopts_on_mac_once(fleet_env, monkeypatch):
     assert fleet_env.client.get("/fleet/adoptions?origin=lenovo").json()[0]["origin_session_id"] == "chat-1"
 
 
+def test_simulated_outage_only_adopts_the_chosen_chats(fleet_env):
+    mac_root = fleet_env.tmp / "mac"
+    hosts = json.loads((fleet_env.tmp / "hosts.json").read_text())
+    text = "{}\n"
+    payload = _mirror_payload("/home/u/Documents/Projects/patsa", text)
+    payload["sessions"].append({**payload["sessions"][0], "id": "chat-real",
+                                "provider_session_id": None, "transcript_gz_b64": None, "transcript_sha": None})
+    fleet_env.client.post("/fleet/mirror", json=payload)
+    fleet_env.client.post("/fleet/simulate-down", json={"host": "lenovo", "minutes": 10, "only_sessions": ["chat-1"]})
+    assert fleet_env.fleet.peer_status("lenovo") is None
+    fleet_env.fleet.monitor_pass()
+    # un espejo durante el corte simulado no borra el comienzo del corte
+    fleet_env.client.post("/fleet/mirror", json={"origin": "lenovo", "sessions": []})
+
+    def backdate(data):
+        data["hosts"]["lenovo"]["down_since"] = time.time() - 400
+    fleet_env.fleet.seen.update(backdate)
+    res = fleet_env.fleet.monitor_pass()
+    adopted = [r["origin_session_id"] for r in res["actions"][0]["result"]["results"]]
+    assert adopted == ["chat-1"]
+    assert str(mac_root / "patsa") == res["actions"][0]["result"]["results"][0]["workspace_path"]
+    fleet_env.client.delete("/fleet/simulate-down/lenovo")
+    assert fleet_env.fleet.peer_status("lenovo", fresh=True) is not None
+
+
 def test_adopt_skips_missing_folder_and_idle_chats(fleet_env):
     text = "{}\n"
     fleet_env.client.post("/fleet/mirror", json=_mirror_payload("/home/u/Documents/Projects/nada", text))
