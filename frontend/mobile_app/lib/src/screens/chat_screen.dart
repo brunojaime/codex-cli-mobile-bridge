@@ -5323,6 +5323,11 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     final currentSession = _chatController.currentSession;
     if (currentSession != null) {
       segments.add(currentSession.workspaceName);
+      final placementReason =
+          _fleetOverview?.sessionById(currentSession.id)?.placementReason;
+      if (placementReason != null && placementReason.isNotEmpty) {
+        segments.add('Equipo elegido: $placementReason');
+      }
       final statusLine = currentSession.conversationProduct?.statusLine.trim();
       if (statusLine != null && statusLine.isNotEmpty) {
         segments.add(statusLine);

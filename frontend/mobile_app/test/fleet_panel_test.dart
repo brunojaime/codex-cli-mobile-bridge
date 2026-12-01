@@ -45,7 +45,8 @@ FleetOverview _overview() => FleetOverview.fromJson(<String, dynamic>{
       'sessions': [
         {'host': 'mac', 'host_label': 'Mac', 'id': 'aqui', 'title': 'Chat local'},
         {'host': 'lenovo', 'host_label': 'Lenovo', 'app_url': 'https://lenovo.ts.net', 'id': 'remoto',
-         'title': 'Chat en Lenovo', 'workspace_name': 'patsa', 'running': true},
+         'title': 'Chat en Lenovo', 'workspace_name': 'patsa', 'running': true,
+         'placement': {'reason': 'Mac cargada; Lenovo confirmada por titular'}},
       ],
       'questions': [_question()],
     });
@@ -72,6 +73,7 @@ void main() {
     expect(find.textContaining('Sin respuesta va a Batata en 2:'), findsOneWidget);
     expect(find.text('En otros equipos (1 · 1 trabajando)'), findsOneWidget);
     expect(find.text('Chat local'), findsNothing);
+    expect(find.text('patsa · Mac cargada; Lenovo confirmada por titular'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('fleet-answer-no')));
     await tester.tap(find.byKey(const ValueKey('fleet-answer-yes-4h')));
