@@ -38,6 +38,99 @@ class FleetHostBadge extends StatelessWidget {
   }
 }
 
+/// Dato chico de en qué equipos corre un proyecto: «Corre en Batata».
+class FleetProjectHosts extends StatelessWidget {
+  const FleetProjectHosts({super.key, required this.overview, required this.labels});
+
+  final FleetOverview overview;
+  final List<String> labels;
+
+  Color _colorFor(String label) {
+    for (final h in overview.hosts) {
+      if (h.label == label) return fleetHostColor(h);
+    }
+    return _okColor;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (labels.isEmpty) return const SizedBox.shrink();
+    return Wrap(
+      spacing: 4,
+      runSpacing: 2,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: <Widget>[
+        const Icon(Icons.dns_outlined, size: 12, color: Color(0xFF939BAD)),
+        const Text('Corre en',
+            style: TextStyle(fontSize: 11, color: Color(0xFF939BAD))),
+        for (final label in labels)
+          FleetHostBadge(label: label, color: _colorFor(label)),
+      ],
+    );
+  }
+}
+
+/// Chat de otro equipo dentro de la lista de su proyecto; tocarlo lo abre en ese equipo.
+class FleetSessionTile extends StatelessWidget {
+  const FleetSessionTile({
+    super.key,
+    required this.session,
+    required this.onTap,
+    this.selected = false,
+    this.hostColor = _okColor,
+  });
+
+  final FleetSession session;
+  final VoidCallback onTap;
+  final bool selected;
+  final Color hostColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final preview = (session.lastMessagePreview ?? '').trim();
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 2),
+      decoration: BoxDecoration(
+        color: selected ? const Color(0xFF26282E) : Colors.transparent,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: ListTile(
+        key: ValueKey('fleet-project-session-${session.host}-${session.id}'),
+        selected: selected,
+        selectedTileColor: Colors.transparent,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(
+          children: <Widget>[
+            Flexible(
+              child: Text(session.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+            ),
+            const SizedBox(width: 6),
+            FleetHostBadge(label: session.hostLabel, color: hostColor),
+          ],
+        ),
+        subtitle: Text(
+          session.placementReason != null
+              ? session.placementReason!
+              : preview.isNotEmpty
+                  ? preview
+                  : 'Corre en ${session.hostLabel}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 12, color: Color(0xFF939BAD)),
+        ),
+        trailing: session.running
+            ? const SizedBox(
+                width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+            : const Icon(Icons.open_in_new_rounded, size: 16, color: Color(0xFF939BAD)),
+        onTap: onTap,
+      ),
+    );
+  }
+}
+
 /// Panel del costado: estado de los equipos, preguntas «¿Lo corro en la Lenovo?»
 /// y los chats que corren en los otros equipos, en la misma lista.
 class FleetPanel extends StatelessWidget {
@@ -48,8 +141,12 @@ class FleetPanel extends StatelessWidget {
     required this.onAnswer,
     this.busyQuestionIds = const <String>{},
     this.selectedSessionId,
+    this.showSessionsElsewhere = true,
   });
 
+  /// Con los chats ya repartidos dentro de cada proyecto no hace falta la
+  /// lista aparte «En otros equipos».
+  final bool showSessionsElsewhere;
   final FleetOverview overview;
   final ValueChanged<FleetSession> onOpenSession;
   final void Function(FleetPlacement question, String choice) onAnswer;
@@ -97,7 +194,7 @@ class FleetPanel extends StatelessWidget {
                 onAnswer: (choice) => onAnswer(q, choice),
               ),
             ),
-          if (elsewhere.isNotEmpty)
+          if (showSessionsElsewhere && elsewhere.isNotEmpty)
             Theme(
               data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
               child: ExpansionTile(

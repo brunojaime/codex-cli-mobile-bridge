@@ -5096,7 +5096,7 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     final controller = _chatController;
     _fleetRefreshing = true;
     try {
-      final overview = await controller.apiClient.fleetOverview();
+      final overview = await controller.apiClient.fleetOverview(limit: 100);
       if (!mounted || controller != _chatController) return;
       setState(() => _fleetOverview = overview);
       if (overview != null) _notifyFleetQuestions(overview);
@@ -5128,12 +5128,20 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
       overview: _fleetOverview!,
       busyQuestionIds: _fleetBusyQuestions,
       selectedSessionId: _chatController.selectedSessionId,
+      showSessionsElsewhere: false,
       onOpenSession: (session) {
         _closeSidebarIfDrawer(context);
         unawaited(_openFleetSession(session));
       },
       onAnswer: (question, choice) => unawaited(_answerFleetQuestion(question, choice)),
     );
+  }
+
+  Color _fleetHostColorFor(String host) {
+    for (final h in _fleetOverview?.hosts ?? const <FleetHost>[]) {
+      if (h.name == host) return fleetHostColor(h);
+    }
+    return const Color(0xFF55D6BE);
   }
 
   String _normalizeUrl(String url) => url.trim().replaceAll(RegExp(r'/+$'), '');
@@ -6015,6 +6023,54 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
       );
     }
 
+    // Flota: los proyectos con chats en otros equipos (Mac, Batata, Lenovo)
+    // también se listan, con sus chats adentro y el equipo donde corren.
+    final fleet = _fleetOverview;
+    final remoteByProject = fleet == null || archivedOnly
+        ? const <String, List<FleetSession>>{}
+        : fleet.sessionsElsewhereByProject(query: _sessionSearch);
+    if (remoteByProject.isNotEmpty) {
+      final visibleKeys =
+          visibleWorkspaces.map((w) => fleetProjectKey(w.path)).toSet();
+      final knownByKey = <String, Workspace>{
+        for (final w in _chatController.workspaces) fleetProjectKey(w.path): w,
+      };
+      for (final entry in remoteByProject.entries) {
+        if (!visibleKeys.add(entry.key)) continue;
+        final first = entry.value.first;
+        visibleWorkspaces.add(knownByKey[entry.key] ??
+            Workspace(
+              name: first.workspaceName.isNotEmpty
+                  ? first.workspaceName
+                  : entry.key,
+              path: (first.workspacePath ?? '').isNotEmpty
+                  ? first.workspacePath!
+                  : entry.key,
+            ));
+      }
+      // Lo más reciente primero, mezclando equipos.
+      DateTime latestFor(Workspace w) {
+        DateTime best = DateTime(0);
+        for (final sess in groupedSessions[w.path] ?? const <ChatSessionSummary>[]) {
+          final t = sess.latestActivityAt;
+          if (t.isAfter(best)) best = t;
+        }
+        for (final r in remoteByProject[fleetProjectKey(w.path)] ?? const <FleetSession>[]) {
+          final t = r.updatedAt;
+          if (t != null && t.isAfter(best)) best = t;
+        }
+        return best;
+      }
+      final pinnedPaths = _sidebarWorkspaces.map((w) => w.path).toSet();
+      final pinned = visibleWorkspaces.where((w) => pinnedPaths.contains(w.path)).toList();
+      final rest = visibleWorkspaces.where((w) => !pinnedPaths.contains(w.path)).toList()
+        ..sort((a, b) => latestFor(b).compareTo(latestFor(a)));
+      visibleWorkspaces
+        ..clear()
+        ..addAll(pinned)
+        ..addAll(rest);
+    }
+
     for (final workspace in visibleWorkspaces) {
       final sessions =
           groupedSessions[workspace.path] ?? <ChatSessionSummary>[];
@@ -6036,9 +6092,18 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
         0,
         visibleSessions.length - displayedSessions.length,
       );
-      if ((archivedOnly || _sessionSearch.trim().isNotEmpty) && visibleSessions.isEmpty) {
+      final remoteSessions =
+          remoteByProject[fleetProjectKey(workspace.path)] ?? const <FleetSession>[];
+      if ((archivedOnly || _sessionSearch.trim().isNotEmpty) &&
+          visibleSessions.isEmpty &&
+          remoteSessions.isEmpty) {
         continue;
       }
+      final projectHostLabels = fleet == null || archivedOnly
+          ? const <String>[]
+          : fleet.projectHostLabels(fleetProjectKey(workspace.path),
+              hasLocalChats: visibleSessions.isNotEmpty);
+      final totalChatCount = visibleSessions.length + remoteSessions.length;
       final hasSelected = visibleSessions.any(
         (session) => session.id == _chatController.selectedSessionId,
       );
@@ -6163,7 +6228,7 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                             child: Text(
                               archivedOnly
                                   ? '${visibleSessions.length} archivado${visibleSessions.length == 1 ? '' : 's'}'
-                                  : '${visibleSessions.length} chat${visibleSessions.length == 1 ? '' : 's'}',
+                                  : '$totalChatCount chat${totalChatCount == 1 ? '' : 's'}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -6172,6 +6237,14 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                               ),
                             ),
                           ),
+                          if (projectHostLabels.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            FleetProjectHosts(
+                              key: ValueKey('project-hosts-${workspace.path}'),
+                              overview: fleet!,
+                              labels: projectHostLabels,
+                            ),
+                          ],
                           if (hasBackgroundActivity) ...[
                             const SizedBox(height: 6),
                             _ProjectStatusPill(
@@ -6286,7 +6359,7 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                       await _openWork(workspace);
                     }, icon: const Icon(Icons.playlist_play_rounded, size: 18), label: const Text('Backlog')),
                   ])),
-                  ...visibleSessions.isEmpty
+                  ...visibleSessions.isEmpty && remoteSessions.isEmpty
                     ? <Widget>[
                         Padding(
                           padding: EdgeInsets.fromLTRB(24, 0, 24, 16),
@@ -6314,6 +6387,11 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                               unreadCount: _unreadCountForSession(session),
                               selected: session.id ==
                                   _chatController.selectedSessionId,
+                              hostLabel: fleet != null &&
+                                      fleet.selfLabel.isNotEmpty &&
+                                      remoteSessions.isNotEmpty
+                                  ? fleet.selfLabel
+                                  : null,
                               onTap: () async {
                                 _closeSidebarIfDrawer(context);
                                 await _chatController.selectSession(session.id);
@@ -6327,6 +6405,21 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                                   session.id,
                                   archived: !archivedOnly,
                                 );
+                              },
+                            ),
+                          ),
+                        ),
+                        ...remoteSessions.map(
+                          (remote) => Padding(
+                            padding: const EdgeInsets.only(left: 10, right: 10),
+                            child: FleetSessionTile(
+                              session: remote,
+                              hostColor: _fleetHostColorFor(remote.host),
+                              selected: remote.id ==
+                                  _chatController.selectedSessionId,
+                              onTap: () {
+                                _closeSidebarIfDrawer(context);
+                                unawaited(_openFleetSession(remote));
                               },
                             ),
                           ),
@@ -6687,8 +6780,11 @@ class _SessionTile extends StatelessWidget {
     required this.onTap,
     required this.onRename,
     required this.onArchiveToggle,
+    this.hostLabel,
   });
 
+  /// Equipo donde corre el chat; sólo se muestra si el proyecto está repartido.
+  final String? hostLabel;
   final SessionActiveJobSummary? activeJobSummary;
   final SessionOutgoingUploadSummary? outgoingUploadSummary;
   final ChatSessionSummary session;
@@ -6750,20 +6846,28 @@ class _SessionTile extends StatelessWidget {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
           ),
-          title: Text(
-            displayTitle,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: session.isArchived
-                  ? const Color(0xFFCBCED7)
-                  : isWhatsAppIntake
-                      ? _colorFromHex(session.agentProfileColor)
-                      : titleColor,
-              fontSize: 15,
-              fontWeight: isActive ? FontWeight.w700 : FontWeight.w600,
+          title: Row(children: <Widget>[
+            Flexible(
+              child: Text(
+                displayTitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: session.isArchived
+                      ? const Color(0xFFCBCED7)
+                      : isWhatsAppIntake
+                          ? _colorFromHex(session.agentProfileColor)
+                          : titleColor,
+                  fontSize: 15,
+                  fontWeight: isActive ? FontWeight.w700 : FontWeight.w600,
+                ),
+              ),
             ),
-          ),
+            if (hostLabel != null) ...[
+              const SizedBox(width: 6),
+              FleetHostBadge(label: hostLabel!),
+            ],
+          ]),
           subtitle: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
