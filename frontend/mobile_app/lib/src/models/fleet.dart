@@ -1,4 +1,16 @@
-/// Flota de equipos (Mac, Lenovo, Batata): dónde corre cada chat y preguntas pendientes.
+// Flota de equipos (Mac, Lenovo, Batata): dónde corre cada chat y preguntas pendientes.
+
+/// Clave de proyecto común a todos los equipos: el nombre de la carpeta.
+/// Las rutas cambian entre equipos (`/home/x/Documents/Projects/p`,
+/// `/home/batata/Projects/p`, `/Users/x/Projects/p`) pero la carpeta no.
+String fleetProjectKey(String pathOrName) {
+  final parts = pathOrName
+      .replaceAll('\\', '/')
+      .split('/')
+      .where((s) => s.trim().isNotEmpty)
+      .toList();
+  return parts.isEmpty ? '' : parts.last.trim().toLowerCase();
+}
 class FleetHost {
   const FleetHost({
     required this.name,
@@ -62,6 +74,7 @@ class FleetSession {
     required this.title,
     required this.workspaceName,
     required this.running,
+    this.workspacePath,
     this.updatedAt,
     this.lastMessagePreview,
     this.placementReason,
@@ -77,6 +90,19 @@ class FleetSession {
   final DateTime? updatedAt;
   final String? lastMessagePreview;
   final String? placementReason;
+  final String? workspacePath;
+
+  /// Proyecto al que pertenece el chat, igual en todos los equipos.
+  String get projectKey => fleetProjectKey(
+      (workspacePath ?? '').trim().isNotEmpty ? workspacePath! : workspaceName);
+
+  bool matches(String query) {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return true;
+    return '$title ${lastMessagePreview ?? ''} $workspaceName $hostLabel'
+        .toLowerCase()
+        .contains(q);
+  }
 
   factory FleetSession.fromJson(Map<String, dynamic> json) {
     final placement = json['placement'] as Map<String, dynamic>?;
@@ -87,6 +113,7 @@ class FleetSession {
       id: json['id'] as String,
       title: (json['title'] as String?) ?? 'Chat',
       workspaceName: (json['workspace_name'] as String?) ?? '',
+      workspacePath: json['workspace_path'] as String?,
       running: json['running'] == true,
       updatedAt: DateTime.tryParse('${json['updated_at'] ?? ''}'),
       lastMessagePreview: json['last_message_preview'] as String?,
@@ -181,6 +208,38 @@ class FleetOverview {
 
   List<FleetSession> sessionsElsewhere() =>
       sessions.where((s) => s.host != self).toList();
+
+  /// Chats de los otros equipos agrupados por proyecto (clave de carpeta),
+  /// del más reciente al más viejo, filtrados por la búsqueda.
+  Map<String, List<FleetSession>> sessionsElsewhereByProject({String query = ''}) {
+    final out = <String, List<FleetSession>>{};
+    for (final s in sessionsElsewhere()) {
+      if (s.projectKey.isEmpty || !s.matches(query)) continue;
+      out.putIfAbsent(s.projectKey, () => <FleetSession>[]).add(s);
+    }
+    for (final list in out.values) {
+      list.sort((a, b) => (b.updatedAt ?? DateTime(0)).compareTo(a.updatedAt ?? DateTime(0)));
+    }
+    return out;
+  }
+
+  /// Equipos donde corre un proyecto, en el orden de la flota.
+  /// [hasLocalChats] suma el equipo conectado si el proyecto tiene chats acá.
+  List<String> projectHostLabels(String projectKey, {required bool hasLocalChats}) {
+    final names = <String>{
+      if (hasLocalChats && self != null) self!,
+      for (final s in sessions)
+        if (s.host != self && s.projectKey == projectKey) s.host,
+    };
+    final labels = <String>[];
+    for (final h in hosts) {
+      if (names.remove(h.name)) labels.add(h.label);
+    }
+    for (final n in names) {
+      labels.add(n == self && selfLabel.isNotEmpty ? selfLabel : n);
+    }
+    return labels;
+  }
 
   FleetSession? sessionById(String id) {
     for (final s in sessions) {
