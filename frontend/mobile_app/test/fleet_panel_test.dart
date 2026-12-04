@@ -125,4 +125,12 @@ void main() {
     expect(o.hosts.first.availablePct, 7.5);
     expect(o.questions.single.answerUrl, 'https://mac.ts.net:8444');
   });
+
+  test('a Bridge without fleet registry answers 404 and the panel stays hidden', () async {
+    final client = ApiClient(
+      baseUrl: 'https://solo.ts.net',
+      client: MockClient((request) async => http.Response('{"detail":"Not Found"}', 404)),
+    );
+    expect(await client.fleetOverview(), isNull);
+  });
 }
