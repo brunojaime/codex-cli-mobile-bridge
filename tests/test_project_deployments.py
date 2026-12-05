@@ -209,3 +209,44 @@ def test_source_failure_never_claims_release_equality(rig):
     assert result["comparison"] == "unknown"
     assert result["errors"]
     assert "private provider" not in json.dumps(result)
+
+
+def test_deployment_url_is_kept_and_only_https(rig, tmp_path):
+    record_deployment(
+        rig.path,
+        DeploymentRecord(
+            id="prod:url",
+            environment="prod",
+            status="published",
+            deployed_at="2026-12-05T12:00:00Z",
+            url="https://polobarber.com/",
+        ),
+    )
+    env = deployment_overview(rig.service)["projects"][0]["environments"][2]
+    assert env["current"]["url"] == "https://polobarber.com/"
+    for bad in ("http://x.com", "javascript:alert(1)", "https://user:pw@x.com", "ftp://x"):
+        with pytest.raises(ValueError):
+            DeploymentRecord(
+                id="x", environment="dev", status="published",
+                deployed_at="2026-12-05T12:00:00Z", url=bad,
+            )
+
+
+def test_index_records_carry_their_url(rig, tmp_path):
+    index = tmp_path / "index.json"
+    index.write_text(json.dumps({
+        "version": 1,
+        "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
+        "projects": [{
+            "workspace_path": str(rig.path),
+            "deployments": [{
+                "id": "cloudflare:x-qa:1", "environment": "qa", "status": "published",
+                "deployed_at": "2026-12-05T12:00:00Z", "release": None, "commit": None,
+                "url": "https://x-qa.nienfos.workers.dev",
+            }],
+            "errors": [],
+        }],
+    }))
+    qa = deployment_overview(rig.service, index_path=index)["projects"][0]["environments"][1]
+    assert qa["current"]["url"] == "https://x-qa.nienfos.workers.dev"
+    assert qa["current"]["source"] == "provider"

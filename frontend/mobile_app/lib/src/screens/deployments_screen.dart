@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../services/work_client.dart';
 
 class DeploymentsScreen extends StatefulWidget {
@@ -172,6 +173,52 @@ String _identity(Map<String, dynamic> record) {
   ].join(' · ');
 }
 
+/// The https URL where a deployment opens, or null.
+Uri? deploymentUrl(Map<String, dynamic>? record) {
+  final uri = Uri.tryParse('${record?['url'] ?? ''}');
+  return uri != null && uri.scheme == 'https' && uri.host.isNotEmpty
+      ? uri
+      : null;
+}
+
+String _shortUrl(Uri uri) =>
+    uri.host + (uri.path == '/' || uri.path.isEmpty ? '' : uri.path);
+
+Future<void> _open(BuildContext context, Uri uri) async {
+  final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+  if (!ok && context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudo abrir ${uri.host}.')));
+  }
+}
+
+class _OpenLink extends StatelessWidget {
+  const _OpenLink({required this.uri});
+  final Uri uri;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+      link: true,
+      label: 'Abrir ${uri.host}',
+      excludeSemantics: true,
+      child: InkWell(
+          onTap: () => _open(context, uri),
+          child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.open_in_new,
+                    size: 16, color: Theme.of(context).colorScheme.primary),
+                const SizedBox(width: 6),
+                Flexible(
+                    child: Text(_shortUrl(uri),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            color: Theme.of(context).colorScheme.primary,
+                            decoration: TextDecoration.underline))),
+              ]))));
+}
+
 String _status(dynamic value) => switch (value) {
       'published' => 'Publicado',
       'deploying' => 'En curso',
@@ -205,9 +252,11 @@ class _EnvironmentRow extends StatelessWidget {
                 ? '— Sin deploy registrado'
                 : '— Sin publicación activa'
         : '${identity.isEmpty ? 'Sin versión trazada' : identity}\n${_date(current['deployed_at'])} · Publicado';
+    final link = deploymentUrl(current);
     final content =
         Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text(subtitle),
+      if (link != null) _OpenLink(uri: link),
       if (latest != null && latest['id'] != current?['id'])
         Text(
             'Último intento: ${_status(latest['status'])} · ${_date(latest['deployed_at'])}',
@@ -240,12 +289,20 @@ class _EnvironmentRow extends StatelessWidget {
                 ListTile(
                     dense: true,
                     contentPadding: EdgeInsets.zero,
+                    trailing: deploymentUrl(record) == null
+                        ? null
+                        : IconButton(
+                            tooltip: 'Abrir ${deploymentUrl(record)!.host}',
+                            icon: const Icon(Icons.open_in_new),
+                            onPressed: () =>
+                                _open(context, deploymentUrl(record)!)),
                     title: Text(
                         '${_status(record['status'])} · ${_identity(record).isEmpty ? 'Sin versión trazada' : _identity(record)}'),
                     subtitle: Text(
                         '${_date(record['deployed_at'])} · ${switch (record['source']) {
                       'delivery' => 'Entrega verificada',
                       'preview' => 'Preview',
+                      'provider' => 'Cloudflare',
                       _ => 'Registro del proyecto'
                     }}\n${record['id']}'))
             ]),

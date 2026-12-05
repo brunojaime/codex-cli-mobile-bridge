@@ -84,6 +84,36 @@ Future<void> pump(WidgetTester tester, WorkClient client,
 }
 
 void main() {
+  test('deploymentUrl only accepts https URLs', () {
+    expect(deploymentUrl({'url': 'https://polobarber.com/'})?.host,
+        'polobarber.com');
+    expect(deploymentUrl({'url': 'http://polobarber.com/'}), isNull);
+    expect(deploymentUrl({'url': 'javascript:alert(1)'}), isNull);
+    expect(deploymentUrl({'url': null}), isNull);
+    expect(deploymentUrl(null), isNull);
+  });
+
+  testWidgets('each environment shows the URL to open it', (tester) async {
+    final p = project('Polo');
+    for (final env in (p['environments'] as List).cast<Map<String, dynamic>>()) {
+      final cur = env['current'] as Map<String, dynamic>?;
+      if (cur != null) {
+        cur['url'] = 'https://${env['name']}.polo.example/';
+        cur['source'] = 'provider';
+      }
+    }
+    final client = WorkClient('https://bridge.example',
+        client: MockClient((_) async =>
+            http.Response(jsonEncode({'projects': [p]}), 200)));
+    await pump(tester, client);
+    expect(find.text('dev.polo.example'), findsOneWidget);
+    expect(find.text('prod.polo.example'), findsOneWidget);
+    expect(find.widgetWithText(InkWell, 'prod.polo.example'), findsWidgets);
+    expect(find.byIcon(Icons.open_in_new), findsNWidgets(2));
+    await tester.pumpWidget(const SizedBox());
+    client.close();
+  });
+
   testWidgets(
       'global searches projects, scoped request sends exact project path',
       (tester) async {

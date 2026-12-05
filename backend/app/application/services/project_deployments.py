@@ -8,9 +8,24 @@ import fcntl
 import os
 from tempfile import NamedTemporaryFile
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+
+def _is_https_url(value):
+    try:
+        parsed = urlsplit(value)
+        return (
+            parsed.scheme == "https"
+            and bool(parsed.hostname)
+            and not parsed.username
+            and not parsed.password
+            and not any(c.isspace() for c in value)
+        )
+    except ValueError:
+        return False
 
 
 class DeploymentRecord(BaseModel):
@@ -21,6 +36,15 @@ class DeploymentRecord(BaseModel):
     deployed_at: datetime
     release: str | None = Field(default=None, min_length=1, max_length=200)
     commit: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{40,64}$")
+    # Where the deployed environment opens. Only absolute https URLs without credentials.
+    url: str | None = Field(default=None, max_length=500)
+
+    @field_validator("url")
+    @classmethod
+    def https_url(cls, value):
+        if value is not None and not _is_https_url(value):
+            raise ValueError("Deployment URL must be an absolute https URL")
+        return value
 
     @field_validator("deployed_at")
     @classmethod
@@ -95,6 +119,12 @@ def comparison(environments):
     return "same" if len(present) == 3 else "partial_same"
 
 
+def _safe_url(value):
+    """An optional URL from another service: kept only when it is a valid https URL."""
+    ok = isinstance(value, str) and len(value) <= 500 and _is_https_url(value)
+    return value if ok else None
+
+
 def deployment_overview(
     coordinator, previews=None, workspace_path=None, *, index_path=None
 ):
@@ -155,6 +185,7 @@ def deployment_overview(
                     deployed_at=row["updated_at"],
                     commit=receipt.get("commit"),
                     release=receipt.get("release"),
+                    url=_safe_url(receipt.get("url")),
                 )
                 records.append({**record.model_dump(mode="json"), "source": "delivery"})
             except (KeyError, TypeError, ValueError):
@@ -176,6 +207,7 @@ def deployment_overview(
                     id=f"preview:{preview['preview_id']}",
                     environment="dev",
                     status=status,
+                    url=_safe_url(preview.get("preview_url")),
                     deployed_at=(
                         preview.get("updated_at")
                         if status in {"disabled", "expired"}
