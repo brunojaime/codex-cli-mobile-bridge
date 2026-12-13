@@ -184,6 +184,16 @@ class Settings(BaseSettings):
     web_preview_smtp_use_tls: bool = True
     web_preview_smtp_implicit_tls: bool = False
     web_preview_smtp_timeout_seconds: float = 10.0
+    # «Mostrar»: envíos a Bruno y a clientes (docs/mostrar.md).
+    show_targets_file: str | None = None
+    show_whatsapp_url: str | None = None
+    show_whatsapp_key: str | None = None
+    show_email_from: str | None = None
+    show_email_smtp_host: str | None = None
+    show_email_smtp_port: int = 465
+    show_email_smtp_username: str | None = None
+    show_email_smtp_password: str | None = None
+    show_email_smtp_implicit_tls: bool = True
     sdd_file_max_bytes: int = 256_000
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
