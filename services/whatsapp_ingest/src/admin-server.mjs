@@ -63,10 +63,11 @@ refresh().catch(console.error); setInterval(() => refresh().catch(console.error)
 </body>
 </html>`
 
-export function createAdminServer({ state, host, port, logger }) {
-  const server = http.createServer((request, response) => {
+export function createAdminServer({ state, host, port, logger, outbound = null }) {
+  const server = http.createServer(async (request, response) => {
     const url = new URL(request.url || '/', 'http://localhost')
     const pathname = stripPublicPrefix(url.pathname)
+    if (pathname.startsWith('/api/outbound')) return handleOutbound(request, response, pathname, outbound, logger)
     if (request.method !== 'GET') return sendJson(response, 405, { error: 'method_not_allowed' })
 
     if (pathname === '/' || pathname === '/index.html') {
@@ -93,6 +94,43 @@ export function createAdminServer({ state, host, port, logger }) {
     logger.info({ host, port }, 'WhatsApp admin server listening')
   })
   return server
+}
+
+// Envíos «Mostrar» del Bridge. Clave en la cabecera x-outbound-key.
+export async function handleOutbound(request, response, pathname, outbound, logger) {
+  if (!outbound || !outbound.enabled) return sendJson(response, 503, { error: 'outbound_disabled' })
+  if (!outbound.authorized(request.headers['x-outbound-key'])) return sendJson(response, 401, { error: 'unauthorized' })
+  try {
+    if (pathname === '/api/outbound/targets' && request.method === 'GET') {
+      return sendJson(response, 200, await outbound.targets())
+    }
+    if (pathname === '/api/outbound' && request.method === 'POST') {
+      const body = await readBody(request, 24 * 1024 * 1024)
+      if (body === null) return sendJson(response, 413, { error: 'body_too_large' })
+      let parsed
+      try { parsed = JSON.parse(body) } catch { return sendJson(response, 400, { error: 'invalid_json' }) }
+      const result = await outbound.send(parsed)
+      return sendJson(response, result.status, result.payload)
+    }
+    return sendJson(response, 404, { error: 'not_found' })
+  } catch (error) {
+    logger?.warn({ err: { message: error?.message } }, 'Outbound request failed')
+    return sendJson(response, 502, { error: 'send_failed' })
+  }
+}
+
+function readBody(request, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    request.on('data', (chunk) => {
+      size += chunk.length
+      if (size > limit) { resolve(null); request.destroy(); return }
+      chunks.push(chunk)
+    })
+    request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    request.on('error', reject)
+  })
 }
 
 function stripPublicPrefix(pathname) {

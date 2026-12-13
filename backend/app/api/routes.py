@@ -4415,12 +4415,24 @@ async def post_message(
             )
         except DevPipelineError as exc:
             _raise_dev_pipeline_error(exc)
+    execution_message = None
+    try:
+        from backend.app.api.show_request_routes import service as _show_service
+
+        reminder = await run_in_threadpool(
+            _show_service(container).pending_reminder, payload.session_id
+        )
+        if reminder:
+            execution_message = f"{payload.message}\n\n{reminder}"
+    except Exception:  # noqa: BLE001 - «Mostrar» nunca bloquea un mensaje
+        execution_message = None
     try:
         job = await run_in_threadpool(
             service.submit_message,
             payload.message,
             session_id=payload.session_id,
             workspace_path=payload.workspace_path,
+            execution_message=execution_message,
             codex_options=codex_options,
         )
     except ValueError as exc:
