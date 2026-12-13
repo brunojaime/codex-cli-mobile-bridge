@@ -303,46 +303,7 @@ void main() {
 
     expect(sent, 1);
   });
-  testWidgets('«most» abre las opciones de mostrar y arma el pedido con dos toques',
-      (tester) async {
-    final controller = TextEditingController();
-    var sent = 0;
-    await tester.pumpWidget(_harness(
-      controller: controller,
-      onSend: () async {
-        sent++;
-        return true;
-      },
-    ));
-
-    await tester.enterText(find.byType(TextField), 'hacé lo de extras y most');
-    await tester.pump();
-    expect(find.byKey(const ValueKey<String>('show-palette')), findsOneWidget);
-    expect(find.text('¿A quién se lo muestro?'), findsOneWidget);
-    expect(find.text('Mostrale al cliente'), findsOneWidget);
-
-    await tester.tap(find.text('Mostrame'));
-    await tester.pump();
-    expect(controller.text, 'hacé lo de extras y mostrame ');
-    expect(find.text('¿Cómo te lo muestro?'), findsOneWidget);
-    expect(find.text('Parte'), findsOneWidget);
-
-    await tester.tap(find.text('Video'));
-    await tester.pump();
-    expect(controller.text, 'hacé lo de extras y mostrame video');
-    expect(find.byKey(const ValueKey<String>('show-palette')), findsNothing);
-    expect(sent, 0);
-  });
-
-  testWidgets('las opciones de mostrar no aparecen con un comando /', (tester) async {
-    final controller = TextEditingController();
-    await tester.pumpWidget(_harness(controller: controller));
-    await tester.enterText(find.byType(TextField), '/most');
-    await tester.pump();
-    expect(find.byKey(const ValueKey<String>('show-palette')), findsNothing);
-  });
 }
-
 
 Widget _harness({
   required TextEditingController controller,

@@ -37,7 +37,6 @@ import '../models/server_profile.dart';
 import '../models/session_detail.dart';
 import '../models/session_file.dart';
 import '../models/slash_command.dart';
-import '../models/show_vocabulary.dart';
 import '../models/workspace.dart';
 import '../services/api_client.dart';
 import '../services/message_outbox.dart';
@@ -8294,94 +8293,6 @@ class _SlashCommandPalette extends StatelessWidget {
   }
 }
 
-class _ShowPalette extends StatelessWidget {
-  const _ShowPalette({required this.suggestions, required this.onSelected});
-
-  final ShowSuggestions suggestions;
-  final ValueChanged<ShowSuggestionItem> onSelected;
-
-  @override
-  Widget build(BuildContext context) {
-    return DecoratedBox(
-      key: const ValueKey<String>('show-palette'),
-      decoration: BoxDecoration(
-        color: const Color(0xFF17181C),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: const Color(0xFF30333A)),
-      ),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 280),
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.only(bottom: 4),
-          children: <Widget>[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
-              child: Text(
-                suggestions.heading,
-                style: const TextStyle(
-                  color: Color(0xFF939BAD),
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-            for (final item in suggestions.items)
-              Material(
-                color: Colors.transparent,
-                child: InkWell(
-                  onTap: () => onSelected(item),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 9,
-                    ),
-                    child: Row(
-                      children: <Widget>[
-                        Icon(
-                          suggestions.kind == ShowSuggestionKind.audience
-                              ? Icons.person_outline_rounded
-                              : Icons.visibility_outlined,
-                          color: const Color(0xFF55D6BE),
-                          size: 18,
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Text(
-                                item.title,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                item.note == null
-                                    ? item.description
-                                    : '${item.description} · ${item.note}',
-                                style: const TextStyle(
-                                  color: Color(0xFFCBCED7),
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 class _Composer extends StatefulWidget {
   const _Composer({
     required this.sessionId,
@@ -8740,14 +8651,6 @@ class _ComposerState extends State<_Composer> {
               },
             ),
           ),
-        if (_slashQuery == null && _showSuggestions != null)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: _ShowPalette(
-              suggestions: _showSuggestions!,
-              onSelected: _applyShowSuggestion,
-            ),
-          ),
         if (widget.activeJobCount > 0)
           Padding(
             padding: const EdgeInsets.only(left: 12, bottom: 4),
@@ -8890,12 +8793,8 @@ class _ComposerState extends State<_Composer> {
     }
     final hasText = widget.controller.text.trim().isNotEmpty;
     final slashQuery = _slashQuery;
-    final showVisible = _showSuggestions != null;
-    final showChanged = showVisible || _showPaletteVisible;
-    _showPaletteVisible = showVisible;
     if (_hasText != hasText ||
         slashQuery != null ||
-        showChanged ||
         _slashCommandErrorText != null) {
       setState(() {
         _hasText = hasText;
@@ -8911,37 +8810,6 @@ class _ComposerState extends State<_Composer> {
       });
     }
     _emitDraftChanged();
-  }
-
-  bool _showPaletteVisible = false;
-
-  /// Opciones de «mostrame / mostrale al cliente / mostranos» para el texto
-  /// antes del cursor (vocabulario en models/show_vocabulary.dart).
-  ShowSuggestions? get _showSuggestions {
-    final value = widget.controller.value;
-    final selection = value.selection;
-    if (!selection.isValid || !selection.isCollapsed) {
-      return null;
-    }
-    final offset = selection.baseOffset.clamp(0, value.text.length);
-    return showSuggestionsFor(value.text.substring(0, offset));
-  }
-
-  void _applyShowSuggestion(ShowSuggestionItem item) {
-    final suggestions = _showSuggestions;
-    if (suggestions == null) {
-      return;
-    }
-    final value = widget.controller.value;
-    final cursor = value.selection.baseOffset.clamp(0, value.text.length);
-    final before = value.text.substring(0, suggestions.replaceStart);
-    final after = value.text.substring(cursor);
-    final inserted = before + item.insertText;
-    widget.controller.value = TextEditingValue(
-      text: inserted + after,
-      selection: TextSelection.collapsed(offset: inserted.length),
-    );
-    _composerFocusNode.requestFocus();
   }
 
   String? get _slashQuery {
