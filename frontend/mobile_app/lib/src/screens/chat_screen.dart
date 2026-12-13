@@ -23,6 +23,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/chat_session_summary.dart';
 import '../models/fleet.dart';
 import '../widgets/fleet_panel.dart';
+import '../widgets/show_panel.dart';
 import '../models/chat_message.dart';
 import '../models/chat_turn_summary.dart';
 import '../models/agent_configuration.dart';
@@ -1855,6 +1856,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   },
                   onRetry: _chatController.retryOutbox,
                   onDiscard: _chatController.discardOutbox,
+                ),
+                ShowPanel(
+                  baseUrl: _activeServer?.baseUrl ?? widget.initialApiBaseUrl,
+                  sessionId: _chatController.selectedSessionId,
+                  composerController: _textController,
+                  enablePolling: widget.enableServerBootstrap,
                 ),
                 _Composer(
                   sessionId: _chatController.selectedSessionId,
