@@ -28,10 +28,10 @@ class ShowPanel extends StatefulWidget {
   final bool enablePolling;
 
   @override
-  State<ShowPanel> createState() => _ShowPanelState();
+  State<ShowPanel> createState() => ShowPanelState();
 }
 
-class _ShowPanelState extends State<ShowPanel> {
+class ShowPanelState extends State<ShowPanel> {
   late ShowRequestClient _client;
   List<ShowRequest> _items = <ShowRequest>[];
   Timer? _timer;
@@ -125,6 +125,9 @@ class _ShowPanelState extends State<ShowPanel> {
     }
   }
 
+  /// Botón del composer: abre con «Mostrame» elegido; se cambia arriba.
+  Future<void> openChooser() => _openSheet(showAudienceOptions.first);
+
   Future<void> _openSheet(ShowAudienceOption audience) async {
     final sessionId = widget.sessionId;
     if (sessionId == null) return;
@@ -150,8 +153,10 @@ class _ShowPanelState extends State<ShowPanel> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.sessionId == null) return const SizedBox.shrink();
     final visible = _visible;
+    if (widget.sessionId == null || (visible.isEmpty && _error == null)) {
+      return const SizedBox.shrink();
+    }
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
       child: Center(
@@ -178,23 +183,6 @@ class _ShowPanelState extends State<ShowPanel> {
                   child: Text(_error!,
                       style: const TextStyle(color: Color(0xFFFFB4A8), fontSize: 12)),
                 ),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: <Widget>[
-                  for (final audience in showAudienceOptions)
-                    ActionChip(
-                      key: ValueKey<String>('show-audience-${audience.id}'),
-                      avatar: const Icon(Icons.visibility_outlined, size: 16, color: _accent),
-                      label: Text(audience.label),
-                      labelStyle: const TextStyle(color: Colors.white, fontSize: 13),
-                      backgroundColor: const Color(0xFF1F2C34),
-                      side: const BorderSide(color: _borderColor),
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () => _openSheet(audience),
-                    ),
-                ],
-              ),
             ],
           ),
         ),
@@ -223,13 +211,14 @@ class ShowRequestSheet extends StatefulWidget {
 
 class _ShowRequestSheetState extends State<ShowRequestSheet> {
   final Set<String> _selected = <String>{};
+  late ShowAudienceOption _audience = widget.audience;
   late final TextEditingController _note =
       TextEditingController(text: widget.initialNote);
   Future<Map<String, dynamic>>? _channels;
   bool _sending = false;
   String? _error;
 
-  bool get _forClient => widget.audience.id != 'me';
+  bool get _forClient => _audience.id != 'me';
 
   @override
   void initState() {
@@ -249,13 +238,13 @@ class _ShowRequestSheetState extends State<ShowRequestSheet> {
       _error = null;
     });
     try {
-      final forms = showFormsFor(widget.audience.id)
+      final forms = showFormsFor(_audience.id)
           .where((form) => _selected.contains(form.id))
           .map((form) => form.id)
           .toList();
       final created = await widget.client.create(
         sessionId: widget.sessionId,
-        audience: widget.audience.id,
+        audience: _audience.id,
         forms: forms,
         note: _note.text.trim(),
       );
@@ -272,7 +261,7 @@ class _ShowRequestSheetState extends State<ShowRequestSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final forms = showFormsFor(widget.audience.id);
+    final forms = showFormsFor(_audience.id);
     return Padding(
       padding: EdgeInsets.only(
           bottom: MediaQuery.viewInsetsOf(context).bottom),
@@ -283,13 +272,26 @@ class _ShowRequestSheetState extends State<ShowRequestSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Text(widget.audience.label,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700)),
-              const SizedBox(height: 2),
-              Text(widget.audience.hint,
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: <Widget>[
+                  for (final audience in showAudienceOptions)
+                    ChoiceChip(
+                      key: ValueKey<String>('show-audience-${audience.id}'),
+                      label: Text(audience.label),
+                      selected: _audience.id == audience.id,
+                      onSelected: (_) => setState(() {
+                        _audience = audience;
+                        final allowed = showFormsFor(audience.id).map((f) => f.id).toSet();
+                        _selected.removeWhere((id) => !allowed.contains(id));
+                      }),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(_audience.hint,
+                  key: const ValueKey<String>('show-audience-hint'),
                   style: const TextStyle(color: _muted, fontSize: 13)),
               const SizedBox(height: 14),
               const Text('¿Cómo?',

@@ -60,11 +60,19 @@ Map<String, dynamic> _item(String id, String status, String audience,
           : <String, dynamic>{'version': version, 'summary': summary, 'clientDelivery': <dynamic>[], 'brunoDelivery': <dynamic>[]},
     };
 
+final _panelKey = GlobalKey<ShowPanelState>();
+
+Future<void> _open(WidgetTester tester) async {
+  _panelKey.currentState!.openChooser();
+  await tester.pumpAndSettle();
+}
+
 Widget _harness(_Backend backend, TextEditingController composer) => MaterialApp(
       home: Scaffold(
         body: Align(
           alignment: Alignment.bottomCenter,
           child: ShowPanel(
+            key: _panelKey,
             baseUrl: 'http://bridge',
             sessionId: 's1',
             composerController: composer,
@@ -89,12 +97,12 @@ void main() {
     await tester.pumpWidget(_harness(backend, composer));
     await tester.pumpAndSettle();
 
+    // Sin pedidos abiertos el panel no ocupa lugar.
+    expect(find.text('Mostrame'), findsNothing);
+    await _open(tester);
     expect(find.text('Mostrame'), findsOneWidget);
     expect(find.text('Mostranos'), findsOneWidget);
     expect(find.text('Mostrale'), findsOneWidget);
-
-    await tester.tap(find.byKey(const ValueKey<String>('show-audience-me')));
-    await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey<String>('show-form-parte')), findsOneWidget);
     // Para Bruno no se consultan ni muestran canales del cliente.
     expect(find.byKey(const ValueKey<String>('show-channels')), findsNothing);
@@ -120,9 +128,14 @@ void main() {
     final backend = _Backend();
     await tester.pumpWidget(_harness(backend, TextEditingController()));
     await tester.pumpAndSettle();
+    await _open(tester);
+    await tester.tap(find.byKey(const ValueKey<String>('show-form-parte')));
+    await tester.pump();
     await tester.tap(find.byKey(const ValueKey<String>('show-audience-client')));
     await tester.pumpAndSettle();
+    // Parte desaparece y se desmarca: sin formas elegidas no se puede pedir.
     expect(find.byKey(const ValueKey<String>('show-form-parte')), findsNothing);
+    expect(tester.widget<FilledButton>(find.byKey(const ValueKey<String>('show-submit'))).onPressed, isNull);
     expect(find.textContaining('correo a c…@example.com y grupo de WhatsApp'), findsOneWidget);
   });
 
