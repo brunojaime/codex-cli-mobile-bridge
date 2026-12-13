@@ -15,6 +15,7 @@ import QRCode from 'qrcode'
 
 import { AdminGroupManager } from './admin-groups.mjs'
 import { createAdminServer } from './admin-server.mjs'
+import { OutboundSender } from './outbound.mjs'
 import { CommunityManager } from './community-manager.mjs'
 import {
   isDirectChat,
@@ -56,11 +57,19 @@ const communities = new CommunityManager({
 const pollEcho = new PollEcho({ file: path.join(settings.dataDir, 'poll-echo.json'), recipient: '5491132788446@s.whatsapp.net' })
 const interactive = new InteractiveIntake({ dataDir: settings.dataDir })
 const runtime = createRuntimeState()
+const outbound = new OutboundSender({
+  dataDir: settings.dataDir,
+  registryFile: settings.registryFile,
+  key: process.env.WHATSAPP_OUTBOUND_KEY || '',
+  getSocket: () => (runtime.connection === 'connected' ? activeSocket : null),
+  logger,
+})
 createAdminServer({
   state: runtime,
   host: settings.adminHost,
   port: settings.adminPort,
   logger,
+  outbound,
 })
 
 setInterval(() => {
