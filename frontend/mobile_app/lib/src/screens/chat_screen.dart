@@ -504,6 +504,7 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
+  final GlobalKey<ShowPanelState> _showPanelKey = GlobalKey<ShowPanelState>();
   final ServerProfileStore _serverProfileStore = ServerProfileStore();
   final TextEditingController _textController = TextEditingController();
   final FocusNode _sessionSearchFocusNode = FocusNode(debugLabel: 'session-search');
@@ -1858,12 +1859,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   onDiscard: _chatController.discardOutbox,
                 ),
                 ShowPanel(
+                  key: _showPanelKey,
                   baseUrl: _activeServer?.baseUrl ?? widget.initialApiBaseUrl,
                   sessionId: _chatController.selectedSessionId,
                   composerController: _textController,
                   enablePolling: widget.enableServerBootstrap,
                 ),
                 _Composer(
+                  onShow: _chatController.selectedSessionId == null
+                      ? null
+                      : () => _showPanelKey.currentState?.openChooser(),
                   sessionId: _chatController.selectedSessionId,
                   controller: _textController,
                   draft: _currentComposerDraft(),
@@ -8426,8 +8431,11 @@ class _Composer extends StatefulWidget {
     required this.fileAttachmentsEnabled,
     required this.voiceStatusText,
     required this.isProjectFactoryIntake,
+    this.onShow,
   });
 
+  /// Abre «Mostrar» (Mostrame / Mostranos / Mostrale).
+  final VoidCallback? onShow;
   final String? sessionId;
   final TextEditingController controller;
   final _ComposerDraft draft;
@@ -8806,6 +8814,15 @@ class _ComposerState extends State<_Composer> {
               icon: const Icon(Icons.attach_file_rounded),
               color: const Color(0xFF8696A0),
             ),
+            suffixIcon: widget.onShow == null
+                ? null
+                : IconButton(
+                    key: const ValueKey<String>('composer-show'),
+                    onPressed: widget.isBusy ? null : widget.onShow,
+                    tooltip: 'Mostrar',
+                    icon: const Icon(Icons.visibility_outlined),
+                    color: const Color(0xFF55D6BE),
+                  ),
             border: OutlineInputBorder(
               borderRadius: BorderRadius.circular(28),
               borderSide: BorderSide.none,
