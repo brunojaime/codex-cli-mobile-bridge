@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Iterator, TypeVar
 
+from backend.app.domain.text_search import search_key, search_terms
 from backend.app.domain.entities.chat_message import (
     ChatMessageAuthorType,
     ChatMessage,
@@ -202,11 +203,12 @@ class SqliteChatRepository(ChatRepository):
         if workspace:
             conditions.append("s.workspace_path = ?")
             params.append(workspace)
-        if search:
+        terms = search_terms(search) if search else []
+        for term in terms:
             conditions.append(
-                "instr(casefold(s.title || ' ' || s.workspace_name), casefold(?)) > 0"
+                "instr(search_key(s.title || ' ' || s.workspace_name), ?) > 0"
             )
-            params.append(search)
+            params.append(term)
         fields = ", ".join("s." + key for key in CARD_FIELDS)
         cte = f"""WITH cards AS (
             SELECT {fields}, m.created_at AS last_message_at,
@@ -243,12 +245,9 @@ class SqliteChatRepository(ChatRepository):
             query += f" UNION ALL SELECT * FROM cards WHERE id IN ({placeholders}) AND id NOT IN (SELECT id FROM page)"
             params.extend(known_ids)
         with self._lock, self._connect() as connection:
-            if search:
+            if terms:
                 connection.create_function(
-                    "casefold",
-                    1,
-                    lambda value: (value or "").casefold(),
-                    deterministic=True,
+                    "search_key", 1, search_key, deterministic=True
                 )
             rows = connection.execute(query, params).fetchall()
         return [

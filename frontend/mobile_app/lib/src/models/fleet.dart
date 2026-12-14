@@ -1,5 +1,7 @@
 // Flota de equipos (Mac, Lenovo, Batata): dónde corre cada chat y preguntas pendientes.
 
+import '../utils/text_search.dart';
+
 /// Clave de proyecto común a todos los equipos: el nombre de la carpeta.
 /// Las rutas cambian entre equipos (`/home/x/Documents/Projects/p`,
 /// `/home/batata/Projects/p`, `/Users/x/Projects/p`) pero la carpeta no.
@@ -97,11 +99,8 @@ class FleetSession {
       (workspacePath ?? '').trim().isNotEmpty ? workspacePath! : workspaceName);
 
   bool matches(String query) {
-    final q = query.trim().toLowerCase();
-    if (q.isEmpty) return true;
-    return '$title ${lastMessagePreview ?? ''} $workspaceName $hostLabel'
-        .toLowerCase()
-        .contains(q);
+    return matchesSearch(
+        query, '$title ${lastMessagePreview ?? ''} $workspaceName $hostLabel');
   }
 
   factory FleetSession.fromJson(Map<String, dynamic> json) {

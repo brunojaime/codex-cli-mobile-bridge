@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/work_client.dart';
+import '../utils/text_search.dart';
 
 class DeploymentsScreen extends StatefulWidget {
   const DeploymentsScreen(
@@ -50,9 +51,8 @@ class _DeploymentsScreenState extends State<DeploymentsScreen> {
   @override
   Widget build(BuildContext context) {
     final projects = _projects
-        .where((p) => '${p['name']} ${p['workspace_path']}'
-            .toLowerCase()
-            .contains(_query))
+        .where((p) => matchesSearch(
+            _query, '${p['name']} ${p['workspace_path']}'))
         .toList();
     return Scaffold(
       appBar: AppBar(
@@ -82,7 +82,7 @@ class _DeploymentsScreenState extends State<DeploymentsScreen> {
                               prefixIcon: Icon(Icons.search),
                               border: OutlineInputBorder()),
                           onChanged: (value) => setState(
-                              () => _query = value.trim().toLowerCase()))),
+                              () => _query = value))),
                 const Padding(
                     padding: EdgeInsets.all(16),
                     child: Text(

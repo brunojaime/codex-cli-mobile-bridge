@@ -56,4 +56,26 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     client.close();
   });
+
+  testWidgets('la búsqueda de proyectos tolera tildes, espacios y guiones', (tester) async {
+    final client = WorkClient('https://bridge.example', client: MockClient((request) async {
+      return http.Response(jsonEncode({'projects': [
+        {'workspace_path':'/p/nienfos-gestion', 'name':'nienfos-gestion', 'settings':{'automatic_execution':false}, 'execution_status':'disabled'},
+        {'workspace_path':'/p/peluquerias', 'name':'peluquerias', 'settings':{'automatic_execution':false}, 'execution_status':'disabled'},
+      ]}), 200);
+    }));
+    await tester.pumpWidget(MaterialApp(home: ProjectWorkSettingsScreen(client: client)));
+    await tester.pumpAndSettle();
+    for (final query in ['nienfos gestión', 'Gestión', 'gestion nienfos']) {
+      await tester.enterText(find.byType(TextField), query);
+      await tester.pumpAndSettle();
+      expect(find.text('nienfos-gestion'), findsOneWidget, reason: query);
+      expect(find.text('peluquerias'), findsNothing, reason: query);
+    }
+    await tester.enterText(find.byType(TextField), '');
+    await tester.pumpAndSettle();
+    expect(find.text('peluquerias'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    client.close();
+  });
 }

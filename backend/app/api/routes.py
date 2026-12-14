@@ -227,6 +227,7 @@ from backend.app.application.services.session_file_service import (
 from backend.app.application.services.project_factory_manifest_service import (
     ProjectFactoryManifestInput,
 )
+from backend.app.domain.workspace_visibility import selectable_workspaces
 from backend.app.domain.entities.project_scaffold import (
     AwsReadinessMode,
     CloudflareMode,
@@ -6379,8 +6380,11 @@ async def post_attachment_message(
 async def list_workspaces(
     service: MessageService = Depends(get_message_service),
     order: str = Query(default="name", pattern="^(name|last_execution)$"),
+    include_copies: bool = Query(default=False),
 ) -> list[WorkspaceResponse]:
-    workspaces = service.list_workspaces()
+    workspaces = selectable_workspaces(
+        service.list_workspaces(), include_copies=include_copies
+    )
     if order == "last_execution":
         ordered = workspaces_by_execution(workspaces, service.list_sessions(), service.list_summary_jobs())
         return [WorkspaceResponse(name=w.name, path=w.path, last_execution_at=stamp)
