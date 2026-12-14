@@ -11,6 +11,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Literal
 
+from backend.app.domain.workspace_visibility import selectable_workspaces
+
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 
@@ -133,6 +135,8 @@ def deployment_overview(
         workspaces = [w for w in workspaces if w.path == workspace_path]
         if not workspaces:
             raise KeyError(workspace_path)
+    else:
+        workspaces = selectable_workspaces(workspaces)
     projects = []
     indexed, index_errors = read_deployment_index(index_path)
     preview_error = False

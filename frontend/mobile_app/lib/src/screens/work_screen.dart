@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../services/work_client.dart';
 import 'project_work_settings_screen.dart';
 import 'backlog_history.dart';
+import '../utils/text_search.dart';
 
 class WorkScreen extends StatefulWidget {
   const WorkScreen(
@@ -379,7 +380,7 @@ class _WorkScreenState extends State<WorkScreen> with WidgetsBindingObserver {
   Widget _backlog() {
     final projects = _projects.where((p) => _pending(p).isNotEmpty).toList();
     final visible = projects
-        .where((p) => '${p['name']}'.toLowerCase().contains(_query))
+        .where((p) => matchesSearch(_query, '${p['name']}'))
         .toList();
     final tasks = projects.expand(_pending).toList();
     return _list([
@@ -397,7 +398,7 @@ class _WorkScreenState extends State<WorkScreen> with WidgetsBindingObserver {
                 prefixIcon: Icon(Icons.search),
                 border: OutlineInputBorder()),
             onChanged: (value) =>
-                setState(() => _query = value.trim().toLowerCase())),
+                setState(() => _query = value)),
         const SizedBox(height: 16),
         for (final project in visible) _projectCard(project),
         if (visible.isEmpty && projects.isNotEmpty)

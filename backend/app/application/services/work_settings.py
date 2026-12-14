@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from typing import Protocol
 
+from backend.app.domain.workspace_visibility import selectable_workspaces
+
 
 class ProjectSettingStrategy(Protocol):
     key: str
@@ -42,7 +44,7 @@ class ProjectSettings:
         with self.coordinator.ledger() as db:
             policies = {r[0]: json.loads(r[1]) for r in db.execute("SELECT workspace,payload FROM work_policies")}
             projects = []
-            for workspace in sorted(self.coordinator.messages.list_workspaces(), key=lambda w: (w.name.casefold(), w.path)):
+            for workspace in sorted(selectable_workspaces(self.coordinator.messages.list_workspaces()), key=lambda w: (w.name.casefold(), w.path)):
                 policy = policies.get(workspace.path)
                 values = self.values(db, workspace.path, policy)
                 enabled = values["automatic_execution"]

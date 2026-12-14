@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from backend.app.domain.entities.chat_message import ChatMessage
+from backend.app.domain.text_search import matches_search
 from backend.app.domain.entities.chat_turn_summary import ChatTurnSummary
 from backend.app.domain.entities.agent_run import AgentRun
 from backend.app.domain.entities.agent_profile import AgentProfile
@@ -91,10 +92,7 @@ class ChatRepository(ABC):
                 continue
             if workspace and session.workspace_path != workspace:
                 continue
-            if (
-                search.casefold()
-                not in (session.title + " " + session.workspace_name).casefold()
-            ):
+            if not matches_search(search, session.title, session.workspace_name):
                 continue
             messages = self.list_messages(session.id)
             last = max(messages, key=lambda m: (m.created_at, m.id), default=None)
