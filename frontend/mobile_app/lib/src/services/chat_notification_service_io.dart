@@ -89,7 +89,10 @@ class _LocalChatNotificationService
   @override
   void setVisibleChat(String? server, String? sessionId) {
     if (server != null && server != _visibleServer) {
-      unawaited(_push.refresh(server).catchError((_) {}));
+      unawaited(_push
+          .adopt(server)
+          .then((adopted) => adopted ? null : _push.refresh(server))
+          .catchError((_) {}));
     }
     _visibleServer = server;
     _visibleSession = sessionId;
