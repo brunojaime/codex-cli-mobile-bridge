@@ -132,6 +132,10 @@ class BridgePushClient {
       throw Exception(
           'Habilitá las notificaciones de la app en los ajustes de Android.');
     }
+    await _activate(server, config);
+  }
+
+  Future<void> _activate(String server, Map<String, dynamic> config) async {
     await FirebaseMessaging.instance.setAutoInitEnabled(true);
     // Flags are booleans; do not infer this record as Map<String, String>.
     _bindings[server] ??= <String, dynamic>{
@@ -140,6 +144,7 @@ class BridgePushClient {
     };
     _bindings[server]['bridge_id'] = config['bridge_id'];
     _bindings[server]['enabled'] = false;
+    _bindings[server]['pending'] = true;
     await _save();
     final token = await FirebaseMessaging.instance.getToken();
     if (token == null) {
@@ -147,8 +152,45 @@ class BridgePushClient {
     }
     await _register(server, token);
     _bindings[server]['enabled'] = true;
+    _bindings[server].remove('pending');
     await _save();
     await test(server);
+  }
+
+  final Set<String> _adoptionTried = {};
+
+  /// The person already consented on another bridge of theirs: activate this
+  /// one too, without a second prompt. Never after they turned it off here,
+  /// never without the Android permission, never against another project.
+  Future<bool> adopt(String server) async {
+    await initialize();
+    if (!_firebaseReady || enabledFor(server)) return false;
+    // A saved binding that is off was turned off here (or predates this rule):
+    // only a first activation that did not finish is resumed.
+    final saved = _bindings[server];
+    if (saved != null && saved['pending'] != true) return false;
+    if (!_bindings.keys.any((other) => other != server && enabledFor(other))) {
+      return false;
+    }
+    if (!_adoptionTried.add(server)) return false;
+    try {
+      final settings =
+          await FirebaseMessaging.instance.getNotificationSettings();
+      if (settings.authorizationStatus != AuthorizationStatus.authorized) {
+        return false;
+      }
+      final config = await _request(server, 'config', authenticated: false);
+      if (config['configured'] != true ||
+          config['firebase_project_id'] != Firebase.app().options.projectId) {
+        return false;
+      }
+      await _activate(server, config);
+      return true;
+    } catch (_) {
+      // A bridge without notifications, or offline, stays as it was; the next
+      // app start tries again.
+      return false;
+    }
   }
 
   Future<void> _register(String server, String token) async {
