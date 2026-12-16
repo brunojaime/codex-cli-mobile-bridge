@@ -22,6 +22,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_session_summary.dart';
 import '../models/fleet.dart';
+import '../models/project_chat_entry.dart';
 import '../widgets/fleet_panel.dart';
 import '../models/chat_message.dart';
 import '../models/chat_turn_summary.dart';
@@ -471,7 +472,12 @@ class ChatScreen extends StatefulWidget {
     this.prodUpdateClientOverride,
     this.projectDocumentsClientOverride,
     this.enableRunsDashboard = false,
+    this.loadFleetWithControllerOverride = false,
   });
+
+  /// Pruebas: con [controllerOverride] también consulta la flota al abrir.
+  @visibleForTesting
+  final bool loadFleetWithControllerOverride;
 
   /// Starts on the live runs dashboard (the app's home) instead of a chat.
   final bool enableRunsDashboard;
@@ -961,6 +967,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     } else {
       _notificationsReady = true;
       WidgetsBinding.instance.addPostFrameCallback((_) => _openPendingChatNotification());
+      if (widget.loadFleetWithControllerOverride) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_refreshFleet()));
+      }
     }
   }
 
@@ -6056,8 +6065,8 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
           if (t.isAfter(best)) best = t;
         }
         for (final r in remoteByProject[fleetProjectKey(w.path)] ?? const <FleetSession>[]) {
-          final t = r.updatedAt;
-          if (t != null && t.isAfter(best)) best = t;
+          final t = r.latestActivityAt;
+          if (t.isAfter(best)) best = t;
         }
         return best;
       }
@@ -6081,19 +6090,22 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
           )
           .toList(growable: false)
         ..sort(_compareSessionSummariesByRecentActivity);
+      final remoteSessions =
+          remoteByProject[fleetProjectKey(workspace.path)] ?? const <FleetSession>[];
+      // Chats de este equipo y de los otros equipos intercalados en una sola
+      // lista: lo último que se escribió va arriba, sin importar el equipo.
+      final mergedEntries = mergeProjectChatEntries(visibleSessions, remoteSessions);
       final displayedSessionCount = _visibleSessionCountForGroup(
         workspace.path,
         archivedOnly: archivedOnly,
-        sessions: visibleSessions,
+        sessionIds: [for (final e in mergedEntries) e.id],
       );
-      final displayedSessions =
-          visibleSessions.take(displayedSessionCount).toList(growable: false);
+      final displayedEntries =
+          mergedEntries.take(displayedSessionCount).toList(growable: false);
       final hiddenSessionCount = math.max(
         0,
-        visibleSessions.length - displayedSessions.length,
+        mergedEntries.length - displayedEntries.length,
       );
-      final remoteSessions =
-          remoteByProject[fleetProjectKey(workspace.path)] ?? const <FleetSession>[];
       if ((archivedOnly || _sessionSearch.trim().isNotEmpty) &&
           visibleSessions.isEmpty &&
           remoteSessions.isEmpty) {
@@ -6375,8 +6387,24 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                         ),
                       ]
                     : <Widget>[
-                        ...displayedSessions.map(
-                          (session) => Padding(
+                        ...displayedEntries.map(
+                          (entry) => entry.remote != null
+                              ? Padding(
+                                  padding: const EdgeInsets.only(left: 10, right: 10),
+                                  child: FleetSessionTile(
+                                    session: entry.remote!,
+                                    hostColor: _fleetHostColorFor(entry.remote!.host),
+                                    selected: entry.remote!.id ==
+                                        _chatController.selectedSessionId,
+                                    onTap: () {
+                                      _closeSidebarIfDrawer(context);
+                                      unawaited(_openFleetSession(entry.remote!));
+                                    },
+                                  ),
+                                )
+                              : Builder(builder: (context) {
+                          final session = entry.local!;
+                          return Padding(
                             padding: const EdgeInsets.only(left: 10, right: 10),
                             child: _SessionTile(
                               activeJobSummary: _chatController
@@ -6407,22 +6435,8 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                                 );
                               },
                             ),
-                          ),
-                        ),
-                        ...remoteSessions.map(
-                          (remote) => Padding(
-                            padding: const EdgeInsets.only(left: 10, right: 10),
-                            child: FleetSessionTile(
-                              session: remote,
-                              hostColor: _fleetHostColorFor(remote.host),
-                              selected: remote.id ==
-                                  _chatController.selectedSessionId,
-                              onTap: () {
-                                _closeSidebarIfDrawer(context);
-                                unawaited(_openFleetSession(remote));
-                              },
-                            ),
-                          ),
+                          );
+                        }),
                         ),
                         if (hiddenSessionCount > 0)
                           Padding(
@@ -6467,7 +6481,7 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
   int _visibleSessionCountForGroup(
     String workspacePath, {
     required bool archivedOnly,
-    required List<ChatSessionSummary> sessions,
+    required List<String> sessionIds,
   }) {
     final groupKey = _sessionGroupKey(
       workspacePath,
@@ -6476,14 +6490,12 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     var limit = _visibleSessionLimitsByGroup[groupKey] ?? _sessionGroupPageSize;
     final selectedSessionId = _chatController.selectedSessionId;
     if (selectedSessionId != null) {
-      final selectedIndex = sessions.indexWhere(
-        (session) => session.id == selectedSessionId,
-      );
+      final selectedIndex = sessionIds.indexOf(selectedSessionId);
       if (selectedIndex >= limit) {
         limit = selectedIndex + 1;
       }
     }
-    return math.min(limit, sessions.length);
+    return math.min(limit, sessionIds.length);
   }
 
   void _showMoreSessionsForGroup(
