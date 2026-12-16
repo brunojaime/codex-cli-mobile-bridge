@@ -149,3 +149,24 @@ def test_native_configuration_and_invalid_request_are_safe(service):
     )
     assert response.status_code == 422
     assert "hidden" not in response.text
+
+
+def test_backend_serves_notifications_only_when_opted_in(tmp_path):
+    from backend.app.main import create_app
+
+    def paths(**extra):
+        app = create_app(
+            Settings(
+                _env_file=None,
+                chat_store_backend="memory",
+                audio_transcription_backend="disabled",
+                projects_root=str(tmp_path),
+                **extra,
+            )
+        )
+        return {route.path for route in app.routes}
+
+    assert "/notifications/config" not in paths()
+    mounted = paths(push_serve_in_backend=True)
+    assert "/notifications/config" in mounted
+    assert "/api/v1/notifications/config" in mounted
