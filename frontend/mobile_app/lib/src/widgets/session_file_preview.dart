@@ -101,43 +101,72 @@ class _SessionFilePreviewState extends State<SessionFilePreview> {
     if (!_ready) return const Center(child: CircularProgressIndicator());
     final controller = _media!;
     final value = controller.value;
-    return Center(
-        child: SingleChildScrollView(
+    final isVideo = widget.file.previewKind == 'video';
+    // The media area takes whatever height is left after the controls, so the
+    // whole video (portrait or landscape) and its controls always fit the
+    // screen without scrolling, on phones and on desktop.
+    return Column(children: [
+      Expanded(
+          child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+        child: Center(
+            child: isVideo
+                ? AspectRatio(
+                    key: const ValueKey('session-video-frame'),
+                    aspectRatio:
+                        value.aspectRatio > 0 ? value.aspectRatio : 16 / 9,
+                    child: GestureDetector(
+                        onTap: () => _toggle(controller),
+                        child: VideoPlayer(controller)))
+                : const Icon(Icons.audio_file_outlined, size: 72)),
+      )),
+      SafeArea(
+          top: false,
+          child: Center(
+              child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 900),
             child: Padding(
-      padding: const EdgeInsets.all(20),
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        if (widget.file.previewKind == 'video')
-          AspectRatio(
-              aspectRatio: value.aspectRatio > 0 ? value.aspectRatio : 16 / 9,
-              child: VideoPlayer(controller))
-        else
-          const Icon(Icons.audio_file_outlined, size: 72),
-        const SizedBox(height: 20),
-        Text(widget.file.name, textAlign: TextAlign.center),
-        const SizedBox(height: 16),
-        VideoProgressIndicator(controller,
-            allowScrubbing: true,
-            padding: const EdgeInsets.symmetric(vertical: 16)),
-        Text('${_time(value.position)} / ${_time(value.duration)}'),
-        IconButton.filled(
-          tooltip: value.isPlaying ? 'Pausar' : 'Reproducir',
-          icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
-          onPressed: () async {
-            try {
-              if (value.isPlaying) {
-                await controller.pause();
-              } else {
-                if (value.position >= value.duration) {
-                  await controller.seekTo(Duration.zero);
-                }
-                await controller.play();
-              }
-            } catch (_) {
-              if (mounted) setState(() => _failed = true);
-            }
-          },
-        ),
-      ]),
-    )));
+              key: const ValueKey('session-media-controls'),
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                VideoProgressIndicator(controller,
+                    allowScrubbing: true,
+                    padding: const EdgeInsets.symmetric(vertical: 10)),
+                Row(children: [
+                  IconButton.filled(
+                    tooltip: value.isPlaying ? 'Pausar' : 'Reproducir',
+                    icon:
+                        Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
+                    onPressed: () => _toggle(controller),
+                  ),
+                  const SizedBox(width: 12),
+                  Text('${_time(value.position)} / ${_time(value.duration)}'),
+                  const SizedBox(width: 16),
+                  Expanded(
+                      child: Text(widget.file.name,
+                          textAlign: TextAlign.end,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis)),
+                ]),
+              ]),
+            ),
+          ))),
+    ]);
+  }
+
+  Future<void> _toggle(VideoPlayerController controller) async {
+    final value = controller.value;
+    try {
+      if (value.isPlaying) {
+        await controller.pause();
+      } else {
+        if (value.position >= value.duration) {
+          await controller.seekTo(Duration.zero);
+        }
+        await controller.play();
+      }
+    } catch (_) {
+      if (mounted) setState(() => _failed = true);
+    }
   }
 }
