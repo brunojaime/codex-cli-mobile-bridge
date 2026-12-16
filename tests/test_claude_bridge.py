@@ -226,7 +226,7 @@ def test_default_claude_applies_to_new_chats_and_all_agents(tmp_path):
     )
 
 
-@pytest.mark.parametrize("hint", [None, "gpt-5.4", "claude:sonnet"])
+@pytest.mark.parametrize("hint", [None, "gpt-5.4"])
 def test_backend_policy_pins_every_execution(hint):
     from backend.app.domain.ai_runtime import AiRuntimePolicy
     p = provider(ai_policy=AiRuntimePolicy("claude", "claude-opus-5-5"))
@@ -254,6 +254,37 @@ def test_backend_policy_overrides_all_saved_agent_models(tmp_path):
     saved = repo.get_session(session.id)
     assert all(a.model == "claude-opus-5-5" for a in saved.agent_configuration.agents.values())
     assert all(service._model_for_agent(saved, a) == "claude-opus-5-5" for a in saved.agent_configuration.agents)
+
+
+@pytest.mark.parametrize(("hint", "cli_model"), [("claude-fable-5-2", "claude-fable-5-2"), ("claude:sonnet", "sonnet")])
+def test_backend_policy_honours_chosen_claude_model(hint, cli_model):
+    from backend.app.domain.ai_runtime import AiRuntimePolicy
+    p = provider(ai_policy=AiRuntimePolicy("claude", "claude-opus-5-5"))
+    result = wait(p, p.execute("background task", model=hint))
+    assert result.status == JobStatus.COMPLETED
+    argv = json.loads(result.response)["argv"]
+    assert argv[argv.index("--model") + 1] == cli_model
+
+
+def test_saved_claude_model_choice_survives_and_keeps_session(tmp_path):
+    from backend.app.domain.ai_runtime import AiRuntimePolicy
+    repo = InMemoryChatRepository(projects_root=str(tmp_path))
+    service = MessageService(repository=repo,
+        execution_provider=provider(ai_policy=AiRuntimePolicy("claude", None)),
+        default_workspace_path=str(tmp_path), audio_transcriber=DisabledAudioTranscriber())
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    session = service.create_session(title="Fable", workspace_path=str(workspace))
+    session.agent_configuration.agents["generator"].provider_session_id = "claude:abc"
+    repo.save_session(session)
+    config = repo.get_session(session.id).agent_configuration.normalized()
+    config.agents["generator"].model = "claude-fable-5-2"
+    service.update_agent_configuration(session_id=session.id, configuration=config)
+    saved = repo.get_session(session.id)
+    generator = saved.agent_configuration.agents["generator"]
+    assert generator.model == "claude-fable-5-2"
+    assert generator.provider_session_id == "claude:abc"
+    assert service._model_for_agent(saved, "generator") == "claude-fable-5-2"
 
 
 def test_claude_readonly_and_no_tools_translation():
