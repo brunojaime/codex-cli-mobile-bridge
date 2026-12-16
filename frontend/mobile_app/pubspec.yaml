@@ -1,7 +1,7 @@
 name: codex_mobile_frontend
 description: Mobile chat frontend for the local Codex bridge.
 publish_to: "none"
-version: 1.0.0+187
+version: 1.0.0+188
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
@@ -48,6 +48,7 @@ dev_dependencies:
     sdk: flutter
   flutter_lints: ^5.0.0
   flutter_launcher_icons: ^0.14.4
+  video_player_platform_interface: ^6.6.0
 
 flutter_launcher_icons:
   android: true
