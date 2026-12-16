@@ -34,6 +34,15 @@ class Settings(BaseSettings):
     work_hub_url: str = ""
     work_hub_environment: Literal["dev", "prod"] = "prod"
     api_base_url: str = "http://localhost:8000"
+    # Avisos al teléfono (services/notifications). Batata los sirve con un compañero aparte
+    # (backend.app.push_server); los demás Bridges los montan en este mismo backend con
+    # PUSH_SERVE_IN_BACKEND=true, que es donde la app los busca fuera de Batata.
+    push_serve_in_backend: bool = False
+    push_notifications_enabled: bool = True
+    push_node_binary: str | None = None
+    push_origin_host: str = "batata-default-string.tail0302c4.ts.net"
+    codex_prod_firebase_service_account_json: SecretStr | None = None
+    codex_dev_firebase_service_account_json: SecretStr | None = None
     cors_origins: list[str] = Field(default_factory=lambda: ["*"])
     codex_command: str = "codex"
     claude_command: str = "claude"
