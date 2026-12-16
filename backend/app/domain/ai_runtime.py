@@ -23,6 +23,11 @@ class AiRuntimePolicy:
     def resolve_model(self, requested: str | None = None) -> str | None:
         if self.provider == "auto":
             return requested or self.model
+        # A pinned provider still honours a model chosen for that same provider
+        # (e.g. claude-fable-5-2 on a Claude-pinned Bridge); hints for the other
+        # provider fall back to the server default and can never switch it.
+        if requested and is_claude_model(requested) == (self.provider == "claude"):
+            return requested
         if self.model:
             return self.model
         if self.provider == "claude":
