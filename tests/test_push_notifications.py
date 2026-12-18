@@ -170,3 +170,82 @@ def test_backend_serves_notifications_only_when_opted_in(tmp_path):
     mounted = paths(push_serve_in_backend=True)
     assert "/notifications/config" in mounted
     assert "/api/v1/notifications/config" in mounted
+
+
+def _delegated_event(tmp_path, *, title, content, status="completed", role=None):
+    import json
+
+    from backend.app.domain.entities.chat_message import (
+        ChatMessage,
+        ChatMessageAuthorType,
+        ChatMessageRole,
+        ChatMessageStatus,
+    )
+
+    workspace = tmp_path / "patsa"
+    workspace.mkdir(exist_ok=True)
+    database = tmp_path / "chat.sqlite"
+    state = tmp_path / "delegations.json"
+    repo = SqliteChatRepository(database_path=str(database), projects_root=str(tmp_path))
+    settings = Settings(
+        _env_file=None,
+        chat_store_path=str(database),
+        projects_root=str(tmp_path),
+        pipeline_quality_enabled=False,
+        voice_mode_delegation_state_path=str(state),
+    )
+    service = PushNotificationService(settings)
+    with service.connect():
+        pass  # triggers before the message
+    repo.save_session(
+        ChatSession(id="child", title=title, workspace_path=str(workspace), workspace_name="patsa")
+    )
+    repo.save_message(
+        ChatMessage(
+            id="m1",
+            session_id="child",
+            role=ChatMessageRole.ASSISTANT,
+            author_type=ChatMessageAuthorType.ASSISTANT,
+            content=content,
+            status=ChatMessageStatus(status),
+        )
+    )
+    if role is not None:
+        state.write_text(json.dumps({"delegations": [{"id": "d1", "session_id": "child", "role": role, "project_name": "PATSA"}]}))
+    current = device(service)
+    now = int(time.time() * 1000)
+    with service.connect() as db:
+        event_id = db.execute("SELECT id FROM bridge_push_events WHERE message_id='m1'").fetchone()[0]
+        db.execute(
+            "INSERT INTO nienfos_push_outbox(id,app_id,environment,installation_id,fid,platform,user_id,tenant_id,session_id,event_id,title,body,path,expires_at,created_at,next_at) VALUES('o1','codex-mobile','dev','phone','f','android','u','t','phone',?,'t','b','/',?,?,?)",
+            (event_id, now + 60000, now, now),
+        )
+    return service.event(current, event_id)
+
+
+def test_delegated_event_carries_role_and_kind_for_the_listen_read_actions(tmp_path):
+    event = _delegated_event(
+        tmp_path,
+        title="Encargo · Vendedora · armá el mensaje",
+        content="Armé el borrador.\nDECISIÓN: ¿Se lo mando a los tres prospectos?",
+        role="vendedora",
+    )
+    assert event["delegated"] is True
+    assert event["notice_kind"] == "decision"
+    assert event["role_id"] == "vendedora"
+    assert event["title"] == "PATSA necesita tu decisión"
+
+
+def test_delegated_event_without_board_falls_back_to_the_encargado(tmp_path):
+    event = _delegated_event(
+        tmp_path,
+        title="Encargo · algo",
+        content="PARA BRUNO: Quedó en dev.",
+    )
+    assert event["delegated"] is True and event["notice_kind"] == "finished"
+    assert event["role_id"] == "encargado"
+
+
+def test_ordinary_chat_event_has_no_delegated_actions(tmp_path):
+    event = _delegated_event(tmp_path, title="Chat normal", content="hola")
+    assert "delegated" not in event and "role_id" not in event

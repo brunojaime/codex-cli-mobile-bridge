@@ -135,8 +135,8 @@ DELEGATION_RULES = (
     "Delegación: si Bruno pide un cambio o una tarea en un proyecto, no lo hagas "
     "vos. Delegalo con una sola llamada: curl -s -X POST {bridge_url}/voice/delegations "
     "-H 'Content-Type: application/json' -d '{{\"project\": \"<carpeta del "
-    "proyecto>\", \"request\": \"<pedido completo con todo lo que dijo>\"}}' y "
-    "contale en una frase que se lo pasaste. Si va al mismo trabajo de un chat "
+    "proyecto>\", \"request\": \"<pedido completo con todo lo que dijo>\", "
+    "\"role\": \"{role_id}\"}}' y contale en una frase que se lo pasaste. Si va al mismo trabajo de un chat "
     "ya abierto, usá POST {bridge_url}/voice/delegations/<id>/message con "
     "{{\"text\": \"...\"}}. Para saber cómo va algo leé el tablero con "
     "GET {bridge_url}/voice/board, sin escribirle al chat del proyecto."
@@ -211,7 +211,7 @@ def infer_role_by_topic(transcript: str) -> VoiceRole | None:
 @dataclass(slots=True)
 class VoiceTurn:
     role: VoiceRole
-    role_source: str  # named | selected | continued | project | topic | default
+    role_source: str  # named | selected | continued | notice | project | topic | default
     transcript: str
     message: str
     session_id: str
@@ -306,11 +306,30 @@ class VoiceModeService:
             except ValueError:
                 last_at = None
             if last_at is not None and self._now() - last_at <= CONTINUITY_WINDOW:
+                focus = self._delegation_focus()
+                if focus is not None and focus[1] > last_at:
+                    # Acaba de escuchar el aviso de otro rol: sigue con ése.
+                    return focus[0], "notice", transcript.strip()
                 return last_role, "continued", transcript.strip()
+        focus = self._delegation_focus()
+        if focus is not None:
+            return focus[0], "notice", transcript.strip()
         topical = infer_role_by_topic(transcript)
         if topical is not None:
             return topical, "topic", transcript.strip()
         return role_by_id(DEFAULT_ROLE_ID), "default", transcript.strip()
+
+    def _delegation_focus(self) -> tuple[VoiceRole, datetime] | None:
+        if self._delegation is None:
+            return None
+        try:
+            focus = self._delegation.focus_role(CONTINUITY_WINDOW)
+        except Exception:
+            return None
+        if not focus:
+            return None
+        role = role_by_id(focus[0])
+        return (role, focus[1]) if role is not None else None
 
     def _ensure_session(self, role: VoiceRole, state: dict) -> tuple[str, str | None]:
         """Return (session_id, carried summary to inject when the session is new)."""
@@ -484,9 +503,9 @@ class VoiceModeService:
                 else ""
             )
             delegation_context = ""
-            if role.id == DEFAULT_ROLE_ID and self._delegation is not None:
+            if self._delegation is not None:
                 delegation_context = (
-                    DELEGATION_RULES.format(bridge_url=self._bridge_url)
+                    DELEGATION_RULES.format(bridge_url=self._bridge_url, role_id=role.id)
                     + "\n\n"
                     + self._delegation.board_context()
                     + "\n\n"
@@ -521,11 +540,11 @@ class VoiceModeService:
     def _delegated_turn(
         self, role: VoiceRole, source: str, transcript: str, message: str, state: dict
     ) -> VoiceTurn | None:
-        """The Encargado answers from the board or hands the work to a project chat."""
-        if role.id != DEFAULT_ROLE_ID or self._delegation is None:
+        """A role answers from the board or hands long work to a project chat."""
+        if self._delegation is None:
             return None
         try:
-            reply = self._delegation.handle_turn(message)
+            reply = self._delegation.handle_turn(message, role=role.id)
         except Exception:
             logging.getLogger(__name__).exception("voice delegation failed")
             return None
