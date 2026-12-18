@@ -1,0 +1,182 @@
+import 'dart:async';
+
+import 'package:codex_mobile_frontend/src/models/voice_mode.dart';
+import 'package:codex_mobile_frontend/src/screens/voice_mode_screen.dart';
+import 'package:codex_mobile_frontend/src/services/voice_mode_controller.dart';
+import 'package:cross_file/cross_file.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _roles = <VoiceRole>[
+  VoiceRole(id: 'encargado', name: 'Encargado', voice: 'es-AR-TomasNeural', colorHex: '#4F8DFD', summary: '', isDefault: true),
+  VoiceRole(id: 'tesorero', name: 'Tesorero', voice: 'es-UY-MateoNeural', colorHex: '#2FBF71', summary: ''),
+];
+
+class FakeBackend implements VoiceBackend {
+  final List<String?> sentRoles = <String?>[];
+  final List<(String, String)> spoken = <(String, String)>[];
+  final Map<String, VoiceJobState> jobs = <String, VoiceJobState>{};
+  int turns = 0;
+
+  @override
+  Future<List<VoiceRole>> roles() async => _roles;
+
+  @override
+  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId}) async {
+    sentRoles.add(roleId);
+    turns++;
+    final id = 'job$turns';
+    jobs[id] = const VoiceJobState(status: 'running', activity: 'Revisando Gestión');
+    return VoiceTurn(
+      roleId: 'tesorero', roleName: 'Tesorero', roleSource: 'named',
+      voice: 'es-UY-MateoNeural', colorHex: '#2FBF71',
+      transcript: 'Tesorero, cuánto nos deben', message: 'cuánto nos deben',
+      sessionId: 's1', jobId: id,
+    );
+  }
+
+  @override
+  Future<VoiceJobState> job(String jobId) async => jobs[jobId]!;
+
+  @override
+  Future<List<int>> speech(String text, {required String voice}) async {
+    spoken.add((voice, text));
+    return <int>[1, 2, 3];
+  }
+}
+
+class FakeMic implements VoiceMicrophone {
+  final List<double> levels = <double>[];
+  int starts = 0;
+  int stops = 0;
+  int cancels = 0;
+  bool granted = true;
+
+  @override
+  Future<bool> hasPermission() async => granted;
+  @override
+  Future<void> start() async => starts++;
+  @override
+  Future<XFile?> stop() async {
+    stops++;
+    return XFile('turn.m4a');
+  }
+
+  @override
+  Future<void> cancel() async => cancels++;
+  @override
+  Future<double> level() async => levels.isEmpty ? -80 : levels.removeAt(0);
+  @override
+  Future<void> dispose() async {}
+}
+
+class FakeSpeaker implements VoiceSpeaker {
+  int plays = 0;
+  @override
+  Future<void> play(List<int> mp3Bytes) async => plays++;
+  @override
+  Future<void> stop() async {}
+  @override
+  Future<void> dispose() async {}
+}
+
+VoiceModeController _controller(FakeBackend b, FakeMic m, FakeSpeaker s) {
+  return VoiceModeController(
+    backend: b,
+    microphone: m,
+    speaker: s,
+    vad: const VoiceVadSettings(
+      tick: Duration(milliseconds: 10),
+      minSpeech: Duration(milliseconds: 30),
+      endSilence: Duration(milliseconds: 50),
+      idleRestart: Duration(seconds: 30),
+    ),
+    pollInterval: const Duration(milliseconds: 20),
+    longTaskAfter: const Duration(minutes: 5),
+  );
+}
+
+void main() {
+  test('splits replies so the first sentence plays alone', () {
+    expect(
+      splitIntoSpeechChunks('Listo. Publiqué Peloteo. Falta que lo pruebes.'),
+      <String>['Listo.', 'Publiqué Peloteo. Falta que lo pruebes.'],
+    );
+    expect(splitIntoSpeechChunks('   '), isEmpty);
+  });
+
+  test('detects end of speech, sends the turn and speaks the reply with the role voice', () async {
+    final backend = FakeBackend();
+    final mic = FakeMic()..levels.addAll(<double>[-20, -20, -20, -20, -70, -70, -70, -70, -70, -70, -70]);
+    final speaker = FakeSpeaker();
+    final controller = _controller(backend, mic, speaker);
+
+    await controller.start();
+    expect(controller.phase, VoicePhase.listening);
+    expect(controller.activeRole!.id, 'encargado');
+
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(backend.turns, 1);
+    expect(mic.stops, 1);
+    expect(controller.activeRole!.id, 'tesorero');
+    expect(controller.lastHeard, 'Tesorero, cuánto nos deben');
+    expect(controller.pendingCount, 1);
+
+    backend.jobs['job1'] = const VoiceJobState(
+      status: 'completed',
+      response: 'Nos deben dos facturas. **A Las Brasas** debe la de noviembre.',
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(controller.pendingCount, 0);
+    expect(backend.spoken.map((e) => e.$1).toSet(), <String>{'es-UY-MateoNeural'});
+    expect(backend.spoken.first.$2, 'Nos deben dos facturas.');
+    expect(speaker.plays, 2);
+    expect(controller.phase, VoicePhase.listening);
+    controller.dispose();
+  });
+
+  test('selected role is sent and mute stops listening', () async {
+    final backend = FakeBackend();
+    final mic = FakeMic();
+    final controller = _controller(backend, mic, FakeSpeaker());
+    await controller.start();
+    controller.selectRole('tesorero');
+    expect(controller.activeRole!.id, 'tesorero');
+    await controller.toggleMute();
+    expect(controller.phase, VoicePhase.paused);
+    expect(mic.cancels, 1);
+    await controller.toggleMute();
+    expect(controller.phase, VoicePhase.listening);
+    controller.dispose();
+  });
+
+  test('reports missing microphone permission', () async {
+    final mic = FakeMic()..granted = false;
+    final controller = _controller(FakeBackend(), mic, FakeSpeaker());
+    await controller.start();
+    expect(controller.phase, VoicePhase.error);
+    expect(controller.statusText, contains('micrófono'));
+    controller.dispose();
+  });
+
+  testWidgets('voice screen shows the role and big controls', (tester) async {
+    final backend = FakeBackend();
+    await tester.pumpWidget(MaterialApp(
+      home: VoiceModeScreen(
+        keepScreenOn: false,
+        controllerFactory: () => _controller(backend, FakeMic(), FakeSpeaker()),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('voice-mode-role-name')), findsOneWidget);
+    expect(find.text('Encargado'), findsWidgets);
+    expect(find.byKey(const ValueKey('voice-role-tesorero')), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-mode-mute')), findsOneWidget);
+    expect(find.text('Te escucho'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('voice-mode-mute')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.textContaining('Micrófono apagado'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+}

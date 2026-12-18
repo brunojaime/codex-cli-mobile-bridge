@@ -39,6 +39,9 @@ import '../models/session_detail.dart';
 import '../models/session_file.dart';
 import '../models/slash_command.dart';
 import '../models/workspace.dart';
+import '../services/voice_mode_adapters.dart';
+import '../services/voice_mode_controller.dart';
+import 'voice_mode_screen.dart';
 import '../services/api_client.dart';
 import '../services/message_outbox.dart';
 import '../widgets/outbox_panel.dart';
@@ -858,6 +861,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         titleSpacing: 16,
         title: const Text('Panel', style: TextStyle(fontWeight: FontWeight.w700)),
         actions: <Widget>[
+          IconButton(
+            key: const ValueKey('open-voice-mode'),
+            tooltip: 'Modo voz',
+            onPressed: () => unawaited(_openVoiceMode()),
+            icon: const Icon(Icons.graphic_eq),
+          ),
           IconButton(
             key: const ValueKey('toggle-run-alerts'),
             tooltip: alertsOn ? 'Desactivar avisos' : 'Avisarme cuando me necesiten o terminen',
@@ -5552,6 +5561,23 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
         ],
       ),
     );
+  }
+
+  Future<void> _openVoiceMode() async {
+    final api = ApiClient(baseUrl: _activeServer?.baseUrl ?? widget.initialApiBaseUrl);
+    await Navigator.of(context).push<void>(MaterialPageRoute(
+      fullscreenDialog: true,
+      builder: (_) => VoiceModeScreen(
+        controllerFactory: () => VoiceModeController(
+          backend: ApiVoiceBackend(api),
+          microphone: RecordVoiceMicrophone(),
+          speaker: AudioPlayerVoiceSpeaker(),
+        ),
+      ),
+    ));
+    if (mounted) {
+      unawaited(_chatController.refreshSessions());
+    }
   }
 
   Future<void> _openObjectiveTeam() async {
