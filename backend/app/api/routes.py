@@ -334,6 +334,7 @@ from backend.app.infrastructure.network.tailscale import detect_tailscale_info
 from backend.app.infrastructure.execution.quick_model import ClaudeQuickModel
 from backend.app.application.services.voice_delegation_service import (
     DelegationService,
+    ROLE_NAMES as VOICE_DELEGATION_ROLES,
 )
 from backend.app.application.services.voice_mode_service import (
     VoiceModeService,
@@ -8301,8 +8302,11 @@ async def post_voice_delegation(
 ) -> VoiceDelegationReplyResponse:
     delegation = _voice_delegation(container)
     try:
+        role = payload.role if payload.role in VOICE_DELEGATION_ROLES else None
         reply = await run_in_threadpool(
-            delegation.delegate, payload.project, payload.request
+            lambda: delegation.delegate(
+                payload.project, payload.request, role=role, fresh=payload.new_chat
+            )
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

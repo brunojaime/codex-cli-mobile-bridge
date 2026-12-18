@@ -15,6 +15,11 @@ la rotación de sesiones del modo voz y a reinicios.
   sin despertarlo.
 - Pedidos de plataforma/SDK van a un chat de la Ingeniera y, al terminar, se
   ofrece pasarlos a los clientes que nombró.
+- Los otros roles del modo voz (Vendedora, Tesorero, Ingeniera) delegan igual
+  el trabajo largo sobre un proyecto; el tablero guarda el rol dueño y el aviso
+  lo dice su voz. Vendedora y Tesorero nunca envían ni cobran sin el sí de Bruno.
+- Un seguimiento sin proyecto con varios trabajos posibles se pregunta
+  («¿Cuál, PATSA o Polo?») y la frase queda guardada hasta la respuesta.
 """
 from __future__ import annotations
 
@@ -48,7 +53,10 @@ STATUS_SPOKEN = {
 
 REUSE_WINDOW = timedelta(hours=24)
 FOCUS_WINDOW = timedelta(hours=2)
+CLEAR_FOCUS_WINDOW = timedelta(minutes=10)
 DECISION_WINDOW = timedelta(minutes=15)
+CLARIFY_WINDOW = timedelta(minutes=10)
+FAILED_RECENT = timedelta(hours=24)
 MAX_BOARD = 40
 SPOKEN_LIMIT = 320
 
@@ -58,8 +66,29 @@ GENERIC_TOKENS = {
 }
 PLATFORM_KEYWORDS = {"sdk", "plataforma", "paquete", "paquetes", "fabrica"}
 
+DEFAULT_ROLE = "encargado"
+ROLE_NAMES = {
+    "encargado": "el Encargado",
+    "vendedora": "la Vendedora",
+    "tesorero": "el Tesorero",
+    "ingeniera": "la Ingeniera",
+}
+ROLE_TO = {
+    "encargado": "al Encargado",
+    "vendedora": "a la Vendedora",
+    "tesorero": "al Tesorero",
+    "ingeniera": "a la Ingeniera",
+}
+ROLE_FROM = {
+    "encargado": "del Encargado",
+    "vendedora": "de la Vendedora",
+    "tesorero": "del Tesorero",
+    "ingeniera": "de la Ingeniera",
+}
+ROLE_TITLES = {"vendedora": "Vendedora · ", "tesorero": "Tesorero · ", "ingeniera": "Ingeniera · "}
+
 CHILD_BRIEF = (
-    "Encargo de Bruno, dictado por voz al Encargado de Nienfos, que te lo "
+    "Encargo de Bruno, dictado por voz {role_to} de Nienfos, que te lo "
     "delega a este chat del proyecto {project}. Hacé el trabajo completo acá, "
     "siguiendo AGENTS.md, CLAUDE.md y las reglas habituales del proyecto.\n"
     "Reglas del encargo:\n"
@@ -81,11 +110,29 @@ PLATFORM_EXTRA = (
     "«" + CLIENTS_MARKER + " <carpetas de los proyectos separadas por coma>».\n"
 )
 
+NO_THIRD_PARTIES = (
+    "Nunca envíes nada a terceros (clientes, prospectos, WhatsApp, Instagram, "
+    "correo ni redes){money} sin el sí explícito de Bruno: dejalo preparado "
+    "como borrador y pedilo con una línea «" + DECISION_MARKER + " ...»."
+)
+
+ROLE_EXTRA = {
+    "vendedora": (
+        "- Es un encargo de la Vendedora (ventas y clientes, sin tocar código "
+        "salvo que el pedido lo diga). " + NO_THIRD_PARTIES.format(money="") + "\n"
+    ),
+    "tesorero": (
+        "- Es un encargo del Tesorero (la plata). " + NO_THIRD_PARTIES.format(
+            money=", ni cobres, factures con CAE en producción o muevas plata real"
+        ) + "\n"
+    ),
+}
+
 FOLLOW_UP_BRIEF = (
-    "Bruno responde por voz, a través del Encargado, en este mismo encargo. "
+    "Bruno responde por voz, a través {role_from}, en este mismo encargo. "
     "Mismas reglas: producción y QA de clientes sólo con su OK explícito; "
     "«" + DECISION_MARKER + "» si necesitás otra decisión y «" + SPOKEN_MARKER
-    + "» al terminar.\nBruno dice: {message}"
+    + "» al terminar.\n{extra}Bruno dice: {message}"
 )
 
 CLIENT_UPGRADE_REQUEST = (
@@ -288,6 +335,26 @@ _AFFIRMATIVE_START = re.compile(
 _CLITIC_IMPERATIVE = re.compile(r"\b\w{2,}[aei]l[oae]s?\b")
 _ENVIRONMENT = re.compile(r"\b(qa|prod|produccion|dev|desarrollo|testflight|play)\b")
 _CLIENTS = re.compile(r"\b(clientes|todas las apps|a todos)\b")
+_NEW_CHAT = re.compile(
+    r"\b(en un chat nuevo|un chat nuevo|chat nuevo|nuevo chat|en otro chat|otro chat|"
+    r"de cero|desde cero|por separado|aparte(?! de\b)|empeza de nuevo|arranca de nuevo)\b"
+)
+_OVERVIEW = re.compile(
+    r"\b(que (quedo|queda|hay|tenemos|tenes) (pendiente|pendientes|abierto|en curso)|"
+    r"que (quedo|queda) por (hacer|decidir)|que (hay|quedo|queda) pendientes|"
+    r"como (van|vienen|andan) (las cosas|los trabajos|los encargos|todos)|"
+    r"como (va|viene|anda) todo|como venimos|que novedades hay|"
+    r"en que (andan|estan) (todos|los chats|los trabajos))\b"
+)
+_OVERVIEW_EXACT = {"que hay", "que hay de nuevo", "que hay che", "novedades", "que novedades"}
+_QUESTION_START = re.compile(
+    r"^(que|cuanto|cuantos|cuantas|cual|cuales|como|quien|quienes|donde|cuando|"
+    r"por que|hay|tenemos|tenes|sabes|me decis|decime si)\b"
+)
+_ORDINALS = {
+    "primero": 0, "primera": 0, "uno": 0, "segundo": 1, "segunda": 1, "dos": 1,
+    "tercero": 2, "tercera": 2, "tres": 2,
+}
 
 
 def is_status_question(text: str) -> bool:
@@ -309,11 +376,55 @@ def mentions_platform(text: str) -> bool:
     return bool(set(words(text)) & PLATFORM_KEYWORDS)
 
 
+def wants_new_chat(text: str) -> bool:
+    """«en un chat nuevo», «aparte», «de cero»: never reuse the open chat."""
+    return bool(_NEW_CHAT.search(" ".join(words(text))))
+
+
+def is_overview_question(text: str) -> bool:
+    """«¿Qué quedó pendiente?», «¿qué hay?», «¿cómo van las cosas?»."""
+    n = " ".join(words(text))
+    n = re.sub(r"^(che|bueno|y|ey|hola|a ver)\s+", "", n)
+    return n in _OVERVIEW_EXACT or bool(_OVERVIEW.search(n))
+
+
+def is_question(text: str) -> bool:
+    """A short question for a role's own chat, not work to delegate."""
+    if "?" in (text or "") or "¿" in (text or ""):
+        return True
+    return bool(_QUESTION_START.search(" ".join(words(text))))
+
+
+def spoken_list(names: list[str], joiner: str = "o") -> str:
+    names = [n for n in names if n]
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + f" {joiner} " + names[-1]
+
+
+def delegation_meta_for_session(state_path: str | None, session_id: str | None) -> dict | None:
+    """Role and kind of the delegated job behind a child chat (for the push)."""
+    if not state_path or not session_id:
+        return None
+    try:
+        data = json.loads(Path(state_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for record in reversed(data.get("delegations") or []):
+        if record.get("session_id") == session_id:
+            return {
+                "delegation_id": record.get("id"),
+                "role_id": record.get("role") or DEFAULT_ROLE,
+                "project_name": record.get("project_name"),
+            }
+    return None
+
+
 @dataclass(slots=True)
 class LocalReply:
     """An answer the Encargado gives without running an agent."""
 
-    action: str  # delegated | forwarded | status | overview | clarify | fanout
+    action: str  # delegated | forwarded | status | overview | clarify | fanout | ask
     speech: str
     session_id: str | None = None
     delegation_id: str | None = None
@@ -336,6 +447,20 @@ def _parse(value: str | None) -> datetime | None:
 
 def _status(value) -> str:
     return str(getattr(value, "value", value) or "")
+
+
+_COUNT_WORDS = {2: "dos", 3: "tres", 4: "cuatro", 5: "cinco"}
+
+
+def _grouped(records: list[dict]) -> list[str]:
+    """«PATSA y PATSA» → «dos en PATSA»."""
+    counts: dict[str, int] = {}
+    for d in records:
+        counts[d["project_name"]] = counts.get(d["project_name"], 0) + 1
+    return [
+        name if n == 1 else f"{_COUNT_WORDS.get(n, str(n))} en {name}"
+        for name, n in counts.items()
+    ]
 
 
 class DelegationService:
@@ -416,6 +541,7 @@ class DelegationService:
             "project": d["project"],
             "project_name": d["project_name"],
             "kind": d.get("kind", "project"),
+            "role": d.get("role") or DEFAULT_ROLE,
             "request": d["request"],
             "session_id": d["session_id"],
             "status": d["status"],
@@ -447,14 +573,25 @@ class DelegationService:
         return project is not None and not directory.is_platform(project)
 
     # -- delegar / reenviar -----------------------------------------------------
-    def delegate(self, project_name: str, request: str, *, kind: str | None = None) -> LocalReply:
+    def delegate(
+        self,
+        project_name: str,
+        request: str,
+        *,
+        kind: str | None = None,
+        role: str | None = None,
+        fresh: bool | None = None,
+    ) -> LocalReply:
         directory = self.directory()
         project = directory.by_name(project_name)
         if project is None:
             raise ValueError(f"No encuentro el proyecto «{project_name}».")
         with self._lock:
             data = self._synced()
-            reply = self._delegate_locked(data, directory, project, request, kind=kind)
+            reply = self._delegate_locked(
+                data, directory, project, request, kind=kind, role=role,
+                fresh=wants_new_chat(request) if fresh is None else fresh,
+            )
             self._save(data)
             return reply
 
@@ -471,23 +608,29 @@ class DelegationService:
         request: str,
         *,
         kind: str | None = None,
+        role: str | None = None,
+        fresh: bool = False,
     ) -> LocalReply:
         kind = kind or ("platform" if directory.is_platform(project) else "project")
-        existing = self._reusable(data, project.path)
+        role = role or ("ingeniera" if kind == "platform" else DEFAULT_ROLE)
+        existing = None if fresh else self._reusable(data, project.path, role)
         if existing is not None:
             return self._forward_locked(
                 data, existing, request, new_request=True
             )
+        title_role = "ingeniera" if kind == "platform" else role
         session = self._messages.create_session(
             title=CHILD_TITLE_PREFIX
-            + ("Ingeniera · " if kind == "platform" else "")
+            + ROLE_TITLES.get(title_role, "")
             + short_request(request),
             workspace_path=project.path,
         )
+        extra = (PLATFORM_EXTRA if kind == "platform" else "") + ROLE_EXTRA.get(role, "")
         execution = CHILD_BRIEF.format(
+            role_to=ROLE_TO.get(role, ROLE_TO[DEFAULT_ROLE]),
             project=project.display,
             request=request,
-            extra=PLATFORM_EXTRA if kind == "platform" else "",
+            extra=extra,
         )
         job = self._messages.submit_message(
             request, session_id=session.id, execution_message=execution
@@ -499,6 +642,7 @@ class DelegationService:
             "project_name": project.display if kind != "platform" else "la Ingeniera",
             "workspace_path": project.path,
             "kind": kind,
+            "role": role,
             "request": request,
             "session_id": session.id,
             "status": WORKING,
@@ -518,13 +662,20 @@ class DelegationService:
                 "aviso y vemos a qué clientes pasarlo."
             )
         else:
-            speech = f"Listo, se lo pasé al chat de {project.display}. Te aviso cuando termine."
+            speech = (
+                f"Listo, abrí un chat nuevo en {project.display}. Te aviso cuando termine."
+                if fresh
+                else f"Listo, se lo pasé al chat de {project.display}. Te aviso cuando termine."
+            )
         return LocalReply("delegated", speech, session.id, record["id"])
 
-    def _reusable(self, data: dict, workspace_path: str) -> dict | None:
+    def _reusable(self, data: dict, workspace_path: str, role: str = DEFAULT_ROLE) -> dict | None:
+        """The open chat of the same role in this project (each role keeps its rules)."""
         now = self._now()
         for record in reversed(data["delegations"]):
             if record["workspace_path"] != workspace_path:
+                continue
+            if (record.get("role") or DEFAULT_ROLE) != role:
                 continue
             session = self._messages.get_session(record["session_id"])
             if session is None or getattr(session, "archived_at", None):
@@ -548,7 +699,12 @@ class DelegationService:
     def _forward_locked(
         self, data: dict, record: dict, message: str, *, new_request: bool = False
     ) -> LocalReply:
-        execution = FOLLOW_UP_BRIEF.format(message=message)
+        role = record.get("role") or DEFAULT_ROLE
+        execution = FOLLOW_UP_BRIEF.format(
+            role_from=ROLE_FROM.get(role, ROLE_FROM[DEFAULT_ROLE]),
+            extra=ROLE_EXTRA.get(role, ""),
+            message=message,
+        )
         steered = None
         if record["status"] == WORKING and record.get("last_job_id"):
             job = self._messages.get_job(record["last_job_id"])
@@ -568,6 +724,7 @@ class DelegationService:
         record["updated_at"] = now
         if new_request:
             record["request"] = message
+        data.pop("clarify", None)
         # Older unspoken notices of this job are stale now.
         data["notices"] = [
             n for n in data["notices"]
@@ -687,6 +844,7 @@ class DelegationService:
             "delegation_id": record["id"],
             "session_id": record["session_id"],
             "project_name": name,
+            "role_id": record.get("role") or DEFAULT_ROLE,
             "kind": kind,
             "speech": speech,
             "created_at": now,
@@ -731,17 +889,6 @@ class DelegationService:
                     return True
             return False
 
-    def _take_notices(self, data: dict) -> list[str]:
-        """Deliver pending notices inside a spoken reply (older app versions)."""
-        now = _iso(self._now())
-        spoken = []
-        for notice in data["notices"]:
-            if not notice.get("delivered_at"):
-                notice["delivered_at"] = now
-                spoken.append(notice["speech"])
-                data["focus"] = {"id": notice["delegation_id"], "at": now}
-        return spoken
-
     # -- despacho de un turno del Encargado ----------------------------------------
     def _focus(self, data: dict, window: timedelta = FOCUS_WINDOW) -> dict | None:
         focus = data.get("focus") or {}
@@ -750,9 +897,14 @@ class DelegationService:
             return None
         return next((d for d in data["delegations"] if d["id"] == focus.get("id")), None)
 
-    def _latest_for(self, data: dict, project: Project) -> dict | None:
+    def _latest_for(
+        self, data: dict, project: Project, mine: Callable[[dict], bool] = lambda d: True
+    ) -> dict | None:
         return next(
-            (d for d in reversed(data["delegations"]) if d["workspace_path"] == project.path),
+            (
+                d for d in reversed(data["delegations"])
+                if d["workspace_path"] == project.path and mine(d)
+            ),
             None,
         )
 
@@ -782,64 +934,146 @@ class DelegationService:
                 return spoken_excerpt(commentary[-1], 200)
         return None
 
-    def handle_turn(self, text: str) -> LocalReply | None:
+    def handle_turn(self, text: str, *, role: str | None = None) -> LocalReply | None:
         """Answer from the board, delegate or forward; None → normal agent turn."""
+        role = role or DEFAULT_ROLE
         directory = self.directory()
         project = directory.match(text)
         with self._lock:
             data = self._synced()
-            reply = self._dispatch(data, directory, project, text)
-            if reply is not None:
+            reply = self._dispatch(data, directory, project, text, role)
+            if reply is not None or data.get("_dirty"):
                 self._save(data)
             return reply
 
+    def focus_role(self, window: timedelta = CLEAR_FOCUS_WINDOW) -> tuple[str, datetime] | None:
+        """Role owning the job Bruno just heard about, to keep talking with it."""
+        with self._lock:
+            data = self._load()
+            focus = data.get("focus") or {}
+            at = _parse(focus.get("at"))
+            if not at or self._now() - at > window:
+                return None
+            record = next(
+                (d for d in data["delegations"] if d["id"] == focus.get("id")), None
+            )
+            if record is None:
+                return None
+            return record.get("role") or DEFAULT_ROLE, at
+
     def _dispatch(
-        self, data: dict, directory: ProjectDirectory, project: Project | None, text: str
+        self,
+        data: dict,
+        directory: ProjectDirectory,
+        project: Project | None,
+        text: str,
+        role: str = DEFAULT_ROLE,
     ) -> LocalReply | None:
         board = data["delegations"]
+        is_encargado = role == DEFAULT_ROLE
+        mine = (lambda d: True) if is_encargado else (
+            lambda d: (d.get("role") or DEFAULT_ROLE) == role
+        )
         platform = directory.is_platform(project) or (project is None and mentions_platform(text))
-        record = self._latest_for(data, project) if project is not None else None
+        # «¿Cómo va PATSA?» mira cualquier trabajo; los pedidos de un rol, sólo los suyos.
+        any_record = self._latest_for(data, project) if project is not None else None
+        record = self._latest_for(data, project, mine) if project is not None else None
         if platform and record is None:
             record = next((d for d in reversed(board) if d.get("kind") == "platform"), None)
             if record is not None and project is None and not is_status_question(text):
                 record = None  # a new platform request, not news about the last one
 
-        # 1. «¿Cómo va PATSA?» / «¿cómo van los trabajos?» — sin despertar al hijo.
+        # 0. Respuesta a «¿Cuál, A o B?»: la frase guardada va al elegido.
+        pending = self._pending_clarify(data)
+        if pending is not None:
+            chosen = self._choose(data, directory, pending, text, project)
+            if chosen is not None:
+                data.pop("clarify", None)
+                return self._follow_up(data, directory, chosen, pending["text"])
+            data.pop("clarify", None)
+            data["_dirty"] = True
+
+        # 1. «¿Qué quedó pendiente?» — resumen de todos los trabajos, sin despertar chats.
+        if project is None and not platform and is_overview_question(text):
+            return LocalReply("overview", self._overview(data))
+
+        # 1b. «¿Cómo va PATSA?» / «¿cómo van los trabajos?» — sin despertar al hijo.
         if is_status_question(text):
-            if record is not None:
-                data["focus"] = {"id": record["id"], "at": _iso(self._now())}
-                self._drop_notices(data, record["id"])
-                return LocalReply("status", self._status_speech(record), record["session_id"], record["id"])
+            asked = record or any_record
+            if asked is not None:
+                data["focus"] = {"id": asked["id"], "at": _iso(self._now())}
+                self._drop_notices(data, asked["id"])
+                return LocalReply("status", self._status_speech(asked), asked["session_id"], asked["id"])
             if project is None and board:
-                pending = self._take_notices(data)
-                return LocalReply("overview", self._overview(data, pending))
+                return LocalReply("overview", self._overview(data))
             return None
+
+        fresh = wants_new_chat(text)
+        # Chat nuevo pedido explícitamente: no se reutiliza ni se toma como seguimiento.
+        if fresh and project is not None and len(words(text)) >= 3:
+            if platform:
+                target_project = self._platform_project(directory) or project
+                return self._delegate_locked(
+                    data, directory, target_project, text, kind="platform",
+                    role=role if role == "ingeniera" else None, fresh=True,
+                )
+            return self._delegate_locked(
+                data, directory, project, text,
+                role=None if is_encargado else role, fresh=True,
+            )
 
         # 2. Respuesta a la pregunta que acaba de escuchar («el azul»).
         focus = self._focus(data, DECISION_WINDOW)
         if (
             focus is not None
             and focus["status"] == WAITING
+            and mine(focus)
             and (project is None or record is focus)
             and not platform
         ):
+            if project is None:
+                ambiguous = self._ambiguous(data, mine, text, decision=True)
+                if ambiguous is not None:
+                    return ambiguous
             return self._forward_locked(data, focus, text)
 
         # 3. Seguimiento: al MISMO chat hijo.
         if is_follow_up(text) and not (project is not None and record is None):
-            target = record or self._decision_target(data) or self._focus(data)
-            if target is None and board:
-                latest = max(board, key=lambda d: d["updated_at"])
-                if self._now() - (_parse(latest["updated_at"]) or self._now()) <= FOCUS_WINDOW:
-                    target = latest
+            if record is not None:
+                return self._follow_up(data, directory, record, text)
+            ambiguous = self._ambiguous(data, mine, text)
+            if ambiguous is not None:
+                return ambiguous
+            target = self._decision_target(data, mine) or self._focus(data)
+            if target is not None and not mine(target):
+                target = None
+            if target is None:
+                owned = [d for d in board if mine(d)]
+                if owned:
+                    latest = max(owned, key=lambda d: d["updated_at"])
+                    if self._now() - (_parse(latest["updated_at"]) or self._now()) <= FOCUS_WINDOW:
+                        target = latest
             if target is not None:
-                if target.get("kind") == "platform" and target.get("clients") and (
-                    _CLIENTS.search(normalize(text)) or _AFFIRMATIVE_START.search(" ".join(words(text)))
-                ) and not _ENVIRONMENT.search(" ".join(words(text))):
-                    return self._fan_out(data, directory, target)
-                return self._forward_locked(data, target, text)
+                return self._follow_up(data, directory, target, text)
 
-        # 3. Pedido nuevo en un proyecto: delegar (o reutilizar el chat abierto).
+        # 4. Pedido nuevo en un proyecto: delegar (o reutilizar el chat abierto).
+        if not is_encargado:
+            # Los otros roles delegan sólo trabajo sobre un proyecto; las
+            # preguntas y la charla siguen en su propio chat.
+            if is_question(text) or len(words(text)) < 4:
+                return None
+            if platform:
+                if role != "ingeniera":
+                    return None
+                target_project = self._platform_project(directory)
+                if target_project is None:
+                    return None
+                return self._delegate_locked(
+                    data, directory, target_project, text, kind="platform", role=role
+                )
+            if project is not None:
+                return self._delegate_locked(data, directory, project, text, role=role)
+            return None
         if platform:
             target_project = self._platform_project(directory)
             if target_project is not None and len(words(text)) >= 3:
@@ -849,10 +1083,107 @@ class DelegationService:
             return self._delegate_locked(data, directory, project, text)
         return None
 
-    def _decision_target(self, data: dict) -> dict | None:
-        waiting = [d for d in data["delegations"] if d["status"] == WAITING]
+    def _follow_up(
+        self, data: dict, directory: ProjectDirectory, target: dict, text: str
+    ) -> LocalReply:
+        if target.get("kind") == "platform" and target.get("clients") and (
+            _CLIENTS.search(normalize(text)) or _AFFIRMATIVE_START.search(" ".join(words(text)))
+        ) and not _ENVIRONMENT.search(" ".join(words(text))):
+            return self._fan_out(data, directory, target)
+        return self._forward_locked(data, target, text)
+
+    # -- ambigüedad -------------------------------------------------------------
+    def _candidates(self, data: dict, mine: Callable[[dict], bool]) -> list[dict]:
+        now = self._now()
+        recent = [
+            d for d in data["delegations"]
+            if mine(d)
+            and (
+                d["status"] in ACTIVE_STATES
+                or now - (_parse(d["updated_at"]) or now) <= FOCUS_WINDOW
+            )
+        ]
+        # One entry per project (the latest), most recent first.
+        seen: set[str] = set()
+        out: list[dict] = []
+        for d in sorted(recent, key=lambda d: d["updated_at"], reverse=True):
+            if d["workspace_path"] in seen:
+                continue
+            seen.add(d["workspace_path"])
+            out.append(d)
+        return out
+
+    def _ambiguous(
+        self, data: dict, mine: Callable[[dict], bool], text: str, *, decision: bool = False
+    ) -> LocalReply | None:
+        """«Pasalo a QA» with several possible jobs and no clear focus: ask which."""
+        candidates = self._candidates(data, mine)
+        waiting = [d for d in candidates if d["status"] == WAITING]
+        if len(waiting) >= 2:
+            options = waiting
+        elif decision:
+            return None
+        elif len(candidates) >= 2 and self._focus(data, CLEAR_FOCUS_WINDOW) is None:
+            options = candidates
+        else:
+            return None
+        options = options[:3]
+        data["clarify"] = {
+            "text": text,
+            "options": [d["id"] for d in options],
+            "at": _iso(self._now()),
+        }
+        names = spoken_list([d["project_name"] for d in options])
+        return LocalReply("ask", f"¿Cuál, {names}?")
+
+    def _pending_clarify(self, data: dict) -> dict | None:
+        pending = data.get("clarify")
+        if not pending:
+            return None
+        at = _parse(pending.get("at"))
+        if not at or self._now() - at > CLARIFY_WINDOW:
+            data.pop("clarify", None)
+            data["_dirty"] = True
+            return None
+        return pending
+
+    def _choose(
+        self,
+        data: dict,
+        directory: ProjectDirectory,
+        pending: dict,
+        text: str,
+        project: Project | None,
+    ) -> dict | None:
+        by_id = {d["id"]: d for d in data["delegations"]}
+        options = [by_id[i] for i in pending.get("options", []) if i in by_id]
+        if not options:
+            return None
+        if project is not None:
+            for d in options:
+                if d["workspace_path"] == project.path:
+                    return d
+        tokens = words(text)
+        if len(tokens) > 6:
+            return None  # a new sentence, not the answer to «¿cuál?»
+        token_set = set(tokens)
+        for d in options:
+            spoken = {t for t in words(d["project_name"]) if t not in GENERIC_TOKENS}
+            if spoken and spoken <= token_set:
+                return d
+        for token in tokens:
+            if token in _ORDINALS and _ORDINALS[token] < len(options):
+                return options[_ORDINALS[token]]
+        if token_set & {"ultimo", "ultima"}:
+            return options[-1]
+        return None
+
+    def _decision_target(
+        self, data: dict, mine: Callable[[dict], bool] = lambda d: True
+    ) -> dict | None:
+        waiting = [d for d in data["delegations"] if d["status"] == WAITING and mine(d)]
         focus = self._focus(data)
-        if focus is not None and focus["status"] == WAITING:
+        if focus is not None and focus["status"] == WAITING and mine(focus):
             return focus
         return waiting[-1] if len(waiting) == 1 else None
 
@@ -862,25 +1193,66 @@ class DelegationService:
             if notice.get("delegation_id") == delegation_id and not notice.get("delivered_at"):
                 notice["delivered_at"] = now
 
-    def _overview(self, data: dict, pending: list[str]) -> str:
-        active = [d for d in data["delegations"] if d["status"] in ACTIVE_STATES]
-        parts = list(pending)
-        if active:
-            names = {
-                WORKING: [d["project_name"] for d in active if d["status"] == WORKING],
-                WAITING: [d["project_name"] for d in active if d["status"] == WAITING],
-            }
-            if names[WORKING]:
-                parts.append("Trabajando: " + ", ".join(names[WORKING]) + ".")
-            if names[WAITING]:
-                parts.append("Esperan tu decisión: " + ", ".join(names[WAITING]) + ".")
-        elif not parts:
-            recent = data["delegations"][-1]
+    def _overview(self, data: dict) -> str:
+        """Short spoken list of every job of every role: decisions first."""
+        board = data["delegations"]
+        now = self._now()
+        unheard = {
+            n["delegation_id"]: n
+            for n in data["notices"]
+            if not n.get("delivered_at")
+        }
+        latest = list(reversed(board))
+        waiting = [d for d in latest if d["status"] == WAITING]
+        finished = [d for d in latest if d["status"] == FINISHED and d["id"] in unheard]
+        working = [d for d in latest if d["status"] == WORKING]
+        failed = [
+            d for d in latest
+            if d["status"] == FAILED
+            and (d["id"] in unheard or now - (_parse(d["updated_at"]) or now) <= FAILED_RECENT)
+        ]
+        parts: list[str] = []
+        if waiting:
+            if len(waiting) == 1:
+                d = waiting[0]
+                parts.append(f"{d['project_name']} espera tu decisión: {short_request(d.get('question') or '', 120).rstrip('.…')}")
+            else:
+                parts.append(
+                    "Esperan tu decisión: "
+                    + "; ".join(
+                        f"{d['project_name']}, {short_request(d.get('question') or '', 80).rstrip('.…')}"
+                        for d in waiting[:4]
+                    )
+                    + "."
+                )
+        if finished:
             parts.append(
-                f"No hay nada en marcha. Lo último fue {recent['project_name']}: "
-                f"{STATUS_SPOKEN.get(recent['status'], recent['status'])}."
+                "Terminaron y no lo escuchaste: "
+                + "; ".join(
+                    f"{d['project_name']}, {short_request(d.get('summary') or 'quedó listo', 90).rstrip('.…')}"
+                    for d in finished[:4]
+                )
+                + "."
             )
-        return " ".join(parts)
+        if working:
+            parts.append("En curso: " + spoken_list(_grouped(working)[:5], "y") + ".")
+        if failed:
+            parts.append("Fallaron: " + spoken_list(_grouped(failed)[:3], "y") + ".")
+        # Lo dicho en el resumen ya no se repite como aviso.
+        stamp = _iso(now)
+        told = {d["id"] for d in waiting + finished + failed}
+        for notice in data["notices"]:
+            if notice.get("delegation_id") in told and not notice.get("delivered_at"):
+                notice["delivered_at"] = stamp
+        if not parts:
+            if board:
+                recent = board[-1]
+                return (
+                    "No hay nada pendiente. Lo último fue "
+                    f"{recent['project_name']}: {STATUS_SPOKEN.get(recent['status'], recent['status'])}."
+                )
+            return "No hay nada pendiente ni en curso."
+        return " ".join(p.strip() for p in parts)
 
     def _fan_out(self, data: dict, directory: ProjectDirectory, platform_record: dict) -> LocalReply:
         started = []
