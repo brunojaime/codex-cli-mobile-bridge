@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:codex_mobile_frontend/src/models/voice_mode.dart';
 import 'package:codex_mobile_frontend/src/screens/voice_mode_screen.dart';
 import 'package:codex_mobile_frontend/src/services/delegated_notice_preference.dart';
@@ -66,8 +68,12 @@ class FakeMic implements VoiceMicrophone {
 
   @override
   Future<bool> hasPermission() async => granted;
+  final List<bool> overPlayback = <bool>[];
   @override
-  Future<void> start() async => starts++;
+  Future<void> start({bool overPlayback = false}) async {
+    starts++;
+    this.overPlayback.add(overPlayback);
+  }
   @override
   Future<XFile?> stop() async {
     stops++;
@@ -92,16 +98,42 @@ class FakeSpeaker implements VoiceSpeaker {
   Future<void> dispose() async {}
 }
 
-VoiceModeController _controller(FakeBackend b, FakeMic m, FakeSpeaker s) {
+/// Plays until stopped (or [finish]ed), like a real reply on the speaker.
+class SlowSpeaker implements VoiceSpeaker {
+  int plays = 0;
+  int stops = 0;
+  Completer<void>? _done;
+  @override
+  Future<void> play(List<int> mp3Bytes) async {
+    plays++;
+    _done = Completer<void>();
+    await _done!.future;
+  }
+
+  void finish() => _done?.complete();
+  @override
+  Future<void> stop() async {
+    stops++;
+    if (_done != null && !_done!.isCompleted) _done!.complete();
+  }
+
+  @override
+  Future<void> dispose() async {}
+}
+
+VoiceModeController _controller(FakeBackend b, FakeMic m, VoiceSpeaker s,
+    {bool bargeIn = false}) {
   return VoiceModeController(
     backend: b,
     microphone: m,
     speaker: s,
+    bargeIn: bargeIn,
     vad: const VoiceVadSettings(
       tick: Duration(milliseconds: 10),
       minSpeech: Duration(milliseconds: 30),
       endSilence: Duration(milliseconds: 50),
       idleRestart: Duration(seconds: 30),
+      bargeMinSpeech: Duration(milliseconds: 40),
     ),
     pollInterval: const Duration(milliseconds: 20),
     longTaskAfter: const Duration(minutes: 5),
@@ -347,5 +379,68 @@ void main() {
     expect(preference.mode, DelegatedNoticeMode.text);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  test('talking over a reply cuts it and what Bruno says becomes the next turn', () async {
+    final backend = FakeBackend()
+      ..notices.add(const VoiceNotice(id: 'n1', kind: 'finished',
+          speech: 'Terminó lo de PATSA. Quedó el botón nuevo en dev y falta que lo pruebes.'));
+    // Leftover echo of the reply (-35 dB) must not cut it; Bruno (-20) does.
+    final mic = FakeMic()
+      ..levels.addAll(<double>[
+        ...List<double>.filled(8, -35),
+        ...List<double>.filled(8, -20),
+        ...List<double>.filled(10, -70),
+      ]);
+    final speaker = SlowSpeaker();
+    final controller = VoiceModeController(
+      backend: backend,
+      microphone: mic,
+      speaker: speaker,
+      bargeIn: true,
+      announceNoticesOnStart: true,
+      vad: const VoiceVadSettings(
+        tick: Duration(milliseconds: 10),
+        minSpeech: Duration(milliseconds: 30),
+        endSilence: Duration(milliseconds: 50),
+        idleRestart: Duration(seconds: 30),
+        bargeMinSpeech: Duration(milliseconds: 40),
+      ),
+      pollInterval: const Duration(milliseconds: 20),
+      longTaskAfter: const Duration(minutes: 5),
+    );
+    unawaited(controller.start());
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(controller.phase, VoicePhase.speaking);
+    expect(mic.overPlayback, contains(true));
+    expect(speaker.stops, 0, reason: 'echo alone does not interrupt');
+
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(speaker.stops, greaterThan(0));
+    expect(speaker.plays, 1, reason: 'the rest of the reply is dropped');
+    expect(backend.acked, <String>['n1']);
+    expect(backend.turns, 1, reason: 'what he said is sent as a new turn');
+    expect(mic.cancels, 0, reason: 'his words were kept, not thrown away');
+    controller.dispose();
+  });
+
+  test('with the microphone off the reply plays to the end', () async {
+    final backend = FakeBackend()
+      ..notices.add(const VoiceNotice(id: 'n1', kind: 'finished', speech: 'Terminó lo de PATSA.'));
+    final mic = FakeMic()..levels.addAll(List<double>.filled(40, -20));
+    final speaker = SlowSpeaker();
+    final controller = _controller(backend, mic, speaker, bargeIn: true);
+    await controller.start();
+    await controller.toggleMute();
+    final startsBefore = mic.starts;
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(controller.phase, VoicePhase.speaking);
+    expect(mic.starts, startsBefore);
+    speaker.finish();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(speaker.stops, 0);
+    expect(backend.turns, 0);
+    expect(controller.phase, VoicePhase.paused);
+    controller.dispose();
   });
 }

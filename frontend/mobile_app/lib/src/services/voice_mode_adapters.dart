@@ -69,11 +69,14 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
   Future<bool> hasPermission() => _recorder.hasPermission();
 
   @override
-  Future<void> start() async {
+  Future<void> start({bool overPlayback = false}) async {
     final fileName = kIsWeb ? 'voice-turn.wav' : 'voice-turn.m4a';
     final target = await createRecordingTarget(fileName);
     _target = target;
-    await AndroidAudioFocusController.requestTransientRecordingFocus();
+    if (!overPlayback) {
+      // Taking focus while our own reply plays would pause or duck it.
+      await AndroidAudioFocusController.requestTransientRecordingFocus();
+    }
     await _recorder.start(
       RecordConfig(
         encoder: kIsWeb ? AudioEncoder.wav : AudioEncoder.aacLc,
@@ -83,6 +86,13 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
         echoCancel: true,
         noiseSuppress: true,
         autoGain: true,
+        androidConfig: AndroidRecordConfig(
+          // Echo-cancelled source: the reply playing on the speaker is
+          // subtracted, so Bruno can talk over it.
+          audioSource: overPlayback
+              ? AndroidAudioSource.voiceCommunication
+              : AndroidAudioSource.defaultSource,
+        ),
       ),
       path: target.path,
     );

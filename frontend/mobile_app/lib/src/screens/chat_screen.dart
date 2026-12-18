@@ -5614,6 +5614,8 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
             microphone: RecordVoiceMicrophone(),
             speaker: AudioPlayerVoiceSpeaker(),
             announceNoticesOnStart: announceNotices,
+            // Talking over the reply cuts it (Android: echo-cancelled mic).
+            bargeIn: !kIsWeb && defaultTargetPlatform == TargetPlatform.android,
           ),
         ),
       ));
