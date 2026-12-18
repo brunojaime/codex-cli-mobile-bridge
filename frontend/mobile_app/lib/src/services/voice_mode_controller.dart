@@ -32,12 +32,27 @@ abstract class VoiceBackend {
 }
 
 class VoiceJobState {
-  const VoiceJobState({required this.status, this.response, this.activity, this.error});
+  const VoiceJobState({
+    required this.status,
+    this.response,
+    this.activity,
+    this.error,
+    this.commentary = const <String>[],
+    this.quickReady = false,
+    this.quickReply,
+  });
 
   final String status;
   final String? response;
   final String? activity;
   final String? error;
+
+  /// Texts the agent wrote so far (spoken as they arrive).
+  final List<String> commentary;
+
+  /// Instant acknowledgement from the fast model, once ready.
+  final bool quickReady;
+  final String? quickReply;
 
   bool get isTerminal =>
       status == 'completed' || status == 'failed' || status == 'cancelled';
@@ -55,7 +70,7 @@ class VoiceVadSettings {
     this.tick = const Duration(milliseconds: 100),
     this.speechThresholdDb = -38,
     this.minSpeech = const Duration(milliseconds: 300),
-    this.endSilence = const Duration(milliseconds: 1300),
+    this.endSilence = const Duration(milliseconds: 800),
     this.maxUtterance = const Duration(seconds: 90),
     this.idleRestart = const Duration(seconds: 45),
   });
@@ -74,7 +89,22 @@ class _PendingReply {
   final VoiceTurn turn;
   final DateTime sentAt;
   bool announcedLong = false;
+  bool acknowledged = false;
+  int commentaryHeard = 0;
+  final Set<String> spoken = <String>{};
 }
+
+class _Utterance {
+  _Utterance(this.role, this.text, {this.jobId, this.isAck = false});
+
+  final VoiceRole role;
+  final String text;
+  final String? jobId;
+  final bool isAck;
+}
+
+String _speechKey(String text) =>
+    text.toLowerCase().replaceAll(RegExp(r'[^a-z0-9áéíóúñü]+'), ' ').trim();
 
 class VoiceModeController extends ChangeNotifier {
   VoiceModeController({
@@ -82,7 +112,7 @@ class VoiceModeController extends ChangeNotifier {
     required VoiceMicrophone microphone,
     required VoiceSpeaker speaker,
     this.vad = const VoiceVadSettings(),
-    this.pollInterval = const Duration(milliseconds: 1500),
+    this.pollInterval = const Duration(milliseconds: 500),
     this.longTaskAfter = const Duration(seconds: 25),
   })  : _backend = backend,
         _microphone = microphone,
@@ -106,8 +136,7 @@ class VoiceModeController extends ChangeNotifier {
   bool muted = false;
 
   final List<_PendingReply> _pending = <_PendingReply>[];
-  final List<_PendingReply> _readyToSpeak = <_PendingReply>[];
-  final Map<String, List<VoiceJobState>> _results = <String, List<VoiceJobState>>{};
+  final List<_Utterance> _queue = <_Utterance>[];
   Timer? _vadTimer;
   Timer? _pollTimer;
   bool _recording = false;
@@ -162,7 +191,7 @@ class VoiceModeController extends ChangeNotifier {
   Future<void> tap() async {
     if (_speaking) {
       _interrupted = true;
-      _readyToSpeak.clear();
+      _queue.clear();
       await _speaker.stop();
       return;
     }
@@ -182,8 +211,8 @@ class VoiceModeController extends ChangeNotifier {
       _notify();
       return;
     }
-    if (_readyToSpeak.isNotEmpty) {
-      await _speakNext();
+    if (_queue.isNotEmpty) {
+      unawaited(_drainSpeech());
       return;
     }
     if (!_recording) {
@@ -300,29 +329,40 @@ class VoiceModeController extends ChangeNotifier {
         } catch (_) {
           continue;
         }
+        final role = _roleFor(pending.turn);
         if (state.isTerminal) {
           _pending.remove(pending);
-          _results[pending.turn.jobId] = <VoiceJobState>[state];
-          _readyToSpeak.add(pending);
-        } else {
-          if (state.activity != null) {
-            statusText = '${pending.turn.roleName}: ${state.activity}';
+          _finish(pending, role, state);
+          continue;
+        }
+        if (state.commentary.length > pending.commentaryHeard) {
+          for (final text in state.commentary.skip(pending.commentaryHeard)) {
+            _enqueue(pending, role, text);
           }
-          if (!pending.announcedLong &&
-              DateTime.now().difference(pending.sentAt) >= longTaskAfter &&
-              !_speaking &&
-              !_speechDetected) {
-            pending.announcedLong = true;
-            await _stopListening(discard: true);
-            await _say(_roleFor(pending.turn),
-                'Esto lleva un rato. Te aviso cuando termine.');
-            await _listen();
+          pending.commentaryHeard = state.commentary.length;
+          pending.acknowledged = true;
+          _queue.removeWhere((u) => u.isAck && u.jobId == pending.turn.jobId);
+        } else if (!pending.acknowledged && state.quickReady) {
+          pending.acknowledged = true;
+          final ack = state.quickReply;
+          if (ack != null && ack.trim().isNotEmpty) {
+            _queue.add(_Utterance(role, ack.trim(),
+                jobId: pending.turn.jobId, isAck: true));
           }
         }
+        if (state.activity != null && !_speaking) {
+          statusText = '${pending.turn.roleName}: ${state.activity}';
+        }
+        if (!pending.announcedLong &&
+            pending.commentaryHeard == 0 &&
+            DateTime.now().difference(pending.sentAt) >= longTaskAfter) {
+          pending.announcedLong = true;
+          _queue.add(_Utterance(role, 'Esto lleva un rato. Te aviso cuando termine.',
+              jobId: pending.turn.jobId, isAck: true));
+        }
       }
-      if (_readyToSpeak.isNotEmpty && !_speaking && !_speechDetected) {
-        await _stopListening(discard: true);
-        await _speakNext();
+      if (_queue.isNotEmpty && !_speaking && !_speechDetected) {
+        unawaited(_drainSpeech());
       } else if (phase != VoicePhase.speaking) {
         _notify();
       }
@@ -331,18 +371,50 @@ class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  Future<void> _speakNext() async {
-    if (_readyToSpeak.isEmpty || _disposed) {
-      await _listen();
+  void _enqueue(_PendingReply pending, VoiceRole role, String raw) {
+    final text = sanitizeTextForSpeech(raw).trim();
+    final key = _speechKey(text);
+    if (text.isEmpty || pending.spoken.contains(key)) return;
+    pending.spoken.add(key);
+    _queue.add(_Utterance(role, text, jobId: pending.turn.jobId));
+  }
+
+  void _finish(_PendingReply pending, VoiceRole role, VoiceJobState state) {
+    final jobId = pending.turn.jobId;
+    // The real answer is here: a pending acknowledgement would only delay it.
+    _queue.removeWhere((u) => u.isAck && u.jobId == jobId);
+    if (state.status != 'completed') {
+      _queue.add(_Utterance(
+          role, 'No pude terminarlo. ${state.error ?? ''}'.trim(),
+          jobId: jobId));
       return;
     }
-    final reply = _readyToSpeak.removeAt(0);
-    final state = _results.remove(reply.turn.jobId)!.single;
-    final role = _roleFor(reply.turn);
-    final text = state.status == 'completed'
-        ? sanitizeTextForSpeech(state.response ?? '')
-        : '${role.name}: no pude terminarlo. ${state.error ?? ''}'.trim();
-    await _say(role, text.isEmpty ? 'Listo.' : text);
+    final before = pending.spoken.length;
+    for (final text in state.commentary.skip(pending.commentaryHeard)) {
+      _enqueue(pending, role, text);
+    }
+    final response = state.response ?? '';
+    final responseKey = _speechKey(sanitizeTextForSpeech(response));
+    // Claude's final answer repeats text already spoken while it worked.
+    if (!pending.spoken.join(' ').contains(responseKey)) {
+      _enqueue(pending, role, response);
+    }
+    if (pending.spoken.length == before && before == 0) {
+      _queue.add(_Utterance(role, 'Listo.', jobId: jobId));
+    }
+  }
+
+  Future<void> _drainSpeech() async {
+    if (_speaking || _disposed) return;
+    await _stopListening(discard: true);
+    while (_queue.isNotEmpty && !_disposed) {
+      final next = _queue.removeAt(0);
+      await _say(next.role, next.text);
+      if (_interrupted) {
+        _queue.clear();
+        break;
+      }
+    }
     await _listen();
   }
 

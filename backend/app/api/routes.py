@@ -13,7 +13,9 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import logging
+import time as _voice_time
 from functools import lru_cache
 from pathlib import Path
 from threading import Thread
@@ -172,6 +174,7 @@ from backend.app.api.schemas import (
     SpeechRequest,
     VoiceRoleResponse,
     VoiceTextTurnRequest,
+    VoiceJobResponse,
     VoiceTurnResponse,
     SddActivityResponse,
     SddBridgeCaptureIntakeRequest,
@@ -325,6 +328,7 @@ from backend.app.infrastructure.codex_tooling import (
 )
 from backend.app.infrastructure.mcp_apps import install_repo_mcp_app
 from backend.app.infrastructure.network.tailscale import detect_tailscale_info
+from backend.app.infrastructure.execution.quick_model import ClaudeQuickModel
 from backend.app.application.services.voice_mode_service import (
     VoiceModeService,
 )
@@ -8095,9 +8099,33 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
             state_path=container.settings.voice_mode_state_path,
             role_workspaces=_voice_mode_role_workspaces(container.settings),
             language=container.settings.voice_mode_language,
+            quick_model=_voice_quick_model(container.settings),
+            idle_rotation=timedelta(
+                minutes=container.settings.voice_mode_idle_rotation_minutes
+            ),
         )
         _VOICE_MODE_SERVICES[id(container)] = service
+        _start_voice_rotation_loop(service)
     return service
+
+
+def _voice_quick_model(settings):
+    model = (settings.voice_mode_quick_model or "").strip()
+    if not model:
+        return None
+    return ClaudeQuickModel(command=settings.claude_command, model=model).complete
+
+
+def _start_voice_rotation_loop(service: VoiceModeService) -> None:
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(600)
+            try:
+                service.rotate_idle_sessions()
+            except Exception:
+                logging.getLogger(__name__).exception("voice session rotation failed")
+
+    Thread(target=loop, name="voice-rotation", daemon=True).start()
 
 
 def _voice_turn_response(turn) -> VoiceTurnResponse:
@@ -8152,6 +8180,18 @@ async def post_voice_turn(
         temp_path.unlink(missing_ok=True)
         await audio.close()
     return _voice_turn_response(turn)
+
+
+@router.get("/voice/jobs/{job_id}", response_model=VoiceJobResponse)
+async def get_voice_job(
+    job_id: str,
+    container: AppContainer = Depends(get_container),
+) -> VoiceJobResponse:
+    service = _voice_mode_service(container)
+    view = await run_in_threadpool(service.job_view, job_id)
+    if view is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return VoiceJobResponse(**view)
 
 
 @router.post("/voice/turn/text", response_model=VoiceTurnResponse, status_code=202)

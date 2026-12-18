@@ -3859,6 +3859,17 @@ class VoiceTextTurnRequest(BaseModel):
     role_id: str | None = None
 
 
+class VoiceJobResponse(BaseModel):
+    job_id: str
+    status: str
+    response: str | None = None
+    error: str | None = None
+    latest_activity: str | None = None
+    commentary: list[str] = Field(default_factory=list)
+    quick_ready: bool = False
+    quick_reply: str | None = None
+
+
 class VoiceTurnResponse(BaseModel):
     role_id: str
     role_name: str
