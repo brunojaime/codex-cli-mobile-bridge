@@ -129,6 +129,10 @@ class Settings(BaseSettings):
     voice_mode_state_path: str = str(Path.cwd() / ".data" / "voice_mode_state.json")
     voice_mode_language: str = "es"
     voice_mode_role_workspaces: dict[str, str] = Field(default_factory=dict)
+    # Modelo rápido (CLI de Claude) para el acuse inmediato y los resúmenes;
+    # vacío lo desactiva.
+    voice_mode_quick_model: str | None = "haiku"
+    voice_mode_idle_rotation_minutes: int = Field(default=120, ge=5)
     app_update_registry_path: str = str(Path(__file__).with_name("app_updates.json"))
     app_update_github_token: str | None = None
     app_update_github_timeout_seconds: float = 10.0

@@ -135,6 +135,53 @@ void main() {
     controller.dispose();
   });
 
+  test('speaks the instant acknowledgement, then agent text as it streams, without repeating', () async {
+    final backend = FakeBackend();
+    final mic = FakeMic()..levels.addAll(<double>[-20, -20, -20, -20, -70, -70, -70, -70, -70, -70, -70]);
+    final speaker = FakeSpeaker();
+    final controller = _controller(backend, mic, speaker);
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(backend.turns, 1);
+
+    backend.jobs['job1'] = const VoiceJobState(
+      status: 'running', quickReady: true, quickReply: 'Dale, me fijo en las deudas.');
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(backend.spoken.map((e) => e.$2), contains('Dale, me fijo en las deudas.'));
+
+    backend.jobs['job1'] = const VoiceJobState(
+      status: 'running', quickReady: true, quickReply: 'Dale, me fijo en las deudas.',
+      commentary: <String>['Encontré dos facturas pendientes.']);
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(backend.spoken.last.$2, 'Encontré dos facturas pendientes.');
+
+    backend.jobs['job1'] = const VoiceJobState(
+      status: 'completed', quickReady: true, quickReply: 'Dale, me fijo en las deudas.',
+      response: 'A Las Brasas debe la de noviembre.',
+      commentary: <String>['Encontré dos facturas pendientes.', 'A Las Brasas debe la de noviembre.']);
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    final texts = backend.spoken.map((e) => e.$2).toList();
+    expect(texts.where((t) => t == 'A Las Brasas debe la de noviembre.').length, 1);
+    expect(texts.where((t) => t == 'Dale, me fijo en las deudas.').length, 1);
+    expect(controller.pendingCount, 0);
+    expect(controller.phase, VoicePhase.listening);
+    controller.dispose();
+  });
+
+  test('a late acknowledgement is dropped once the answer arrives', () async {
+    final backend = FakeBackend();
+    final mic = FakeMic()..levels.addAll(<double>[-20, -20, -20, -20, -70, -70, -70, -70, -70, -70, -70]);
+    final controller = _controller(backend, mic, FakeSpeaker());
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    backend.jobs['job1'] = const VoiceJobState(
+      status: 'completed', quickReady: true, quickReply: 'Dale, me fijo.',
+      response: 'Nadie debe nada.');
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(backend.spoken.map((e) => e.$2).toList(), <String>['Nadie debe nada.']);
+    controller.dispose();
+  });
+
   test('selected role is sent and mute stops listening', () async {
     final backend = FakeBackend();
     final mic = FakeMic();
