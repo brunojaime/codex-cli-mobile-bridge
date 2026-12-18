@@ -17,8 +17,16 @@ import time
 from uuid import uuid4
 
 from backend.app.application.services.voice_delegation_service import (
+    DEFAULT_ROLE,
     delegated_push_text,
+    delegation_meta_for_session,
 )
+
+NOTICE_KINDS = {
+    "Necesita atención": "failed",
+    "Necesita tu decisión": "decision",
+    "Trabajo finalizado": "finished",
+}
 
 
 class PushError(Exception):
@@ -314,8 +322,19 @@ class PushNotificationService:
             delegated = delegated_push_text(
                 row["title"], row["workspace_name"], row["content"], row["status"]
             )
+            extra = {}
             if delegated is not None:
                 title, body, status = delegated
+                # The app adds «Escuchar» / «Leer» and says it with this role's voice.
+                meta = delegation_meta_for_session(
+                    getattr(self.settings, "voice_mode_delegation_state_path", None),
+                    row["session_id"],
+                ) or {}
+                extra = {
+                    "delegated": True,
+                    "notice_kind": NOTICE_KINDS.get(status, "finished"),
+                    "role_id": meta.get("role_id") or DEFAULT_ROLE,
+                }
             return {
                 "event_id": event_id,
                 "test": False,
@@ -326,6 +345,7 @@ class PushNotificationService:
                 "workspace_path": row["workspace_path"],
                 "message_id": row["id"],
                 "job_id": row["job_id"] or row["id"],
+                **extra,
             }
 
     def receipt(self, device, event_id):

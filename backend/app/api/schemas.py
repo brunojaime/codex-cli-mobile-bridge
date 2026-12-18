@@ -3887,6 +3887,8 @@ class VoiceTurnResponse(BaseModel):
 class VoiceDelegationRequest(BaseModel):
     project: str
     request: str
+    role: str | None = None
+    new_chat: bool | None = None
 
 
 class VoiceDelegationMessageRequest(BaseModel):
