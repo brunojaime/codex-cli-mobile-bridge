@@ -12,7 +12,11 @@ enum VoicePhase { starting, listening, sending, thinking, speaking, paused, erro
 /// Microphone access the controller needs: record to a file and report level.
 abstract class VoiceMicrophone {
   Future<bool> hasPermission();
-  Future<void> start();
+
+  /// [overPlayback]: record while the app itself is speaking (barge-in), with
+  /// the echo-cancelled voice-communication source and without taking audio
+  /// focus away from the player.
+  Future<void> start({bool overPlayback = false});
   Future<XFile?> stop();
   Future<void> cancel();
 
@@ -77,6 +81,8 @@ class VoiceVadSettings {
     this.endSilence = const Duration(milliseconds: 800),
     this.maxUtterance = const Duration(seconds: 90),
     this.idleRestart = const Duration(seconds: 45),
+    this.bargeThresholdDb = -30,
+    this.bargeMinSpeech = const Duration(milliseconds: 400),
   });
 
   final Duration tick;
@@ -85,6 +91,11 @@ class VoiceVadSettings {
   final Duration endSilence;
   final Duration maxUtterance;
   final Duration idleRestart;
+
+  /// Louder and longer than normal speech so the app's own voice (left over
+  /// after echo cancellation) does not cut itself off.
+  final double bargeThresholdDb;
+  final Duration bargeMinSpeech;
 }
 
 class _PendingReply {
@@ -122,6 +133,7 @@ class VoiceModeController extends ChangeNotifier {
     this.longTaskAfter = const Duration(seconds: 25),
     this.noticeEvery = const Duration(seconds: 5),
     this.announceNoticesOnStart = false,
+    this.bargeIn = false,
   })  : _backend = backend,
         _microphone = microphone,
         _speaker = speaker;
@@ -137,6 +149,10 @@ class VoiceModeController extends ChangeNotifier {
   /// Opened from «Escuchar» on a notification: say the pending notice right
   /// away, before listening.
   final bool announceNoticesOnStart;
+
+  /// Keep listening while speaking: when Bruno starts talking the reply stops
+  /// and what he says becomes the next turn (like ChatGPT voice).
+  final bool bargeIn;
 
   VoicePhase phase = VoicePhase.starting;
   List<VoiceRole> roles = const <VoiceRole>[];
@@ -207,6 +223,8 @@ class VoiceModeController extends ChangeNotifier {
       phase = VoicePhase.paused;
       statusText = _pausedText();
       _notify();
+    } else if (_speaking) {
+      await _startBargeListening();
     } else {
       await _listen();
     }
@@ -263,8 +281,23 @@ class VoiceModeController extends ChangeNotifier {
   Future<void> _onVadTick() async {
     if (!_recording) return;
     final db = await _microphone.level();
-    inputLevel = ((db + 60) / 60).clamp(0.0, 1.0);
+    if (!_recording) return;
     _recordTime += vad.tick;
+    if (_speaking && !_speechDetected) {
+      // Barge-in: only clear, sustained speech interrupts the reply.
+      if (db > vad.bargeThresholdDb) {
+        _speechTime += vad.tick;
+        if (_speechTime >= vad.bargeMinSpeech) {
+          _speechDetected = true;
+          _silenceTime = Duration.zero;
+          await _interruptSpeech();
+        }
+      } else {
+        _speechTime = Duration.zero;
+      }
+      return;
+    }
+    inputLevel = ((db + 60) / 60).clamp(0.0, 1.0);
     if (db > vad.speechThresholdDb) {
       _speechTime += vad.tick;
       _silenceTime = Duration.zero;
@@ -287,11 +320,42 @@ class VoiceModeController extends ChangeNotifier {
     _notify();
   }
 
+  /// Bruno started talking over the reply: stop it and keep recording him.
+  Future<void> _interruptSpeech() async {
+    _interrupted = true;
+    _queue.clear();
+    phase = VoicePhase.listening;
+    statusText = 'Te escucho';
+    _notify();
+    await _speaker.stop();
+  }
+
+  /// Open the microphone (fresh file) while the app is about to speak.
+  Future<void> _startBargeListening() async {
+    if (!bargeIn || muted || _disposed || _speechDetected) return;
+    if (_recording) {
+      await _stopListening(discard: true);
+    }
+    try {
+      await _microphone.start(overPlayback: true);
+    } catch (_) {
+      return; // Without barge-in the reply still plays; tap still works.
+    }
+    _recording = true;
+    _speechDetected = false;
+    _speechTime = Duration.zero;
+    _silenceTime = Duration.zero;
+    _recordTime = Duration.zero;
+    _vadTimer?.cancel();
+    _vadTimer = Timer.periodic(vad.tick, (_) => unawaited(_onVadTick()));
+  }
+
   Future<void> _stopListening({required bool discard}) async {
     _vadTimer?.cancel();
     _vadTimer = null;
     if (!_recording) return;
     _recording = false;
+    _speechDetected = false;
     inputLevel = 0;
     if (discard) {
       await _microphone.cancel();
@@ -302,6 +366,7 @@ class VoiceModeController extends ChangeNotifier {
     _vadTimer?.cancel();
     _vadTimer = null;
     _recording = false;
+    _speechDetected = false;
     inputLevel = 0;
     final file = await _microphone.stop();
     if (file == null) {
@@ -471,10 +536,12 @@ class VoiceModeController extends ChangeNotifier {
   }
 
   Future<void> _drainSpeech() async {
-    if (_speaking || _disposed) return;
+    if (_speaking || _disposed || _speechDetected) return;
     await _stopListening(discard: true);
     while (_queue.isNotEmpty && !_disposed) {
       final next = _queue.removeAt(0);
+      // A fresh recording per utterance keeps leftover echo out of the turn.
+      await _startBargeListening();
       await _say(next.role, next.text);
       final noticeId = next.noticeId;
       if (noticeId != null) {
