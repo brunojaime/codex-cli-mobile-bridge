@@ -209,6 +209,21 @@ void main() {
     controller.dispose();
   });
 
+  test('muting while Bruno is still talking sends what he said', () async {
+    final backend = FakeBackend();
+    final mic = FakeMic()..levels.addAll(List<double>.filled(40, -20));
+    final controller = _controller(backend, mic, FakeSpeaker());
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    final sentBefore = backend.turns;
+    await controller.toggleMute();
+    expect(backend.turns, sentBefore + 1);
+    expect(mic.cancels, 0);
+    expect(controller.phase, VoicePhase.paused);
+    expect(controller.pendingCount, 1);
+    controller.dispose();
+  });
+
   test('the Encargado tells finished delegated work one notice at a time', () async {
     final backend = FakeBackend()
       ..notices.addAll(const <VoiceNotice>[
