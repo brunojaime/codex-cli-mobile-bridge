@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 import re
 import threading
 import unicodedata
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from uuid import uuid4
 
 DEFAULT_ROLE_ID = "encargado"
 CONTINUITY_WINDOW = timedelta(minutes=15)
@@ -51,12 +53,12 @@ VOICE_ROLES: tuple[VoiceRole, ...] = (
         name="Encargado",
         voice="es-AR-TomasNeural",
         color_hex="#4F8DFD",
-        summary="Proyectos de clientes ya firmados: estado, avances, pruebas y cierre.",
+        summary="Proyectos de clientes: delega cada pedido en el chat del proyecto y te avisa.",
         brief=(
             "Sos el Encargado de Nienfos. Te ocupás de los clientes ya firmados y "
-            "sus aplicaciones: cómo viene cada proyecto, qué se hizo, qué se probó, "
-            "qué falta, cambios de un proyecto puntual, publicar en dev y cerrar. "
-            "Si algo sirve para todas las apps, decí que lo pasás a la Ingeniera; "
+            "sus aplicaciones, pero no hacés vos el trabajo de un proyecto: lo "
+            "delegás en un chat de ese proyecto, esperás y le contás a Bruno cómo "
+            "terminó. Si algo sirve para todas las apps, va a la Ingeniera; "
             "si es plata, al Tesorero; si es venta o un prospecto, a la Vendedora."
         ),
         aliases=("encargada", "encargao", "el encargado"),
@@ -129,6 +131,17 @@ VOICE_RULES = (
     "esperá."
 )
 
+DELEGATION_RULES = (
+    "Delegación: si Bruno pide un cambio o una tarea en un proyecto, no lo hagas "
+    "vos. Delegalo con una sola llamada: curl -s -X POST {bridge_url}/voice/delegations "
+    "-H 'Content-Type: application/json' -d '{{\"project\": \"<carpeta del "
+    "proyecto>\", \"request\": \"<pedido completo con todo lo que dijo>\"}}' y "
+    "contale en una frase que se lo pasaste. Si va al mismo trabajo de un chat "
+    "ya abierto, usá POST {bridge_url}/voice/delegations/<id>/message con "
+    "{{\"text\": \"...\"}}. Para saber cómo va algo leé el tablero con "
+    "GET {bridge_url}/voice/board, sin escribirle al chat del proyecto."
+)
+
 QUICK_ACK_SYSTEM = (
     "Sos {name} de Nienfos y Bruno te habla por voz desde el auto. Mientras "
     "otro agente hace el trabajo real, vos contestás al instante un acuse de "
@@ -198,11 +211,13 @@ def infer_role_by_topic(transcript: str) -> VoiceRole | None:
 @dataclass(slots=True)
 class VoiceTurn:
     role: VoiceRole
-    role_source: str  # named | continued | topic | default
+    role_source: str  # named | selected | continued | project | topic | default
     transcript: str
     message: str
     session_id: str
     job_id: str
+    delegation_action: str | None = None
+    delegation_id: str | None = None
 
 
 class VoiceModeService:
@@ -218,6 +233,8 @@ class VoiceModeService:
         quick_model: QuickModel | None = None,
         idle_rotation: timedelta = IDLE_ROTATION,
         run_in_background: Callable[[Callable[[], None]], None] | None = None,
+        delegation=None,
+        bridge_url: str | None = None,
     ) -> None:
         self._message_service = message_service
         self._transcribe = transcribe
@@ -230,6 +247,13 @@ class VoiceModeService:
         self._idle_rotation = idle_rotation
         self._background = run_in_background or _start_daemon
         self._quick_replies: dict[str, str | None] = {}
+        self._delegation = delegation
+        self._bridge_url = bridge_url or "http://127.0.0.1:8000"
+        self._local_replies: dict[str, dict] = {}
+
+    @property
+    def delegation(self):
+        return self._delegation
 
     # -- state -------------------------------------------------------------
     def _load_state(self) -> dict:
@@ -270,6 +294,9 @@ class VoiceModeService:
             return named, "named", rest
         if forced is not None:
             return forced, "selected", transcript.strip()
+        # Un proyecto nombrado es trabajo del Encargado, aunque hable de cobros.
+        if self._delegation is not None and self._delegation.is_project_sentence(transcript):
+            return role_by_id(DEFAULT_ROLE_ID), "project", transcript.strip()
         state = self._load_state()
         last_role = role_by_id(state.get("last_role"))
         last_at_raw = state.get("last_at")
@@ -409,6 +436,9 @@ class VoiceModeService:
                 self._quick_replies.pop(key, None)
 
     def job_view(self, job_id: str) -> dict | None:
+        local = self._local_replies.get(job_id)
+        if local is not None:
+            return dict(local)
         job = self._message_service.get_job(job_id)
         if job is None:
             return None
@@ -444,14 +474,26 @@ class VoiceModeService:
             state = self._load_state()
             if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
                 self._rotate_role(role, state)
+            delegated = self._delegated_turn(role, source, transcript, message, state)
+            if delegated is not None:
+                return delegated
             session_id, carried = self._ensure_session(role, state)
             context = (
                 f"Lo que venían hablando antes (resumen de la charla anterior):\n{carried}\n\n"
                 if carried
                 else ""
             )
+            delegation_context = ""
+            if role.id == DEFAULT_ROLE_ID and self._delegation is not None:
+                delegation_context = (
+                    DELEGATION_RULES.format(bridge_url=self._bridge_url)
+                    + "\n\n"
+                    + self._delegation.board_context()
+                    + "\n\n"
+                )
             execution_message = (
-                f"{role.brief}\n\n{VOICE_RULES}\n\n{context}Bruno dice: {message}"
+                f"{role.brief}\n\n{VOICE_RULES}\n\n{delegation_context}{context}"
+                f"Bruno dice: {message}"
             )
             job = self._message_service.submit_message(
                 message,
@@ -474,6 +516,52 @@ class VoiceModeService:
             message=message,
             session_id=session_id,
             job_id=job.id,
+        )
+
+    def _delegated_turn(
+        self, role: VoiceRole, source: str, transcript: str, message: str, state: dict
+    ) -> VoiceTurn | None:
+        """The Encargado answers from the board or hands the work to a project chat."""
+        if role.id != DEFAULT_ROLE_ID or self._delegation is None:
+            return None
+        try:
+            reply = self._delegation.handle_turn(message)
+        except Exception:
+            logging.getLogger(__name__).exception("voice delegation failed")
+            return None
+        if reply is None:
+            return None
+        session_id = reply.session_id
+        if not session_id:
+            session_id, _ = self._ensure_session(role, state)
+        job_id = f"voz-local-{uuid4().hex}"
+        self._local_replies[job_id] = {
+            "job_id": job_id,
+            "status": "completed",
+            "response": reply.speech,
+            "error": None,
+            "latest_activity": None,
+            "commentary": [],
+            "quick_ready": True,
+            "quick_reply": None,
+        }
+        if len(self._local_replies) > 200:
+            for key in list(self._local_replies)[:100]:
+                self._local_replies.pop(key, None)
+        now = self._now().isoformat()
+        state["last_role"] = role.id
+        state["last_at"] = now
+        state.setdefault("role_last_at", {})[role.id] = now
+        self._save_state(state)
+        return VoiceTurn(
+            role=role,
+            role_source=source,
+            transcript=transcript,
+            message=message,
+            session_id=session_id,
+            job_id=job_id,
+            delegation_action=reply.action,
+            delegation_id=reply.delegation_id,
         )
 
     def submit_audio(

@@ -41,6 +41,16 @@ class FakeBackend implements VoiceBackend {
     spoken.add((voice, text));
     return <int>[1, 2, 3];
   }
+
+  final List<VoiceNotice> notices = <VoiceNotice>[];
+  final List<String> acked = <String>[];
+
+  @override
+  Future<VoiceNotice?> nextNotice() async =>
+      notices.where((n) => !acked.contains(n.id)).firstOrNull;
+
+  @override
+  Future<void> ackNotice(String noticeId) async => acked.add(noticeId);
 }
 
 class FakeMic implements VoiceMicrophone {
@@ -192,6 +202,31 @@ void main() {
     expect(mic.cancels, 1);
     await controller.toggleMute();
     expect(controller.phase, VoicePhase.listening);
+    controller.dispose();
+  });
+
+  test('the Encargado tells finished delegated work one notice at a time', () async {
+    final backend = FakeBackend()
+      ..notices.addAll(const <VoiceNotice>[
+        VoiceNotice(id: 'n1', kind: 'finished', speech: 'Terminó lo de PATSA. Quedó el botón nuevo en dev.'),
+        VoiceNotice(id: 'n2', kind: 'decision', speech: 'Polo Barber necesita que decidas: ¿lo paso a QA?'),
+      ]);
+    final controller = VoiceModeController(
+      backend: backend,
+      microphone: FakeMic(),
+      speaker: FakeSpeaker(),
+      vad: const VoiceVadSettings(tick: Duration(milliseconds: 10), idleRestart: Duration(seconds: 30)),
+      pollInterval: const Duration(milliseconds: 20),
+      noticeEvery: const Duration(milliseconds: 60),
+    );
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(backend.spoken.map((e) => e.$1).toSet(), <String>{'es-AR-TomasNeural'});
+    expect(backend.spoken.map((e) => e.$2).join(' '), contains('Terminó lo de PATSA.'));
+    expect(backend.spoken.map((e) => e.$2).join(' '), isNot(contains('Polo Barber')));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(backend.acked, <String>['n1', 'n2']);
+    expect(backend.spoken.map((e) => e.$2).join(' '), contains('Polo Barber necesita'));
     controller.dispose();
   });
 

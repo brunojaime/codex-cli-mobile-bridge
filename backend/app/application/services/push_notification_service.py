@@ -16,6 +16,10 @@ import threading
 import time
 from uuid import uuid4
 
+from backend.app.application.services.voice_delegation_service import (
+    delegated_push_text,
+)
+
 
 class PushError(Exception):
     def __init__(self, message: str, status: int = 503):
@@ -305,11 +309,18 @@ class PushNotificationService:
                 if row["status"] == "failed"
                 else "Trabajo finalizado"
             )
+            title = row["workspace_name"]
+            body = f"{row['title']} · {status}\n{preview or 'Tocá para leer la respuesta.'}"
+            delegated = delegated_push_text(
+                row["title"], row["workspace_name"], row["content"], row["status"]
+            )
+            if delegated is not None:
+                title, body, status = delegated
             return {
                 "event_id": event_id,
                 "test": False,
-                "title": row["workspace_name"],
-                "body": f"{row['title']} · {status}\n{preview or 'Tocá para leer la respuesta.'}",
+                "title": title,
+                "body": body,
                 "summary": status,
                 "session_id": row["session_id"],
                 "workspace_path": row["workspace_path"],
