@@ -203,6 +203,45 @@ def test_domain_factory_chat_message_creates_contract_preview_without_codex_run(
     assert "Domain Factory contract preview is ready" in messages[-1].content
 
 
+def test_domain_factory_intake_is_reconcilable_by_client_submission_id(
+    tmp_path: Path,
+) -> None:
+    workspace = _baseline_workspace(tmp_path)
+    repository = _repository(tmp_path)
+    execution_provider = _CountingExecutionProvider()
+    message_service = MessageService(
+        repository=repository,
+        execution_provider=execution_provider,
+        default_workspace_path=str(tmp_path / "projects"),
+        audio_transcriber=DisabledAudioTranscriber(),
+    )
+    domain_factory = DomainFactoryService(
+        projects_root=tmp_path / "projects",
+        chat_repository=repository,
+    )
+    message_service.set_domain_factory_service(domain_factory)
+    session = _session(workspace)
+    repository.save_session(session)
+    domain_factory.start(session_id=session.id)
+    submission_id = "domain-factory-submission-0001"
+
+    job = message_service.submit_message(
+        "Restaurant customers order dishes by WhatsApp. Roles: admin, employee, customer.",
+        session_id=session.id,
+        client_submission_id=submission_id,
+    )
+
+    assert job.status == JobStatus.COMPLETED
+    assert execution_provider.execute_count == 0
+    expected_message_id = message_service._client_submission_message_id(submission_id)
+    assert job.user_message_id == expected_message_id
+    recovered = message_service.find_client_submission(submission_id)
+    assert recovered is not None
+    assert recovered.id == job.id
+    assert recovered.user_message_id == expected_message_id
+    assert message_service.find_client_submission("other-submission") is None
+
+
 def test_start_domain_factory_blocks_without_baseline_context(
     tmp_path: Path,
 ) -> None:

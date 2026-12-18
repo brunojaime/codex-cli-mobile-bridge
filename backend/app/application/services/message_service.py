@@ -1146,6 +1146,7 @@ class MessageService:
                 message=message,
                 current_configuration=current_configuration,
                 trigger_source=trigger_source,
+                client_submission_id=client_submission_id,
             )
             if consumed_job is not None:
                 return consumed_job
@@ -1304,6 +1305,7 @@ class MessageService:
         message: str,
         current_configuration: AgentConfiguration,
         trigger_source: AgentTriggerSource,
+        client_submission_id: str | None = None,
     ) -> Job | None:
         domain_factory = self._domain_factory_service
         if domain_factory is None:
@@ -1324,7 +1326,7 @@ class MessageService:
         entry_agent_id = self._entry_agent_for_configuration(current_configuration)
         entry_agent_definition = current_configuration.agents[entry_agent_id]
         user_message = ChatMessage(
-            id=str(uuid4()),
+            id=self._client_submission_message_id(client_submission_id) if client_submission_id else str(uuid4()),
             session_id=session.id,
             role=ChatMessageRole.USER,
             author_type=ChatMessageAuthorType.HUMAN,
