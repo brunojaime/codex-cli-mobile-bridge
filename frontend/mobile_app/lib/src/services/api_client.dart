@@ -1,3 +1,4 @@
+import '../models/voice_mode.dart';
 import '../models/relevo.dart';
 import '../models/fleet.dart';
 import '../models/run_overview.dart';
@@ -55,6 +56,16 @@ class OutboxApiException implements Exception {
   final String message;
   @override
   String toString() => message;
+}
+
+class VoiceTurnException implements Exception {
+  VoiceTurnException(this.statusCode, this.body);
+
+  final int statusCode;
+  final String body;
+
+  @override
+  String toString() => 'VoiceTurnException($statusCode): $body';
 }
 
 class ApiClient {
@@ -570,11 +581,19 @@ class ApiClient {
     return ProdUpdateStatus.fromJson(payload['data'] as Map<String, dynamic>);
   }
 
-  Future<SynthesizedSpeechClip> synthesizeSpeech(String text) async {
+  Future<SynthesizedSpeechClip> synthesizeSpeech(
+    String text, {
+    String? voice,
+    String? rate,
+  }) async {
     final response = await _client.post(
       Uri.parse('$baseUrl/audio/speech'),
       headers: {'Content-Type': 'application/json'},
-      body: jsonEncode(<String, dynamic>{'text': text}),
+      body: jsonEncode(<String, dynamic>{
+        'text': text,
+        if (voice != null) 'voice': voice,
+        if (rate != null) 'rate': rate,
+      }),
     );
 
     if (response.statusCode != 200) {
@@ -2511,6 +2530,34 @@ class ApiClient {
 
     final payload = jsonDecode(response.body) as Map<String, dynamic>;
     return JobStatusResponse.fromJson(payload);
+  }
+
+  Future<List<VoiceRole>> listVoiceRoles() async {
+    final response = await _client.get(Uri.parse('$baseUrl/voice/roles'));
+    if (response.statusCode != 200) {
+      throw Exception('Failed to fetch voice roles: ${response.body}');
+    }
+    final payload = jsonDecode(response.body) as List<dynamic>;
+    return payload
+        .map((item) => VoiceRole.fromJson(item as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<VoiceTurn> sendVoiceTurn(XFile audioFile, {String? roleId}) async {
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('$baseUrl/voice/turn'),
+    );
+    if (roleId != null) {
+      request.fields['role_id'] = roleId;
+    }
+    request.files.add(await _multipartFileFromXFile('audio', audioFile));
+    final streamedResponse = await _client.send(request);
+    final response = await http.Response.fromStream(streamedResponse);
+    if (response.statusCode != 202) {
+      throw VoiceTurnException(response.statusCode, response.body);
+    }
+    return VoiceTurn.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
   }
 
   Future<JobStatusResponse> getJob(String jobId) async {
