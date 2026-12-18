@@ -43,6 +43,15 @@ class ApiVoiceBackend implements VoiceBackend {
   }
 
   @override
+  Future<VoiceNotice?> nextNotice() async {
+    final json = await _api.nextVoiceNotice();
+    return json == null ? null : VoiceNotice.fromJson(json);
+  }
+
+  @override
+  Future<void> ackNotice(String noticeId) => _api.ackVoiceNotice(noticeId);
+
+  @override
   Future<List<int>> speech(String text, {required String voice}) async {
     final clip = await _api.synthesizeSpeech(text, voice: voice, rate: '+20%');
     return clip.audioBytes;

@@ -111,3 +111,30 @@ List<String> splitIntoSpeechChunks(String text, {int maxChars = 220}) {
   }
   return chunks;
 }
+
+/// News the Encargado tells when a delegated project chat finishes or asks.
+class VoiceNotice {
+  const VoiceNotice({
+    required this.id,
+    required this.speech,
+    required this.kind,
+    this.projectName,
+    this.sessionId,
+  });
+
+  factory VoiceNotice.fromJson(Map<String, dynamic> json) {
+    return VoiceNotice(
+      id: json['id'] as String,
+      speech: json['speech'] as String? ?? '',
+      kind: json['kind'] as String? ?? 'finished',
+      projectName: json['project_name'] as String?,
+      sessionId: json['session_id'] as String?,
+    );
+  }
+
+  final String id;
+  final String speech;
+  final String kind;
+  final String? projectName;
+  final String? sessionId;
+}

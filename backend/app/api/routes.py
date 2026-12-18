@@ -174,6 +174,9 @@ from backend.app.api.schemas import (
     SpeechRequest,
     VoiceRoleResponse,
     VoiceTextTurnRequest,
+    VoiceDelegationMessageRequest,
+    VoiceDelegationReplyResponse,
+    VoiceDelegationRequest,
     VoiceJobResponse,
     VoiceTurnResponse,
     SddActivityResponse,
@@ -328,6 +331,9 @@ from backend.app.infrastructure.codex_tooling import (
 from backend.app.infrastructure.mcp_apps import install_repo_mcp_app
 from backend.app.infrastructure.network.tailscale import detect_tailscale_info
 from backend.app.infrastructure.execution.quick_model import ClaudeQuickModel
+from backend.app.application.services.voice_delegation_service import (
+    DelegationService,
+)
 from backend.app.application.services.voice_mode_service import (
     VoiceModeService,
 )
@@ -382,6 +388,7 @@ _FEEDBACK_WORKSPACE_KEY_PATTERN = re.compile(r"[^a-z0-9]+")
 _BACKEND_FEATURES = {
     "message_outbox": True,
     "voice_mode_v1": True,
+    "voice_delegation_v1": True,
     "video_preview_v1": True,
     "video_transcription_v1": True,
     "project_factory": True,
@@ -8089,19 +8096,35 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
         raise HTTPException(status_code=404, detail="Voice mode is disabled.")
     service = _VOICE_MODE_SERVICES.get(id(container))
     if service is None:
+        settings = container.settings
+        role_workspaces = _voice_mode_role_workspaces(settings)
+        quick_model = _voice_quick_model(settings)
+        delegation = None
+        if settings.voice_mode_delegation_enabled:
+            delegation = DelegationService(
+                message_service=container.message_service,
+                state_path=settings.voice_mode_delegation_state_path,
+                project_aliases=settings.voice_mode_project_aliases,
+                platform_workspace=role_workspaces.get("ingeniera"),
+                quick_model=quick_model,
+            )
         service = VoiceModeService(
             message_service=container.message_service,
             transcribe=container.audio_transcriber.transcribe,
-            state_path=container.settings.voice_mode_state_path,
-            role_workspaces=_voice_mode_role_workspaces(container.settings),
-            language=container.settings.voice_mode_language,
-            quick_model=_voice_quick_model(container.settings),
+            state_path=settings.voice_mode_state_path,
+            role_workspaces=role_workspaces,
+            language=settings.voice_mode_language,
+            quick_model=quick_model,
             idle_rotation=timedelta(
-                minutes=container.settings.voice_mode_idle_rotation_minutes
+                minutes=settings.voice_mode_idle_rotation_minutes
             ),
+            delegation=delegation,
+            bridge_url=f"http://127.0.0.1:{settings.api_port}",
         )
         _VOICE_MODE_SERVICES[id(container)] = service
         _start_voice_rotation_loop(service)
+        if delegation is not None:
+            _start_voice_delegation_loop(delegation)
     return service
 
 
@@ -8124,6 +8147,27 @@ def _start_voice_rotation_loop(service: VoiceModeService) -> None:
     Thread(target=loop, name="voice-rotation", daemon=True).start()
 
 
+def _start_voice_delegation_loop(delegation: DelegationService) -> None:
+    """Fold finished child chats into the board even with the app closed."""
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(10)
+            try:
+                delegation.refresh()
+            except Exception:
+                logging.getLogger(__name__).exception("voice delegation refresh failed")
+
+    Thread(target=loop, name="voice-delegations", daemon=True).start()
+
+
+def _voice_delegation(container: AppContainer) -> DelegationService:
+    delegation = _voice_mode_service(container).delegation
+    if delegation is None:
+        raise HTTPException(status_code=404, detail="Delegation is disabled.")
+    return delegation
+
+
 def _voice_turn_response(turn) -> VoiceTurnResponse:
     return VoiceTurnResponse(
         role_id=turn.role.id,
@@ -8135,6 +8179,8 @@ def _voice_turn_response(turn) -> VoiceTurnResponse:
         message=turn.message,
         session_id=turn.session_id,
         job_id=turn.job_id,
+        delegation_action=turn.delegation_action,
+        delegation_id=turn.delegation_id,
     )
 
 
@@ -8203,3 +8249,76 @@ async def post_voice_turn_text(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _voice_turn_response(turn)
+
+
+@router.get("/voice/board")
+async def get_voice_board(
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    delegation = _voice_delegation(container)
+    items = await run_in_threadpool(delegation.board)
+    return {"items": items}
+
+
+@router.get("/voice/notices/next")
+async def get_next_voice_notice(
+    container: AppContainer = Depends(get_container),
+):
+    delegation = _voice_delegation(container)
+    notice = await run_in_threadpool(delegation.next_notice)
+    if notice is None:
+        return Response(status_code=204)
+    return notice
+
+
+@router.post("/voice/notices/{notice_id}/ack")
+async def ack_voice_notice(
+    notice_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    delegation = _voice_delegation(container)
+    acked = await run_in_threadpool(delegation.ack_notice, notice_id)
+    return {"acknowledged": acked}
+
+
+def _voice_delegation_reply(reply) -> VoiceDelegationReplyResponse:
+    return VoiceDelegationReplyResponse(
+        action=reply.action,
+        speech=reply.speech,
+        session_id=reply.session_id,
+        delegation_id=reply.delegation_id,
+    )
+
+
+@router.post("/voice/delegations", response_model=VoiceDelegationReplyResponse)
+async def post_voice_delegation(
+    payload: VoiceDelegationRequest,
+    container: AppContainer = Depends(get_container),
+) -> VoiceDelegationReplyResponse:
+    delegation = _voice_delegation(container)
+    try:
+        reply = await run_in_threadpool(
+            delegation.delegate, payload.project, payload.request
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _voice_delegation_reply(reply)
+
+
+@router.post(
+    "/voice/delegations/{delegation_id}/message",
+    response_model=VoiceDelegationReplyResponse,
+)
+async def post_voice_delegation_message(
+    delegation_id: str,
+    payload: VoiceDelegationMessageRequest,
+    container: AppContainer = Depends(get_container),
+) -> VoiceDelegationReplyResponse:
+    delegation = _voice_delegation(container)
+    try:
+        reply = await run_in_threadpool(
+            delegation.forward, delegation_id, payload.text
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _voice_delegation_reply(reply)

@@ -29,6 +29,10 @@ abstract class VoiceBackend {
   /// Returns (status, response, latestActivity) for a job.
   Future<VoiceJobState> job(String jobId);
   Future<List<int>> speech(String text, {required String voice});
+
+  /// Encargado's news about delegated project chats, one at a time.
+  Future<VoiceNotice?> nextNotice();
+  Future<void> ackNotice(String noticeId);
 }
 
 class VoiceJobState {
@@ -95,12 +99,14 @@ class _PendingReply {
 }
 
 class _Utterance {
-  _Utterance(this.role, this.text, {this.jobId, this.isAck = false});
+  _Utterance(this.role, this.text,
+      {this.jobId, this.isAck = false, this.noticeId});
 
   final VoiceRole role;
   final String text;
   final String? jobId;
   final bool isAck;
+  final String? noticeId;
 }
 
 String _speechKey(String text) =>
@@ -114,6 +120,7 @@ class VoiceModeController extends ChangeNotifier {
     this.vad = const VoiceVadSettings(),
     this.pollInterval = const Duration(milliseconds: 500),
     this.longTaskAfter = const Duration(seconds: 25),
+    this.noticeEvery = const Duration(seconds: 5),
   })  : _backend = backend,
         _microphone = microphone,
         _speaker = speaker;
@@ -124,6 +131,7 @@ class VoiceModeController extends ChangeNotifier {
   final VoiceVadSettings vad;
   final Duration pollInterval;
   final Duration longTaskAfter;
+  final Duration noticeEvery;
 
   VoicePhase phase = VoicePhase.starting;
   List<VoiceRole> roles = const <VoiceRole>[];
@@ -148,6 +156,9 @@ class VoiceModeController extends ChangeNotifier {
   bool _speaking = false;
   bool _interrupted = false;
   bool _polling = false;
+  bool _checkingNotice = false;
+  DateTime? _lastNoticeCheck;
+  final Set<String> _noticesQueued = <String>{};
 
   int get pendingCount => _pending.length;
 
@@ -318,8 +329,43 @@ class VoiceModeController extends ChangeNotifier {
 
   // -- replies ------------------------------------------------------------
 
+  /// Speak finished delegated work when nothing else is going on.
+  Future<void> _checkNotice() async {
+    if (_checkingNotice || _disposed || _speaking || _speechDetected) return;
+    if (_pending.isNotEmpty || _queue.isNotEmpty) return;
+    final now = DateTime.now();
+    if (_lastNoticeCheck != null &&
+        now.difference(_lastNoticeCheck!) < noticeEvery) {
+      return;
+    }
+    _lastNoticeCheck = now;
+    _checkingNotice = true;
+    try {
+      final notice = await _backend.nextNotice();
+      if (notice == null ||
+          notice.speech.trim().isEmpty ||
+          _noticesQueued.contains(notice.id)) {
+        return;
+      }
+      _noticesQueued.add(notice.id);
+      final encargado = roles.firstWhere((r) => r.isDefault,
+          orElse: () => activeRole ?? roles.first);
+      _queue.add(_Utterance(encargado, notice.speech.trim(),
+          noticeId: notice.id));
+      if (!_speaking && !_speechDetected) unawaited(_drainSpeech());
+    } catch (_) {
+      // Older Bridges have no board: stay quiet.
+    } finally {
+      _checkingNotice = false;
+    }
+  }
+
   Future<void> _pollJobs() async {
-    if (_polling || _pending.isEmpty || _disposed) return;
+    if (_pending.isEmpty) {
+      await _checkNotice();
+      return;
+    }
+    if (_polling || _disposed) return;
     _polling = true;
     try {
       for (final pending in List<_PendingReply>.from(_pending)) {
@@ -410,6 +456,11 @@ class VoiceModeController extends ChangeNotifier {
     while (_queue.isNotEmpty && !_disposed) {
       final next = _queue.removeAt(0);
       await _say(next.role, next.text);
+      final noticeId = next.noticeId;
+      if (noticeId != null) {
+        // Heard (or skipped with a tap): the next notice comes after it.
+        unawaited(_backend.ackNotice(noticeId).catchError((_) {}));
+      }
       if (_interrupted) {
         _queue.clear();
         break;
