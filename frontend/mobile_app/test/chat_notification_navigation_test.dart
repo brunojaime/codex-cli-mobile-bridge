@@ -3,7 +3,9 @@ import 'package:codex_mobile_frontend/src/models/chat_message.dart';
 import 'package:codex_mobile_frontend/src/models/session_detail.dart';
 import 'package:codex_mobile_frontend/src/screens/chat_screen.dart';
 import 'package:codex_mobile_frontend/src/services/api_client.dart';
+import 'package:codex_mobile_frontend/src/screens/voice_mode_screen.dart';
 import 'package:codex_mobile_frontend/src/services/chat_notification_service.dart';
+import 'package:codex_mobile_frontend/src/services/delegated_notice_preference.dart';
 import 'package:codex_mobile_frontend/src/state/chat_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -65,6 +67,62 @@ void main() {
       await service.taps.close();
     });
   }
+  testWidgets('«Escuchar» on a delegated notice opens the voice mode', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const delegated = ChatNotificationTarget(
+        server: 'https://bridge.example.com',
+        sessionId: 'session-a',
+        jobId: 'job-notified',
+        workspacePath: '/projects/a',
+        delegated: true,
+        roleId: 'vendedora');
+    final service = _DelegatedNotifications();
+    final controller = ChatController(apiClient: _Api());
+    await tester.pumpWidget(MaterialApp(
+        home: ChatScreen(
+            initialApiBaseUrl: target.server,
+            notificationService: service,
+            controllerOverride: controller,
+            enableServerBootstrap: false)));
+    await tester.pumpAndSettle();
+    expect(find.byType(VoiceModeScreen), findsNothing);
+    service.pendingVoice = delegated;
+    service.voice.add(delegated);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(VoiceModeScreen), findsOneWidget);
+    // A second tap while it is open does not stack another voice screen.
+    service.pendingVoice = delegated;
+    service.voice.add(delegated);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(VoiceModeScreen, skipOffstage: false), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 100));
+    controller.dispose();
+    await service.taps.close();
+    await service.voice.close();
+  });
+}
+
+class _DelegatedNotifications extends _Notifications
+    implements DelegatedNoticeNavigation {
+  final voice = StreamController<ChatNotificationTarget>.broadcast();
+  ChatNotificationTarget? pendingVoice;
+  @override
+  Stream<ChatNotificationTarget> get voiceTaps => voice.stream;
+  @override
+  ChatNotificationTarget? takePendingVoice() {
+    final value = pendingVoice;
+    pendingVoice = null;
+    return value;
+  }
+
+  @override
+  final DelegatedNoticePreference noticePreference =
+      MemoryDelegatedNoticePreference();
 }
 
 class _Notifications

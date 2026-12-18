@@ -14,7 +14,34 @@ import 'package:http/http.dart' as http;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import 'chat_notification_service.dart';
+import 'delegated_notice_preference.dart';
 import 'proposal_notification.dart';
+
+/// «Escuchar» opens the voice mode and says the notice; «Leer» opens the chat.
+/// Both bring the app to the front so the choice can be followed.
+const List<AndroidNotificationAction> delegatedNoticeActions =
+    <AndroidNotificationAction>[
+  AndroidNotificationAction(delegatedListenActionId, 'Escuchar',
+      showsUserInterface: true, cancelNotification: true),
+  AndroidNotificationAction(delegatedReadActionId, 'Leer',
+      showsUserInterface: true, cancelNotification: true),
+];
+
+/// Where a tapped notification goes. Delegated-work notices follow the button
+/// pressed (and remember it) or, on a plain tap, the saved preference.
+Future<DelegatedNoticeMode?> routeDelegatedNotice(
+    ChatNotificationTarget target,
+    String? actionId,
+    DelegatedNoticePreference preference) async {
+  if (!target.delegated) return null;
+  final saved = await preference.read();
+  final mode = resolveDelegatedNoticeOpen(actionId, saved);
+  if (actionId == delegatedListenActionId ||
+      actionId == delegatedReadActionId) {
+    await preference.write(mode);
+  }
+  return mode;
+}
 
 const Map<ChatNotificationChannel, _NotificationChannelSpec> _channelSpecs =
     <ChatNotificationChannel, _NotificationChannelSpec>{
@@ -49,6 +76,7 @@ class _LocalChatNotificationService
         ChatNotificationService,
         ProposalNotificationService,
         ChatNotificationNavigation,
+        DelegatedNoticeNavigation,
         ChatPushNotificationSettings {
   _LocalChatNotificationService({this.background = false}) {
     _push = BridgePushClient(
@@ -72,6 +100,21 @@ class _LocalChatNotificationService
   bool _initialized = false;
   final _chatTaps = StreamController<ChatNotificationTarget>.broadcast();
   ChatNotificationTarget? _pendingChat;
+  final _voiceTaps = StreamController<ChatNotificationTarget>.broadcast();
+  ChatNotificationTarget? _pendingVoice;
+  @override
+  final DelegatedNoticePreference noticePreference =
+      const SharedPrefsDelegatedNoticePreference();
+
+  @override
+  Stream<ChatNotificationTarget> get voiceTaps => _voiceTaps.stream;
+
+  @override
+  ChatNotificationTarget? takePendingVoice() {
+    final target = _pendingVoice;
+    _pendingVoice = null;
+    return target;
+  }
   String? _visibleServer;
   String? _visibleSession;
   final Map<String, int> _readVersions = {};
@@ -174,7 +217,7 @@ class _LocalChatNotificationService
     return target;
   }
 
-  void _handlePayload(String? payload) {
+  void _handlePayload(String? payload, [String? actionId]) {
     try {
       final data = jsonDecode(payload ?? '') as Map<String, dynamic>;
       if (data['type'] == 'bridge_push') {
@@ -184,6 +227,10 @@ class _LocalChatNotificationService
     } catch (_) {/* Other notification kinds have their own parser. */}
     final chat = ChatNotificationTarget.parse(payload);
     if (chat != null) {
+      if (chat.delegated) {
+        unawaited(_openDelegated(chat, actionId));
+        return;
+      }
       _pendingChat = chat;
       _chatTaps.add(chat);
       return;
@@ -192,6 +239,18 @@ class _LocalChatNotificationService
     if (target == null) return;
     _pendingProposal = target;
     _proposalTaps.add(target);
+  }
+
+  Future<void> _openDelegated(
+      ChatNotificationTarget chat, String? actionId) async {
+    final mode = await routeDelegatedNotice(chat, actionId, noticePreference);
+    if (mode == DelegatedNoticeMode.voice) {
+      _pendingVoice = chat;
+      _voiceTaps.add(chat);
+    } else {
+      _pendingChat = chat;
+      _chatTaps.add(chat);
+    }
   }
 
   @override
@@ -239,10 +298,11 @@ class _LocalChatNotificationService
 
     await _plugin.initialize(initializationSettings,
         onDidReceiveNotificationResponse: (response) =>
-            _handlePayload(response.payload));
+            _handlePayload(response.payload, response.actionId));
     final launchDetails = await _plugin.getNotificationAppLaunchDetails();
     if (launchDetails?.didNotificationLaunchApp == true) {
-      _handlePayload(launchDetails?.notificationResponse?.payload);
+      _handlePayload(launchDetails?.notificationResponse?.payload,
+          launchDetails?.notificationResponse?.actionId);
     }
 
     final androidImplementation = _plugin.resolvePlatformSpecificImplementation<
@@ -328,6 +388,7 @@ class _LocalChatNotificationService
           largeIcon: logo == null ? null : ByteArrayAndroidBitmap(logo),
           subText: notification.summary,
           styleInformation: BigTextStyleInformation(notification.body),
+          actions: target?.delegated == true ? delegatedNoticeActions : null,
         ),
         iOS: DarwinNotificationDetails(
           subtitle: notification.summary,

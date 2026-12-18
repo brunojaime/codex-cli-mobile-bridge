@@ -121,6 +121,7 @@ class VoiceModeController extends ChangeNotifier {
     this.pollInterval = const Duration(milliseconds: 500),
     this.longTaskAfter = const Duration(seconds: 25),
     this.noticeEvery = const Duration(seconds: 5),
+    this.announceNoticesOnStart = false,
   })  : _backend = backend,
         _microphone = microphone,
         _speaker = speaker;
@@ -132,6 +133,10 @@ class VoiceModeController extends ChangeNotifier {
   final Duration pollInterval;
   final Duration longTaskAfter;
   final Duration noticeEvery;
+
+  /// Opened from «Escuchar» on a notification: say the pending notice right
+  /// away, before listening.
+  final bool announceNoticesOnStart;
 
   VoicePhase phase = VoicePhase.starting;
   List<VoiceRole> roles = const <VoiceRole>[];
@@ -175,6 +180,10 @@ class VoiceModeController extends ChangeNotifier {
       return;
     }
     _pollTimer = Timer.periodic(pollInterval, (_) => unawaited(_pollJobs()));
+    if (announceNoticesOnStart) {
+      await _checkNotice();
+      if (_queue.isNotEmpty) return; // _drainSpeech listens when it ends.
+    }
     await _listen();
   }
 
@@ -348,9 +357,11 @@ class VoiceModeController extends ChangeNotifier {
         return;
       }
       _noticesQueued.add(notice.id);
-      final encargado = roles.firstWhere((r) => r.isDefault,
-          orElse: () => activeRole ?? roles.first);
-      _queue.add(_Utterance(encargado, notice.speech.trim(),
+      // The role that owns the job says it; the Encargado otherwise.
+      final speaker = roles.firstWhere((r) => r.id == notice.roleId,
+          orElse: () => roles.firstWhere((r) => r.isDefault,
+              orElse: () => activeRole ?? roles.first));
+      _queue.add(_Utterance(speaker, notice.speech.trim(),
           noticeId: notice.id));
       if (!_speaking && !_speechDetected) unawaited(_drainSpeech());
     } catch (_) {

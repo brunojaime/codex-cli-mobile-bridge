@@ -1,5 +1,6 @@
 import 'package:codex_mobile_frontend/src/models/voice_mode.dart';
 import 'package:codex_mobile_frontend/src/screens/voice_mode_screen.dart';
+import 'package:codex_mobile_frontend/src/services/delegated_notice_preference.dart';
 import 'package:codex_mobile_frontend/src/services/voice_mode_controller.dart';
 import 'package:cross_file/cross_file.dart';
 import 'package:flutter/material.dart';
@@ -36,8 +37,11 @@ class FakeBackend implements VoiceBackend {
   @override
   Future<VoiceJobState> job(String jobId) async => jobs[jobId]!;
 
+  void Function()? onSpeech;
+
   @override
   Future<List<int>> speech(String text, {required String voice}) async {
+    onSpeech?.call();
     spoken.add((voice, text));
     return <int>[1, 2, 3];
   }
@@ -230,6 +234,54 @@ void main() {
     controller.dispose();
   });
 
+  test('a notice is said with the voice of the role that owns the job', () async {
+    final backend = FakeBackend()
+      ..notices.addAll(const <VoiceNotice>[
+        VoiceNotice(id: 'n1', kind: 'decision', roleId: 'tesorero', speech: 'PATSA necesita que decidas: ¿emito las facturas?'),
+        VoiceNotice(id: 'n2', kind: 'finished', roleId: 'desconocido', speech: 'Terminó lo de Polo.'),
+      ]);
+    final controller = VoiceModeController(
+      backend: backend,
+      microphone: FakeMic(),
+      speaker: FakeSpeaker(),
+      vad: const VoiceVadSettings(tick: Duration(milliseconds: 10), idleRestart: Duration(seconds: 30)),
+      pollInterval: const Duration(milliseconds: 20),
+      noticeEvery: const Duration(milliseconds: 40),
+    );
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(backend.acked, <String>['n1', 'n2']);
+    final byText = {for (final e in backend.spoken) e.$2: e.$1};
+    expect(byText.entries.firstWhere((e) => e.key.contains('facturas')).value, 'es-UY-MateoNeural');
+    // Unknown role: the Encargado says it.
+    expect(byText['Terminó lo de Polo.'], 'es-AR-TomasNeural');
+    controller.dispose();
+  });
+
+  test('opened from «Escuchar» it speaks the notice before listening', () async {
+    final backend = FakeBackend()
+      ..notices.add(const VoiceNotice(id: 'n1', kind: 'finished', speech: 'Terminó lo de PATSA.'));
+    final mic = FakeMic();
+    int? micStartsWhenSpoken;
+    final controller = VoiceModeController(
+      backend: backend,
+      microphone: mic,
+      speaker: FakeSpeaker(),
+      vad: const VoiceVadSettings(tick: Duration(milliseconds: 10), idleRestart: Duration(seconds: 30)),
+      pollInterval: const Duration(seconds: 10), // no polling: only the start check
+      noticeEvery: const Duration(seconds: 10),
+      announceNoticesOnStart: true,
+    );
+    backend.onSpeech = () => micStartsWhenSpoken ??= mic.starts;
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(backend.spoken.map((e) => e.$2), contains('Terminó lo de PATSA.'));
+    expect(micStartsWhenSpoken, 0); // spoke before opening the microphone
+    expect(backend.acked, <String>['n1']);
+    expect(mic.starts, 1); // and then listens
+    controller.dispose();
+  });
+
   test('reports missing microphone permission', () async {
     final mic = FakeMic()..granted = false;
     final controller = _controller(FakeBackend(), mic, FakeSpeaker());
@@ -256,6 +308,28 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('voice-mode-mute')));
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.textContaining('Micrófono apagado'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  testWidgets('voice screen switch changes how delegated notices open', (tester) async {
+    final preference = MemoryDelegatedNoticePreference();
+    await tester.pumpWidget(MaterialApp(
+      home: VoiceModeScreen(
+        keepScreenOn: false,
+        noticePreference: preference,
+        controllerFactory: () => _controller(FakeBackend(), FakeMic(), FakeSpeaker()),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Avisos de trabajos: leerlos en el chat'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('voice-notice-mode-switch')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(preference.mode, DelegatedNoticeMode.voice);
+    expect(find.text('Avisos de trabajos: escucharlos'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('voice-notice-mode-switch')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(preference.mode, DelegatedNoticeMode.text);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 50));
   });
