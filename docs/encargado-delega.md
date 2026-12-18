@@ -1,13 +1,27 @@
 # Encargado que delega (modo voz)
 
-Bruno le habla sólo al Encargado. Un pedido sobre un proyecto abre (o reutiliza, 24 h) un chat «Encargo · <proyecto>» en ese proyecto con el pedido completo; el Encargado no trabaja ni gasta turnos mientras tanto.
+Bruno le habla al Encargado (o a otro rol del modo voz). Un pedido sobre un proyecto abre (o reutiliza, 24 h) un chat «Encargo · <proyecto>» en ese proyecto con el pedido completo; el rol no trabaja ni gasta turnos mientras tanto.
 
-- Tablero durable en `VOICE_MODE_DELEGATION_STATE_PATH` (por defecto `.data/voice_delegations.json`): proyecto, pedido, chat hijo, estado (trabajando, esperando_decision, terminado, fallo) y último resumen. Sobrevive a la rotación de 2 h y a reinicios.
-- Un hilo del backend refresca el tablero; al terminar el hijo se encola un aviso (`GET /voice/notices/next`, `POST /voice/notices/{id}/ack`) y sale el push habitual del Bridge («Terminó lo de X»). Los avisos se entregan de a uno.
-- «Pasalo a QA» / «perfecto, ahora…» van al MISMO chat hijo. Si el hijo escribe `DECISIÓN:` el aviso es de tipo decision y la próxima respuesta de Bruno vuelve al hijo.
-- «¿Cómo va X?» responde desde el tablero y el último texto del hijo, sin despertarlo.
-- Pedidos de plataforma/SDK van a la Ingeniera; al terminar se ofrece pasarlo a los clientes indicados con `CLIENTES:`.
+- Tablero durable en `VOICE_MODE_DELEGATION_STATE_PATH` (por defecto `.data/voice_delegations.json`): proyecto, pedido, chat hijo, rol dueño (`role`), estado (trabajando, esperando_decision, terminado, fallo) y último resumen. Sobrevive a la rotación de 2 h y a reinicios.
+- Un hilo del backend refresca el tablero; al terminar el hijo se encola un aviso (`GET /voice/notices/next`, `POST /voice/notices/{id}/ack`, con `role_id`) y sale el push habitual del Bridge («Terminó lo de X»). Los avisos se entregan de a uno y los dice la voz del rol dueño (Encargado si no se sabe).
+- «Pasalo a QA» / «perfecto, ahora…» van al MISMO chat hijo. Si el hijo escribe `DECISIÓN:` el aviso es de tipo decision y la próxima respuesta de Bruno vuelve al hijo (y sigue con el rol que la pidió).
+- Ambigüedad: un seguimiento sin proyecto («dale», «pasalo a QA») con dos o más trabajos recientes y sin foco claro (no habló de ninguno en los últimos 10 minutos), o con dos o más esperando decisión, no va al último: responde «¿Cuál, PATSA o Polo Barber?» y guarda la frase (10 minutos). Si contesta con un proyecto («PATSA», «el de Polo», «el primero»), la frase original va a ese chat; otra frase cualquiera descarta la pregunta.
+- Chat nuevo: «en un chat nuevo», «aparte», «de cero», «por separado», «en otro chat» crean un hijo nuevo aunque haya uno reutilizable («aparte de…» no cuenta).
+- «¿Qué quedó pendiente?», «¿qué hay?», «¿cómo van las cosas?»: lista hablada corta de todos los trabajos de todos los roles, desde el tablero y sin despertar chats: primero lo que espera decisión (con la pregunta), después lo terminado que no escuchó (con el resumen; esos avisos ya no se repiten), después lo que está en curso y al final lo que falló. Varios del mismo proyecto se agrupan («dos en PATSA»).
+- «¿Cómo va X?» responde desde el tablero y el último texto del hijo, sin despertarlo, con cualquier rol.
+- Otros roles (Vendedora, Tesorero, Ingeniera): un pedido de trabajo sobre un proyecto (no una pregunta, cuatro palabras o más) lo delegan en un chat hijo propio («Encargo · Vendedora · …»), con el mismo tablero y el campo `role`. Cada rol reutiliza sólo sus propios chats. Las preguntas cortas y la charla siguen en el chat del rol. Brief del hijo: Vendedora y Tesorero nunca envían nada a terceros (clientes, prospectos, WhatsApp, Instagram, correo, redes) ni cobran, facturan con CAE en producción o mueven plata real sin el sí de Bruno: lo dejan como borrador y lo piden como `DECISIÓN:`. La Ingeniera delega cambios de plataforma (SDK, paquetes, fábrica) y al terminar ofrece pasarlo a los clientes con `CLIENTES:` (fan-out existente). `POST /voice/delegations` acepta `role` y `new_chat`.
+- Pedidos de plataforma/SDK del Encargado van a la Ingeniera (su voz dice el aviso).
 - `VOICE_MODE_DELEGATION_ENABLED=false` lo apaga; `VOICE_MODE_PROJECT_ALIASES` mapea nombres dichos a carpetas.
 - El hijo no publica QA/prod sin el OK de Bruno.
 
-Verificado 18/12/2026 en un backend de prueba aislado (puerto 8001, proyectos de juguete): delegación, «¿cómo va?», aviso de fin, seguimiento en el mismo chat, decisión ida y vuelta y dos proyectos en paralelo. Suite completa sin fallos nuevos respecto de 119ee6c (157 fallos previos del entorno). Push real al teléfono y la app no se probaron en dispositivo.
+## Notificación con «Escuchar» y «Leer» (app 1.0.0+194)
+
+- El push del Bridge en Android ya es data-only (el worker borra `notification` y manda prioridad alta) y la app arma la notificación local. El evento (`GET /notifications/events/{id}`) de un chat «Encargo · …» trae ahora `delegated: true`, `notice_kind` (finished, decision, failed) y `role_id`; los demás pushes no cambian.
+- La notificación de un trabajo delegado muestra dos acciones: **Escuchar** abre la app en el modo voz y el aviso se dice enseguida, antes de abrir el micrófono, con la voz del rol dueño; **Leer** abre el chat escrito del proyecto, sin voz.
+- La elección queda guardada en el teléfono (`delegated_notice_open_mode_v1`) hasta cambiarla. Tocar la notificación sin botón sigue la última preferencia (por defecto «texto», como antes). El modo voz tiene el interruptor «Avisos de trabajos: escucharlos / leerlos en el chat».
+
+## Verificación 18/12/2026
+
+- Pruebas: `tests/test_voice_delegation.py`, `tests/test_voice_mode.py` y `tests/test_push_notifications.py` en verde (53). Flutter: `voice_mode_controller_test`, `delegated_notice_test` (nuevo), `chat_notification_navigation_test` y el resto de pruebas de notificaciones en verde; `flutter analyze` sin issues nuevos (79, todos avisos de deprecación de Material previos). La suite completa de Flutter tiene 15 fallos previos (project_secrets_sheet y widget_test) que también fallan en la base.
+- Backend aislado (puerto 8001, Claude Sonnet 5.5, dos repos de juguete patsa y polo-barber): dos trabajos esperando decisión → «sí» → «¿Cuál, PATSA o Polo Barber?» → «PATSA» → el «sí» llegó al chat de PATSA, que hizo el commit; «en PATSA, en un chat nuevo, …» abrió otro chat aunque había uno; «¿Qué quedó pendiente?» y «¿Qué hay?» respondieron desde el tablero en el orden pedido sin repetir avisos; la Vendedora delegó en su propio chat de Polo Barber, el hijo no envió nada y pidió DECISIÓN, el aviso salió con `role_id` vendedora, «no, no lo mandes» siguió con la Vendedora (role_source notice) y volvió al mismo hijo, y «¿cómo va?» respondió desde la Vendedora.
+- No verificado en un teléfono: botones «Escuchar»/«Leer», apertura del modo voz desde la notificación, voz del rol y preferencia guardada sólo se probaron con pruebas de unidad y widget. Tampoco se probó el push real.
