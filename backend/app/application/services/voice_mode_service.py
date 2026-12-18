@@ -4,6 +4,11 @@ Cada rol tiene una sesión persistente del Bridge. La primera palabra del audio
 elige el rol («Tesorero, ¿cuánto nos debe…?»). Si no nombra a nadie se sigue con
 el rol de la última charla reciente, después se deduce por el tema y, si nada
 coincide, atiende el Encargado.
+
+Para que el contexto no crezca sin fin, cuando un rol pasa dos horas sin charla
+su sesión se cierra con un resumen (lo último con detalle, lo anterior apretado)
+y la siguiente charla arranca en una sesión nueva con ese resumen. Mientras el
+agente trabaja, un modelo rápido contesta al instante un acuse corto.
 """
 from __future__ import annotations
 
@@ -19,6 +24,13 @@ from typing import Callable
 
 DEFAULT_ROLE_ID = "encargado"
 CONTINUITY_WINDOW = timedelta(minutes=15)
+IDLE_ROTATION = timedelta(hours=2)
+SUMMARY_MESSAGES = 16
+SUMMARY_MESSAGE_CHARS = 1500
+QUICK_TIMEOUT_SECONDS = 8.0
+SUMMARY_TIMEOUT_SECONDS = 45.0
+
+QuickModel = Callable[[str, str, float], str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,10 +121,35 @@ VOICE_RULES = (
     "va a escuchar en voz alta. Respondé en una a tres frases cortas, en "
     "castellano rioplatense, como en una charla. Nada de markdown, listas, "
     "rutas de archivos, código, URLs ni identificadores largos. Si la tarea "
-    "lleva tiempo, hacela y al final contá el resultado en una frase. Si "
-    "necesitás su OK (producción, mensajes a terceros, plata real), preguntale "
-    "sí o no y esperá."
+    "lleva tiempo, hacela y al final contá el resultado en una frase. Todo lo "
+    "que escribas se lee en voz alta, también el texto entre herramientas: no "
+    "narres pasos técnicos, escribí sólo frases que le sirvan. Ya le avisaron "
+    "que recibiste el pedido: no arranques con «dale, me fijo». Si necesitás "
+    "su OK (producción, mensajes a terceros, plata real), preguntale sí o no y "
+    "esperá."
 )
+
+QUICK_ACK_SYSTEM = (
+    "Sos {name} de Nienfos y Bruno te habla por voz desde el auto. Mientras "
+    "otro agente hace el trabajo real, vos contestás al instante un acuse de "
+    "recibo de 4 a 12 palabras en castellano rioplatense que muestre que "
+    "entendiste el pedido (por ejemplo «Dale, me fijo cómo viene Peloteo»). "
+    "Nunca inventes datos, estados ni resultados, y nunca digas que ya "
+    "mandás, publicás o cobrás algo: decí que lo mirás o lo preparás. Si "
+    "Bruno sólo agradece, "
+    "saluda o dice ok, respondé exactamente un guion: -. Tu salida se lee en "
+    "voz alta tal cual: sólo la frase, sin comillas ni explicaciones."
+)
+
+SUMMARY_SYSTEM = (
+    "Resumís una charla por voz entre Bruno y {name} de Nienfos para que una "
+    "sesión nueva la continúe sin releerla. Escribí en castellano, en texto "
+    "plano y sin markdown, hasta 250 palabras, con dos partes: «Lo último:» "
+    "con detalle de los temas recientes, qué se pidió, qué se hizo o probó, "
+    "decisiones, promesas y pendientes con nombres de proyectos; y «Antes:» "
+    "con lo anterior muy apretado, sólo lo que siga vigente. No inventes nada."
+)
+
 
 
 def _normalize(text: str) -> str:
@@ -178,6 +215,9 @@ class VoiceModeService:
         role_workspaces: dict[str, str] | None = None,
         language: str | None = "es",
         now: Callable[[], datetime] | None = None,
+        quick_model: QuickModel | None = None,
+        idle_rotation: timedelta = IDLE_ROTATION,
+        run_in_background: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         self._message_service = message_service
         self._transcribe = transcribe
@@ -186,6 +226,10 @@ class VoiceModeService:
         self._language = language
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._lock = threading.Lock()
+        self._quick_model = quick_model
+        self._idle_rotation = idle_rotation
+        self._background = run_in_background or _start_daemon
+        self._quick_replies: dict[str, str | None] = {}
 
     # -- state -------------------------------------------------------------
     def _load_state(self) -> dict:
@@ -241,17 +285,151 @@ class VoiceModeService:
             return topical, "topic", transcript.strip()
         return role_by_id(DEFAULT_ROLE_ID), "default", transcript.strip()
 
-    def _ensure_session(self, role: VoiceRole, state: dict) -> str:
+    def _ensure_session(self, role: VoiceRole, state: dict) -> tuple[str, str | None]:
+        """Return (session_id, carried summary to inject when the session is new)."""
         sessions = state.setdefault("sessions", {})
         session_id = sessions.get(role.id)
         if session_id and self._message_service.get_session(session_id) is not None:
-            return session_id
+            return session_id, None
         session = self._message_service.create_session(
             title=f"Voz · {role.name}",
             workspace_path=self._role_workspaces.get(role.id),
         )
         sessions[role.id] = session.id
-        return session.id
+        return session.id, state.get("carry", {}).get(role.id)
+
+    # -- rotation ------------------------------------------------------------
+    def _role_idle(self, role_id: str, state: dict) -> bool:
+        raw = state.get("role_last_at", {}).get(role_id)
+        if not raw:
+            return False
+        try:
+            last_at = datetime.fromisoformat(raw)
+        except ValueError:
+            return False
+        return self._now() - last_at >= self._idle_rotation
+
+    def _session_busy(self, session_id: str) -> bool:
+        session = self._message_service.get_session(session_id)
+        return session is not None and bool(
+            getattr(session, "active_agent_run_id", None)
+        )
+
+    def _rotate_role(self, role: VoiceRole, state: dict) -> bool:
+        sessions = state.setdefault("sessions", {})
+        session_id = sessions.get(role.id)
+        if not session_id or self._session_busy(session_id):
+            return False
+        previous = state.get("carry", {}).get(role.id)
+        summary = self._summarize(role, session_id, previous)
+        if summary:
+            state.setdefault("carry", {})[role.id] = summary
+        sessions.pop(role.id, None)
+        state.setdefault("rotated", {})[role.id] = {
+            "from_session": session_id,
+            "at": self._now().isoformat(),
+        }
+        return True
+
+    def rotate_idle_sessions(self) -> list[str]:
+        """Close every role session idle for two hours, keeping a summary."""
+        rotated: list[str] = []
+        with self._lock:
+            state = self._load_state()
+            for role in VOICE_ROLES:
+                if state.get("sessions", {}).get(role.id) and self._role_idle(
+                    role.id, state
+                ):
+                    if self._rotate_role(role, state):
+                        rotated.append(role.id)
+            if rotated:
+                self._save_state(state)
+        return rotated
+
+    def _conversation_lines(self, session_id: str) -> list[str]:
+        try:
+            messages = self._message_service.list_messages(session_id)
+        except Exception:
+            return []
+        lines: list[str] = []
+        for message in messages:
+            content = " ".join(str(getattr(message, "content", "") or "").split())
+            if not content:
+                continue
+            role = str(getattr(getattr(message, "role", ""), "value", getattr(message, "role", "")))
+            speaker = "Bruno" if role == "user" else "Agente"
+            lines.append(f"{speaker}: {content[:SUMMARY_MESSAGE_CHARS]}")
+        return lines
+
+    def _summarize(self, role: VoiceRole, session_id: str, previous: str | None) -> str | None:
+        lines = self._conversation_lines(session_id)
+        if not lines:
+            return previous
+        recent = lines[-SUMMARY_MESSAGES:]
+        older = lines[:-SUMMARY_MESSAGES]
+        parts: list[str] = []
+        if previous:
+            parts.append(f"Resumen de charlas anteriores:\n{previous}")
+        if older:
+            parts.append(
+                "Intercambios más viejos de esta charla (apretalos):\n"
+                + "\n".join(line[:300] for line in older[-30:])
+            )
+        parts.append("Lo más reciente (con detalle):\n" + "\n".join(recent))
+        prompt = "\n\n".join(parts)
+        if self._quick_model is not None:
+            text = self._quick_model(
+                SUMMARY_SYSTEM.format(name=f"el rol {role.name}"),
+                prompt,
+                SUMMARY_TIMEOUT_SECONDS,
+            )
+            if text and text.strip():
+                return text.strip()
+        # Sin modelo rápido: conservar textual lo último y lo previo.
+        fallback = "Lo último:\n" + "\n".join(line[:400] for line in recent[-6:])
+        if previous:
+            fallback += f"\nAntes: {previous[:1200]}"
+        return fallback
+
+    # -- quick acknowledgement ----------------------------------------------
+    def _quick_ack(self, role: VoiceRole, session_id: str, message: str, job_id: str) -> None:
+        context = self._conversation_lines(session_id)[-5:-1]
+        prompt = ""
+        if context:
+            prompt += "Charla reciente:\n" + "\n".join(line[:300] for line in context) + "\n\n"
+        prompt += f"Bruno dice ahora: {message}"
+        text = self._quick_model(
+            QUICK_ACK_SYSTEM.format(name=f"el {role.name}" if role.name.endswith("o") else f"la {role.name}"),
+            prompt,
+            QUICK_TIMEOUT_SECONDS,
+        ) if self._quick_model is not None else None
+        self._quick_replies[job_id] = clean_quick_reply(text)
+        if len(self._quick_replies) > 200:
+            for key in list(self._quick_replies)[:100]:
+                self._quick_replies.pop(key, None)
+
+    def job_view(self, job_id: str) -> dict | None:
+        job = self._message_service.get_job(job_id)
+        if job is None:
+            return None
+        commentary = [
+            str(activity.get("title") or "")
+            for activity in (getattr(job, "activities", None) or [])
+            if activity.get("kind") == "commentary"
+            and not activity.get("parent_id")
+            and str(activity.get("title") or "").strip()
+        ]
+        status = getattr(job.status, "value", job.status)
+        return {
+            "job_id": job_id,
+            "status": str(status),
+            "response": job.response,
+            "error": job.error,
+            "latest_activity": job.latest_activity,
+            "commentary": commentary,
+            "quick_ready": job_id in self._quick_replies,
+            "quick_reply": self._quick_replies.get(job_id),
+        }
 
     def submit_text(
         self, transcript: str, *, forced_role_id: str | None = None
@@ -264,18 +442,31 @@ class VoiceModeService:
                 transcript, forced_role_id=forced_role_id
             )
             state = self._load_state()
-            session_id = self._ensure_session(role, state)
+            if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
+                self._rotate_role(role, state)
+            session_id, carried = self._ensure_session(role, state)
+            context = (
+                f"Lo que venían hablando antes (resumen de la charla anterior):\n{carried}\n\n"
+                if carried
+                else ""
+            )
             execution_message = (
-                f"{role.brief}\n\n{VOICE_RULES}\n\nBruno dice: {message}"
+                f"{role.brief}\n\n{VOICE_RULES}\n\n{context}Bruno dice: {message}"
             )
             job = self._message_service.submit_message(
                 message,
                 session_id=session_id,
                 execution_message=execution_message,
             )
+            now = self._now().isoformat()
             state["last_role"] = role.id
-            state["last_at"] = self._now().isoformat()
+            state["last_at"] = now
+            state.setdefault("role_last_at", {})[role.id] = now
             self._save_state(state)
+        if self._quick_model is not None:
+            self._background(
+                lambda: self._quick_ack(role, session_id, message, job.id)
+            )
         return VoiceTurn(
             role=role,
             role_source=source,
@@ -300,3 +491,20 @@ class VoiceModeService:
             language=self._language,
         ).strip()
         return self.submit_text(transcript, forced_role_id=forced_role_id)
+
+
+def clean_quick_reply(text: str | None) -> str | None:
+    """Keep the spoken acknowledgement only: one short line, no quotes."""
+    if not text:
+        return None
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    if not lines:
+        return None
+    line = lines[-1].strip(" \"'«»*`")
+    if not line or line in {"-", "—", "–"} or len(line) > 140:
+        return None
+    return line
+
+
+def _start_daemon(target: Callable[[], None]) -> None:
+    threading.Thread(target=target, name="voice-quick", daemon=True).start()

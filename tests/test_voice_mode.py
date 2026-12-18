@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.application.services.voice_mode_service import (
     VoiceModeService,
+    clean_quick_reply,
     detect_named_role,
     infer_role_by_topic,
 )
@@ -65,10 +66,37 @@ class _FakeJob:
         self.id = job_id
 
 
+class _FakeMessage:
+    def __init__(self, role: str, content: str) -> None:
+        self.role = role
+        self.content = content
+
+
+class _FakeJobView:
+    def __init__(self, job_id: str) -> None:
+        self.id = job_id
+        self.status = "running"
+        self.response = None
+        self.error = None
+        self.latest_activity = "Claude is responding."
+        self.activities = [
+            {"kind": "tool", "title": "Bash"},
+            {"kind": "commentary", "title": "Peloteo ya está publicado."},
+            {"kind": "commentary", "title": "subagente", "parent_id": "x"},
+        ]
+
+
 class _FakeMessageService:
     def __init__(self) -> None:
         self.sessions: dict[str, dict] = {}
         self.submitted: list[dict] = []
+        self.messages: dict[str, list[_FakeMessage]] = {}
+
+    def list_messages(self, session_id: str):
+        return self.messages.get(session_id, [])
+
+    def get_job(self, job_id: str):
+        return _FakeJobView(job_id)
 
     def get_session(self, session_id: str):
         return _FakeSession(session_id) if session_id in self.sessions else None
@@ -83,6 +111,7 @@ class _FakeMessageService:
         self.submitted.append(
             {"message": message, "session_id": session_id, "exec": execution_message}
         )
+        self.messages.setdefault(session_id, []).append(_FakeMessage("user", message))
         return _FakeJob(f"j{len(self.submitted)}")
 
 
@@ -167,6 +196,70 @@ def test_audio_turn_transcribes_in_spanish(tmp_path: Path) -> None:
     assert calls[0]["language"] == "es"
 
 
+def test_two_idle_hours_rotate_the_session_with_a_summary(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
+    calls: list[tuple[str, str]] = []
+
+    def quick(system: str, prompt: str, timeout: float) -> str:
+        calls.append((system, prompt))
+        if "Resumís" in system:
+            return "Lo último: Peloteo publicado en dev. Antes: nada."
+        return "Dale, me fijo."
+
+    service, messages = _service(
+        tmp_path, clock, quick_model=quick, run_in_background=lambda fn: fn()
+    )
+    first = service.submit_text("Encargado, cómo viene Peloteo")
+    messages.messages[first.session_id].append(
+        _FakeMessage("assistant", "Peloteo está publicado en dev.")
+    )
+    assert service.job_view(first.job_id)["quick_reply"] == "Dale, me fijo."
+
+    clock[0] += timedelta(hours=1, minutes=50)
+    assert service.rotate_idle_sessions() == []
+
+    clock[0] += timedelta(minutes=15)
+    assert service.rotate_idle_sessions() == ["encargado"]
+    summary_prompt = [p for s, p in calls if "Resumís" in s][-1]
+    assert "Peloteo está publicado en dev." in summary_prompt
+
+    later = service.submit_text("Encargado, y ahora qué falta")
+    assert later.session_id != first.session_id
+    assert "Peloteo publicado en dev" in messages.submitted[-1]["exec"]
+    assert messages.submitted[-1]["message"] == "y ahora qué falta"
+
+    # Only the first turn of the new session carries the summary.
+    clock[0] += timedelta(minutes=1)
+    service.submit_text("Encargado, algo más")
+    assert "resumen de la charla anterior" not in messages.submitted[-1]["exec"]
+
+
+def test_rotation_also_happens_on_the_turn_after_a_restart(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
+    service, messages = _service(tmp_path, clock)
+    first = service.submit_text("Tesorero, cuánto nos deben")
+    clock[0] += timedelta(hours=3)
+    later = service.submit_text("Tesorero, y ahora")
+    assert later.session_id != first.session_id
+    # Without a quick model the last exchanges are carried verbatim.
+    assert "Bruno: cuánto nos deben" in messages.submitted[-1]["exec"]
+
+
+def test_job_view_speaks_only_main_agent_text(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
+    service, _ = _service(tmp_path, clock)
+    view = service.job_view("j9")
+    assert view["commentary"] == ["Peloteo ya está publicado."]
+    assert view["quick_ready"] is False
+
+
+def test_clean_quick_reply() -> None:
+    assert clean_quick_reply("Bruno pregunta algo.\nDale, lo miro.") == "Dale, lo miro."
+    assert clean_quick_reply("«Dale, me fijo»") == "Dale, me fijo"
+    assert clean_quick_reply("-") is None
+    assert clean_quick_reply(None) is None
+
+
 # -- edge synthesizer -------------------------------------------------------
 
 def test_edge_voice_and_rate_validation() -> None:
@@ -207,6 +300,7 @@ def _client(tmp_path: Path) -> TestClient:
         audio_transcription_backend="disabled",
         speech_synthesis_backend="edge",
         voice_mode_state_path=str(tmp_path / "voice.json"),
+        voice_mode_quick_model=None,
     )
     return TestClient(create_app(settings))
 
@@ -237,6 +331,12 @@ def test_voice_api_roles_text_turn_and_reply(tmp_path: Path) -> None:
 
     session = client.get(f"/sessions/{body['session_id']}").json()
     assert session["title"] == "Voz · Tesorero"
+
+    view = client.get(f"/voice/jobs/{body['job_id']}")
+    assert view.status_code == 200
+    assert view.json()["status"] == "completed"
+    assert view.json()["response"] == status["response"]
+    assert client.get("/voice/jobs/nope").status_code == 404
 
 
 def test_voice_audio_turn_reports_unavailable_transcription(tmp_path: Path) -> None:

@@ -28,12 +28,17 @@ class ApiVoiceBackend implements VoiceBackend {
 
   @override
   Future<VoiceJobState> job(String jobId) async {
-    final job = await _api.getJob(jobId);
+    final json = await _api.getVoiceJob(jobId);
     return VoiceJobState(
-      status: job.status,
-      response: job.response,
-      activity: job.latestActivity,
-      error: job.error,
+      status: json['status'] as String? ?? 'running',
+      response: json['response'] as String?,
+      activity: json['latest_activity'] as String?,
+      error: json['error'] as String?,
+      commentary: ((json['commentary'] as List<dynamic>?) ?? const <dynamic>[])
+          .map((item) => item.toString())
+          .toList(),
+      quickReady: json['quick_ready'] as bool? ?? false,
+      quickReply: json['quick_reply'] as String?,
     );
   }
 

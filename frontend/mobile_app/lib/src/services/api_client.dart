@@ -2543,6 +2543,16 @@ class ApiClient {
         .toList();
   }
 
+  Future<Map<String, dynamic>> getVoiceJob(String jobId) async {
+    final response = await _client.get(
+      Uri.parse('$baseUrl/voice/jobs/${Uri.encodeComponent(jobId)}'),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('Failed to fetch voice job: ${response.statusCode}');
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
   Future<VoiceTurn> sendVoiceTurn(XFile audioFile, {String? roleId}) async {
     final request = http.MultipartRequest(
       'POST',
