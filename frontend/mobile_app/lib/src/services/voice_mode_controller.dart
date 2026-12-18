@@ -198,9 +198,14 @@ class VoiceModeController extends ChangeNotifier {
   Future<void> toggleMute() async {
     muted = !muted;
     if (muted) {
+      if (_recording && _speechDetected) {
+        // Bruno ya habló: mandar lo dicho en vez de tirarlo (después queda en pausa).
+        await _finishUtterance();
+        return;
+      }
       await _stopListening(discard: true);
       phase = VoicePhase.paused;
-      statusText = 'Micrófono apagado';
+      statusText = _pausedText();
       _notify();
     } else {
       await _listen();
@@ -227,7 +232,7 @@ class VoiceModeController extends ChangeNotifier {
     if (_disposed || _speaking) return;
     if (muted) {
       phase = VoicePhase.paused;
-      statusText = 'Micrófono apagado';
+      statusText = _pausedText();
       _notify();
       return;
     }
@@ -330,6 +335,10 @@ class VoiceModeController extends ChangeNotifier {
       ),
     );
   }
+
+  String _pausedText() => _pending.isEmpty
+      ? 'Micrófono apagado'
+      : 'Micrófono apagado · ${_thinkingText()}';
 
   String _thinkingText() {
     final names = _pending.map((p) => p.turn.roleName).toSet().join(', ');

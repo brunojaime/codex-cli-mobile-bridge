@@ -76,7 +76,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
       case VoicePhase.speaking:
         return 'Hablando';
       case VoicePhase.paused:
-        return 'Micrófono apagado · tocá para seguir';
+        return '${c.statusText ?? 'Micrófono apagado'} · tocá para seguir';
       case VoicePhase.error:
         return c.statusText ?? 'Algo falló · tocá para reintentar';
     }
