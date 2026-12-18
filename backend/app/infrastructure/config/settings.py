@@ -110,7 +110,7 @@ class Settings(BaseSettings):
     audio_transcription_local_model: str = "small"
     audio_transcription_local_compute_type: str = "int8"
     audio_transcription_local_device: str = "auto"
-    speech_synthesis_backend: Literal["disabled", "openai", "kokoro"] = "disabled"
+    speech_synthesis_backend: Literal["disabled", "openai", "kokoro", "edge"] = "disabled"
     speech_synthesis_model: str = "gpt-4o-mini-tts"
     speech_synthesis_voice: str = "cedar"
     speech_synthesis_response_format: str = "mp3"
@@ -123,6 +123,12 @@ class Settings(BaseSettings):
     speech_synthesis_kokoro_speed: float = Field(default=1.0, ge=0.5, le=2.0)
     speech_synthesis_kokoro_split_pattern: str = r"\n+"
     speech_synthesis_kokoro_sample_rate: int = 24_000
+    speech_synthesis_edge_voice: str = "es-AR-TomasNeural"
+    speech_synthesis_edge_rate: str = "+20%"
+    voice_mode_enabled: bool = True
+    voice_mode_state_path: str = str(Path.cwd() / ".data" / "voice_mode_state.json")
+    voice_mode_language: str = "es"
+    voice_mode_role_workspaces: dict[str, str] = Field(default_factory=dict)
     app_update_registry_path: str = str(Path(__file__).with_name("app_updates.json"))
     app_update_github_token: str | None = None
     app_update_github_timeout_seconds: float = 10.0
