@@ -2543,6 +2543,22 @@ class ApiClient {
         .toList();
   }
 
+  /// Next unspoken notice of the Encargado's board, or null when none.
+  Future<Map<String, dynamic>?> nextVoiceNotice() async {
+    final response =
+        await _client.get(Uri.parse('$baseUrl/voice/notices/next'));
+    if (response.statusCode == 204 || response.statusCode == 404) return null;
+    if (response.statusCode != 200) {
+      throw Exception('Failed to fetch voice notice: ${response.statusCode}');
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  Future<void> ackVoiceNotice(String noticeId) async {
+    await _client.post(Uri.parse(
+        '$baseUrl/voice/notices/${Uri.encodeComponent(noticeId)}/ack'));
+  }
+
   Future<Map<String, dynamic>> getVoiceJob(String jobId) async {
     final response = await _client.get(
       Uri.parse('$baseUrl/voice/jobs/${Uri.encodeComponent(jobId)}'),

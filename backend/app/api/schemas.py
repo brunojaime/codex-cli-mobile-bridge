@@ -3880,3 +3880,21 @@ class VoiceTurnResponse(BaseModel):
     message: str
     session_id: str
     job_id: str
+    delegation_action: str | None = None
+    delegation_id: str | None = None
+
+
+class VoiceDelegationRequest(BaseModel):
+    project: str
+    request: str
+
+
+class VoiceDelegationMessageRequest(BaseModel):
+    text: str
+
+
+class VoiceDelegationReplyResponse(BaseModel):
+    action: str
+    speech: str
+    session_id: str | None = None
+    delegation_id: str | None = None
