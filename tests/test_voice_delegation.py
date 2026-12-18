@@ -382,6 +382,8 @@ def test_delegation_api_against_the_app(tmp_path: Path) -> None:
     settings = Settings(
         codex_command=f"python3 {Path('tests/fixtures/fake_codex.py').resolve()}",
         codex_use_exec=False,
+        ai_provider="codex",
+        agent_default_model=None,
         projects_root=str(projects),
         codex_workdir=str(projects / "nienfos-platform"),
         chat_store_backend="memory",
