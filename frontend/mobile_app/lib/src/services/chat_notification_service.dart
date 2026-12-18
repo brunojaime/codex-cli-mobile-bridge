@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'chat_notification_service_stub.dart'
     if (dart.library.io) 'chat_notification_service_io.dart' as impl;
+import 'delegated_notice_preference.dart';
 
 enum ChatNotificationChannel { generic, generator, reviewer, summary }
 
@@ -58,25 +59,40 @@ abstract interface class ChatNotificationNavigation {
   void setVisibleChat(String? server, String? sessionId);
 }
 
+/// Opens the voice mode for a delegated-work notice («Escuchar»).
+abstract interface class DelegatedNoticeNavigation {
+  Stream<ChatNotificationTarget> get voiceTaps;
+  ChatNotificationTarget? takePendingVoice();
+  DelegatedNoticePreference get noticePreference;
+}
+
 class ChatNotificationTarget {
   const ChatNotificationTarget(
       {required this.server,
       required this.sessionId,
       required this.jobId,
       required this.workspacePath,
-      this.messageId});
+      this.messageId,
+      this.delegated = false,
+      this.roleId});
   final String server;
   final String sessionId;
   final String jobId;
   final String workspacePath;
   final String? messageId;
+
+  /// A job a voice role delegated: the notice offers «Escuchar» and «Leer».
+  final bool delegated;
+  final String? roleId;
   String get payload => jsonEncode({
         'type': 'chat_completion',
         'server': server,
         'session_id': sessionId,
         'job_id': jobId,
         'workspace_path': workspacePath,
-        'message_id': messageId
+        'message_id': messageId,
+        if (delegated) 'delegated': true,
+        if (delegated && roleId != null) 'role_id': roleId,
       });
   int get notificationId => stableNotificationId('$server:$sessionId');
   static ChatNotificationTarget? parse(String? payload) {
@@ -99,7 +115,9 @@ class ChatNotificationTarget {
           sessionId: value['session_id'] as String,
           jobId: value['job_id'] as String,
           workspacePath: value['workspace_path'] as String,
-          messageId: value['message_id'] as String?);
+          messageId: value['message_id'] as String?,
+          delegated: value['delegated'] == true,
+          roleId: value['role_id'] is String ? value['role_id'] as String : null);
     } catch (_) {
       return null;
     }

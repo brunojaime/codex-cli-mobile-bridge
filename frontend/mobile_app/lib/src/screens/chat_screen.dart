@@ -42,6 +42,7 @@ import '../models/workspace.dart';
 import '../services/voice_mode_adapters.dart';
 import '../services/voice_mode_controller.dart';
 import 'voice_mode_screen.dart';
+import '../services/delegated_notice_preference.dart';
 import '../services/api_client.dart';
 import '../services/message_outbox.dart';
 import '../widgets/outbox_panel.dart';
@@ -596,6 +597,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   StreamSubscription<ChatNotificationTarget>? _chatNotificationTaps;
+  StreamSubscription<ChatNotificationTarget>? _voiceNotificationTaps;
+  bool _voiceModeOpen = false;
   bool _notificationsReady = false;
   bool _notificationOpening = false;
   bool _appResumed = true;
@@ -606,6 +609,31 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   ChatNotificationNavigation? get _notificationNavigation {
     final service = widget.notificationService;
     return service is ChatNotificationNavigation ? service as ChatNotificationNavigation : null;
+  }
+
+  DelegatedNoticeNavigation? get _delegatedNavigation {
+    final service = widget.notificationService;
+    return service is DelegatedNoticeNavigation ? service as DelegatedNoticeNavigation : null;
+  }
+
+  /// «Escuchar» (or a plain tap with the voice preference): open the voice
+  /// mode on the notice's Bridge so the role says it right away.
+  Future<void> _openPendingVoiceNotification() async {
+    if (!_notificationsReady || !mounted) return;
+    final target = _delegatedNavigation?.takePendingVoice();
+    if (target == null) return;
+    if (_voiceModeOpen) return; // The open voice mode says pending notices.
+    final activeUrl = _activeServer?.baseUrl ?? widget.initialApiBaseUrl;
+    if (target.server != activeUrl) {
+      final profiles = _serverProfiles.where((p) => p.baseUrl == target.server);
+      if (profiles.isEmpty) {
+        _showNotificationNotice('El servidor de esta notificación ya no está configurado.');
+        return;
+      }
+      if (!await _switchToServer(profiles.first)) return;
+    }
+    if (!mounted) return;
+    await _openVoiceMode(announceNotices: true);
   }
 
   void _showNotificationNotice(String message) {
@@ -963,19 +991,26 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _chatNotificationTaps = _notificationNavigation?.chatTaps.listen((_) {
       unawaited(_openPendingChatNotification());
     });
+    _voiceNotificationTaps = _delegatedNavigation?.voiceTaps.listen((_) {
+      unawaited(_openPendingVoiceNotification());
+    });
     if (widget.enableServerBootstrap && widget.controllerOverride == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         await _initializeServerProfiles();
         if (!mounted) return;
         _notificationsReady = true;
         await _openPendingChatNotification();
+        await _openPendingVoiceNotification();
         unawaited(_refreshFleet());
       });
       _fleetTimer = Timer.periodic(
           const Duration(seconds: 20), (_) => unawaited(_refreshFleet()));
     } else {
       _notificationsReady = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _openPendingChatNotification());
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        await _openPendingChatNotification();
+        await _openPendingVoiceNotification();
+      });
       if (widget.loadFleetWithControllerOverride) {
         WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_refreshFleet()));
       }
@@ -989,6 +1024,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _runsMonitor?.dispose();
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_chatNotificationTaps?.cancel());
+    unawaited(_voiceNotificationTaps?.cancel());
     _notificationNavigation?.setVisibleChat(null, null);
     unawaited(_replyPlaybackService.dispose());
     for (final timer in _projectFactoryInitPollTimers.values) {
@@ -5563,18 +5599,27 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     );
   }
 
-  Future<void> _openVoiceMode() async {
+  Future<void> _openVoiceMode({bool announceNotices = false}) async {
+    if (_voiceModeOpen) return;
     final api = ApiClient(baseUrl: _activeServer?.baseUrl ?? widget.initialApiBaseUrl);
-    await Navigator.of(context).push<void>(MaterialPageRoute(
-      fullscreenDialog: true,
-      builder: (_) => VoiceModeScreen(
-        controllerFactory: () => VoiceModeController(
-          backend: ApiVoiceBackend(api),
-          microphone: RecordVoiceMicrophone(),
-          speaker: AudioPlayerVoiceSpeaker(),
+    _voiceModeOpen = true;
+    try {
+      await Navigator.of(context).push<void>(MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => VoiceModeScreen(
+          noticePreference: _delegatedNavigation?.noticePreference ??
+              const SharedPrefsDelegatedNoticePreference(),
+          controllerFactory: () => VoiceModeController(
+            backend: ApiVoiceBackend(api),
+            microphone: RecordVoiceMicrophone(),
+            speaker: AudioPlayerVoiceSpeaker(),
+            announceNoticesOnStart: announceNotices,
+          ),
         ),
-      ),
-    ));
+      ));
+    } finally {
+      _voiceModeOpen = false;
+    }
     if (mounted) {
       unawaited(_chatController.refreshSessions());
     }

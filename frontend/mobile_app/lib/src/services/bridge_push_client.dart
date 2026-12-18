@@ -260,7 +260,9 @@ class BridgePushClient {
               sessionId: event['session_id'] as String,
               jobId: event['job_id'] as String,
               workspacePath: event['workspace_path'] as String,
-              messageId: event['message_id'] as String?);
+              messageId: event['message_id'] as String?,
+              delegated: event['delegated'] == true,
+              roleId: event['role_id'] as String?);
       if (open && target != null) {
         openPayload(target.payload);
       } else {

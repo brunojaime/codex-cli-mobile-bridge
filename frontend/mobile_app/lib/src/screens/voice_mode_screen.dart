@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../services/android_audio_focus_controller.dart';
+import '../services/delegated_notice_preference.dart';
 import '../services/voice_mode_controller.dart';
 
 /// Modo voz: pantalla única, sin elegir chats. Hablás, responde el rol.
@@ -13,10 +14,14 @@ class VoiceModeScreen extends StatefulWidget {
     super.key,
     required this.controllerFactory,
     this.keepScreenOn = true,
+    this.noticePreference,
   });
 
   final VoiceModeController Function() controllerFactory;
   final bool keepScreenOn;
+
+  /// How notices about delegated work open (voice or written chat).
+  final DelegatedNoticePreference? noticePreference;
 
   @override
   State<VoiceModeScreen> createState() => _VoiceModeScreenState();
@@ -26,10 +31,17 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     with SingleTickerProviderStateMixin {
   late final VoiceModeController _controller;
   late final AnimationController _pulse;
+  DelegatedNoticeMode? _noticeMode;
 
   @override
   void initState() {
     super.initState();
+    final preference = widget.noticePreference;
+    if (preference != null) {
+      unawaited(preference.read().then((mode) {
+        if (mounted) setState(() => _noticeMode = mode);
+      }));
+    }
     _controller = widget.controllerFactory();
     _pulse = AnimationController(
       vsync: this,
@@ -93,6 +105,14 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                     children: <Widget>[
                       const SizedBox(height: 12),
                       _RoleChips(controller: c),
+                      if (_noticeMode != null)
+                        _NoticeModeSwitch(
+                          mode: _noticeMode!,
+                          onChanged: (mode) {
+                            setState(() => _noticeMode = mode);
+                            unawaited(widget.noticePreference?.write(mode));
+                          },
+                        ),
                       const Spacer(),
                       Text(
                         role?.name ?? '',
@@ -155,6 +175,48 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
               ),
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+/// «Avisos en voz»: the same preference «Escuchar» / «Leer» set from a
+/// notification. On: a tapped notice opens here and is said aloud; off: it
+/// opens the written chat.
+class _NoticeModeSwitch extends StatelessWidget {
+  const _NoticeModeSwitch({required this.mode, required this.onChanged});
+
+  final DelegatedNoticeMode mode;
+  final ValueChanged<DelegatedNoticeMode> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final voice = mode == DelegatedNoticeMode.voice;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 8, 16, 0),
+      child: MergeSemantics(
+        child: Row(
+          children: <Widget>[
+            Icon(voice ? Icons.record_voice_over : Icons.chat_bubble_outline,
+                color: Colors.white60, size: 20),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                voice
+                    ? 'Avisos de trabajos: escucharlos'
+                    : 'Avisos de trabajos: leerlos en el chat',
+                key: const ValueKey('voice-notice-mode-label'),
+                style: const TextStyle(color: Colors.white70, fontSize: 14),
+              ),
+            ),
+            Switch(
+              key: const ValueKey('voice-notice-mode-switch'),
+              value: voice,
+              onChanged: (on) => onChanged(
+                  on ? DelegatedNoticeMode.voice : DelegatedNoticeMode.text),
+            ),
+          ],
         ),
       ),
     );

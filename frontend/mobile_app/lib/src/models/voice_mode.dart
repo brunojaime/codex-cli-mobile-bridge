@@ -120,6 +120,7 @@ class VoiceNotice {
     required this.kind,
     this.projectName,
     this.sessionId,
+    this.roleId,
   });
 
   factory VoiceNotice.fromJson(Map<String, dynamic> json) {
@@ -129,6 +130,7 @@ class VoiceNotice {
       kind: json['kind'] as String? ?? 'finished',
       projectName: json['project_name'] as String?,
       sessionId: json['session_id'] as String?,
+      roleId: json['role_id'] as String?,
     );
   }
 
@@ -137,4 +139,7 @@ class VoiceNotice {
   final String kind;
   final String? projectName;
   final String? sessionId;
+
+  /// Role that owns the delegated job; its voice says the notice.
+  final String? roleId;
 }
