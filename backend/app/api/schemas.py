@@ -3840,3 +3840,32 @@ class ServerCapabilitiesResponse(BaseModel):
 
 class SpeechRequest(BaseModel):
     text: str
+    voice: str | None = None
+    rate: str | None = None
+
+
+class VoiceRoleResponse(BaseModel):
+    id: str
+    name: str
+    voice: str
+    color_hex: str
+    summary: str
+    session_id: str | None = None
+    default: bool = False
+
+
+class VoiceTextTurnRequest(BaseModel):
+    text: str
+    role_id: str | None = None
+
+
+class VoiceTurnResponse(BaseModel):
+    role_id: str
+    role_name: str
+    role_source: str
+    voice: str
+    color_hex: str
+    transcript: str
+    message: str
+    session_id: str
+    job_id: str

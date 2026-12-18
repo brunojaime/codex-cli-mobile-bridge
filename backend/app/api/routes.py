@@ -170,6 +170,9 @@ from backend.app.api.schemas import (
     SessionDetailResponse,
     SessionSummaryResponse,
     SpeechRequest,
+    VoiceRoleResponse,
+    VoiceTextTurnRequest,
+    VoiceTurnResponse,
     SddActivityResponse,
     SddBridgeCaptureIntakeRequest,
     SddBridgeCaptureIntakeResponse,
@@ -321,6 +324,12 @@ from backend.app.infrastructure.codex_tooling import (
 )
 from backend.app.infrastructure.mcp_apps import install_repo_mcp_app
 from backend.app.infrastructure.network.tailscale import detect_tailscale_info
+from backend.app.application.services.voice_mode_service import (
+    VoiceModeService,
+)
+from backend.app.infrastructure.speech.edge_synthesizer import (
+    EdgeSpeechSynthesizer,
+)
 from backend.app.infrastructure.speech.base import (
     SpeechSynthesisError,
     SpeechSynthesisUnavailableError,
@@ -368,6 +377,7 @@ _FALLBACK_FEEDBACK_WORKFLOW_PRESETS = (
 _FEEDBACK_WORKSPACE_KEY_PATTERN = re.compile(r"[^a-z0-9]+")
 _BACKEND_FEATURES = {
     "message_outbox": True,
+    "voice_mode_v1": True,
     "video_preview_v1": True,
     "video_transcription_v1": True,
     "project_factory": True,
@@ -4362,9 +4372,17 @@ async def synthesize_speech(
     container: AppContainer = Depends(get_container),
 ) -> Response:
     try:
+        speech_kwargs: dict[str, str] = {}
+        if payload.voice:
+            speech_kwargs["voice"] = payload.voice
+        if payload.rate and isinstance(
+            container.speech_synthesizer, EdgeSpeechSynthesizer
+        ):
+            speech_kwargs["rate"] = payload.rate
         result = await run_in_threadpool(
-            container.speech_synthesizer.synthesize,
-            payload.text,
+            lambda: container.speech_synthesizer.synthesize(
+                payload.text, **speech_kwargs
+            )
         )
     except SpeechSynthesisUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -8038,3 +8056,110 @@ async def _validate_codex_options(
 
 from backend.app.api.message_outbox_routes import build_message_outbox_router
 router.include_router(build_message_outbox_router(get_container, _validate_codex_options))
+
+
+_VOICE_MODE_SERVICES: dict[int, VoiceModeService] = {}
+_VOICE_MODE_DEFAULT_PROJECTS = {
+    "encargado": "nienfos-platform",
+    "vendedora": "nienfos-platform",
+    "tesorero": "nienfos-gestion",
+    "ingeniera": "nienfos-platform",
+}
+
+
+def _voice_mode_role_workspaces(settings) -> dict[str, str]:
+    """Explicit settings win; otherwise use the Nienfos repos when present."""
+    if settings.voice_mode_role_workspaces:
+        return dict(settings.voice_mode_role_workspaces)
+    projects_root = Path(settings.projects_root).expanduser()
+    resolved: dict[str, str] = {}
+    for role_id, project in _VOICE_MODE_DEFAULT_PROJECTS.items():
+        candidate = projects_root / project
+        if candidate.is_dir():
+            resolved[role_id] = str(candidate)
+    return resolved
+
+
+def _voice_mode_service(container: AppContainer) -> VoiceModeService:
+    if not container.settings.voice_mode_enabled:
+        raise HTTPException(status_code=404, detail="Voice mode is disabled.")
+    service = _VOICE_MODE_SERVICES.get(id(container))
+    if service is None:
+        service = VoiceModeService(
+            message_service=container.message_service,
+            transcribe=container.audio_transcriber.transcribe,
+            state_path=container.settings.voice_mode_state_path,
+            role_workspaces=_voice_mode_role_workspaces(container.settings),
+            language=container.settings.voice_mode_language,
+        )
+        _VOICE_MODE_SERVICES[id(container)] = service
+    return service
+
+
+def _voice_turn_response(turn) -> VoiceTurnResponse:
+    return VoiceTurnResponse(
+        role_id=turn.role.id,
+        role_name=turn.role.name,
+        role_source=turn.role_source,
+        voice=turn.role.voice,
+        color_hex=turn.role.color_hex,
+        transcript=turn.transcript,
+        message=turn.message,
+        session_id=turn.session_id,
+        job_id=turn.job_id,
+    )
+
+
+@router.get("/voice/roles", response_model=list[VoiceRoleResponse])
+async def list_voice_roles(
+    container: AppContainer = Depends(get_container),
+) -> list[VoiceRoleResponse]:
+    service = _voice_mode_service(container)
+    roles = await run_in_threadpool(service.roles)
+    return [VoiceRoleResponse(**role) for role in roles]
+
+
+@router.post("/voice/turn", response_model=VoiceTurnResponse, status_code=202)
+async def post_voice_turn(
+    audio: UploadFile = File(...),
+    role_id: str | None = Form(default=None),
+    container: AppContainer = Depends(get_container),
+) -> VoiceTurnResponse:
+    service = _voice_mode_service(container)
+    temp_path = await _store_uploaded_audio(
+        audio,
+        max_bytes=container.settings.audio_max_upload_bytes,
+    )
+    try:
+        turn = await run_in_threadpool(
+            service.submit_audio,
+            str(temp_path),
+            filename=audio.filename or temp_path.name,
+            content_type=audio.content_type,
+            forced_role_id=role_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AudioTranscriptionUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AudioTranscriptionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        temp_path.unlink(missing_ok=True)
+        await audio.close()
+    return _voice_turn_response(turn)
+
+
+@router.post("/voice/turn/text", response_model=VoiceTurnResponse, status_code=202)
+async def post_voice_turn_text(
+    payload: VoiceTextTurnRequest,
+    container: AppContainer = Depends(get_container),
+) -> VoiceTurnResponse:
+    service = _voice_mode_service(container)
+    try:
+        turn = await run_in_threadpool(
+            service.submit_text, payload.text, forced_role_id=payload.role_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _voice_turn_response(turn)

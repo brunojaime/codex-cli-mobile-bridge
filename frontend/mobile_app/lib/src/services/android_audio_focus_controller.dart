@@ -21,4 +21,12 @@ class AndroidAudioFocusController {
     }
     await _channel.invokeMethod<void>('releaseRecordingFocus');
   }
+
+  /// Keeps the screen awake while the voice mode is open.
+  static Future<void> setKeepScreenOn(bool enabled) async {
+    if (!_isAndroidMobile) {
+      return;
+    }
+    await _channel.invokeMethod<void>('setKeepScreenOn', enabled);
+  }
 }
