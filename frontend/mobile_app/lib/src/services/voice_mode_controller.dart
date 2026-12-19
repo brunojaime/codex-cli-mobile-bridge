@@ -23,6 +23,29 @@ abstract class VoiceMicrophone {
   /// Current input level in dBFS (about -160 silence … 0 loud).
   Future<double> level();
   Future<void> dispose();
+
+  /// Whether this recording also captures raw PCM16 mono 16 kHz that can be
+  /// streamed to the Bridge while Bruno talks.
+  bool get livePcm => false;
+
+  /// PCM captured since the last call (also after [stop]). With [keepLast]
+  /// only that much of the newest audio is returned (the rest is dropped from
+  /// the stream, not from the file [stop] returns).
+  Uint8List takePcm({Duration? keepLast}) => Uint8List(0);
+}
+
+/// Instant local «recibido» when Bruno stops talking: no network, no model.
+abstract class VoiceCue {
+  Future<void> received();
+  Future<void> dispose();
+}
+
+class SilentVoiceCue implements VoiceCue {
+  const SilentVoiceCue();
+  @override
+  Future<void> received() async {}
+  @override
+  Future<void> dispose() async {}
 }
 
 /// Server calls used by the voice mode.
@@ -33,6 +56,16 @@ abstract class VoiceBackend {
   /// Returns (status, response, latestActivity) for a job.
   Future<VoiceJobState> job(String jobId);
   Future<List<int>> speech(String text, {required String voice});
+
+  /// Live audio: open a stream (null when the Bridge does not support it),
+  /// append PCM chunks (returns the partial transcript so far) and finish it,
+  /// which transcribes the whole utterance and submits the turn.
+  Future<String?> openStream() async => null;
+  Future<String?> appendStream(String streamId, Uint8List pcm) async => null;
+  Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
+          {String? roleId}) =>
+      Future<VoiceTurn>.error(UnsupportedError('voice stream'));
+  Future<void> cancelStream(String streamId) async {}
 
   /// Encargado's news about delegated project chats, one at a time.
   Future<VoiceNotice?> nextNotice();
@@ -46,8 +79,7 @@ class VoiceJobState {
     this.activity,
     this.error,
     this.commentary = const <String>[],
-    this.quickReady = false,
-    this.quickReply,
+    this.spokenText,
   });
 
   final String status;
@@ -58,9 +90,9 @@ class VoiceJobState {
   /// Texts the agent wrote so far (spoken as they arrive).
   final List<String> commentary;
 
-  /// Instant acknowledgement from the fast model, once ready.
-  final bool quickReady;
-  final String? quickReply;
+  /// Everything the agent said so far, growing only at the end while it
+  /// writes (null on Bridges without streaming): read sentence by sentence.
+  final String? spokenText;
 
   bool get isTerminal =>
       status == 'completed' || status == 'failed' || status == 'cancelled';
@@ -104,20 +136,45 @@ class _PendingReply {
   final VoiceTurn turn;
   final DateTime sentAt;
   bool announcedLong = false;
-  bool acknowledged = false;
   int commentaryHeard = 0;
   final Set<String> spoken = <String>{};
+
+  /// Characters of [VoiceJobState.spokenText] already queued to speak.
+  int streamOffset = 0;
+  int streamedSentences = 0;
 }
 
 class _Utterance {
   _Utterance(this.role, this.text,
-      {this.jobId, this.isAck = false, this.noticeId});
+      {this.jobId, this.isAck = false, this.noticeId, this.firstAudio});
 
   final VoiceRole role;
   final String text;
   final String? jobId;
   final bool isAck;
   final String? noticeId;
+
+  /// Synthesis started when the sentence arrived, while others still play.
+  final Future<List<int>?>? firstAudio;
+}
+
+/// Complete sentences at the start of [text] and how many characters they
+/// use. With [flush] (the agent finished) the rest counts as a sentence too.
+(List<String>, int) takeSpeakableSentences(String text, {bool flush = false}) {
+  final boundary = RegExp(r'[.!?…:;](?=\s)|\n');
+  var end = 0;
+  for (final match in boundary.allMatches(text)) {
+    end = match.end;
+  }
+  if (flush) end = text.length;
+  if (end == 0) return (const <String>[], 0);
+  final sentences = text
+      .substring(0, end)
+      .split(RegExp(r'(?<=[.!?…:;])\s+|\n+'))
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
+  return (sentences, end);
 }
 
 String _speechKey(String text) =>
@@ -129,20 +186,27 @@ class VoiceModeController extends ChangeNotifier {
     required VoiceMicrophone microphone,
     required VoiceSpeaker speaker,
     this.vad = const VoiceVadSettings(),
-    this.pollInterval = const Duration(milliseconds: 500),
+    this.pollInterval = const Duration(milliseconds: 300),
+    this.streamEvery = const Duration(milliseconds: 700),
+    VoiceCue cue = const SilentVoiceCue(),
     this.longTaskAfter = const Duration(seconds: 25),
     this.noticeEvery = const Duration(seconds: 5),
     this.announceNoticesOnStart = false,
     this.bargeIn = false,
   })  : _backend = backend,
         _microphone = microphone,
-        _speaker = speaker;
+        _speaker = speaker,
+        _cue = cue;
 
   final VoiceBackend _backend;
   final VoiceMicrophone _microphone;
   final VoiceSpeaker _speaker;
+  final VoiceCue _cue;
   final VoiceVadSettings vad;
   final Duration pollInterval;
+
+  /// How often live audio is uploaded while Bruno talks.
+  final Duration streamEvery;
   final Duration longTaskAfter;
   final Duration noticeEvery;
 
@@ -159,6 +223,9 @@ class VoiceModeController extends ChangeNotifier {
   VoiceRole? activeRole;
   String? selectedRoleId;
   String? lastHeard;
+
+  /// What Bruno is saying right now (live transcript), null when not talking.
+  String? liveHeard;
   String? lastReply;
   String? statusText;
   double inputLevel = 0; // 0..1 for the orb animation
@@ -180,6 +247,13 @@ class VoiceModeController extends ChangeNotifier {
   bool _checkingNotice = false;
   DateTime? _lastNoticeCheck;
   final Set<String> _noticesQueued = <String>{};
+
+  // Live audio stream of the current utterance.
+  bool _streamSupported = true;
+  String? _streamId;
+  Future<String?>? _streamOpening;
+  Future<void>? _streamUpload;
+  Duration _sinceUpload = Duration.zero;
 
   int get pendingCount => _pending.length;
 
@@ -290,6 +364,7 @@ class VoiceModeController extends ChangeNotifier {
         if (_speechTime >= vad.bargeMinSpeech) {
           _speechDetected = true;
           _silenceTime = Duration.zero;
+          _openStream(_speechTime);
           await _interruptSpeech();
         }
       } else {
@@ -301,7 +376,10 @@ class VoiceModeController extends ChangeNotifier {
     if (db > vad.speechThresholdDb) {
       _speechTime += vad.tick;
       _silenceTime = Duration.zero;
-      if (_speechTime >= vad.minSpeech) _speechDetected = true;
+      if (_speechTime >= vad.minSpeech && !_speechDetected) {
+        _speechDetected = true;
+        _openStream(_speechTime);
+      }
     } else {
       _silenceTime += vad.tick;
       if (!_speechDetected) _speechTime = Duration.zero;
@@ -310,6 +388,13 @@ class VoiceModeController extends ChangeNotifier {
         (_silenceTime >= vad.endSilence || _recordTime >= vad.maxUtterance)) {
       await _finishUtterance();
       return;
+    }
+    if (_speechDetected) {
+      _sinceUpload += vad.tick;
+      if (_sinceUpload >= streamEvery) {
+        _sinceUpload = Duration.zero;
+        _uploadLive();
+      }
     }
     if (!_speechDetected && _recordTime >= vad.idleRestart) {
       // Keep files small while nobody talks.
@@ -358,8 +443,89 @@ class VoiceModeController extends ChangeNotifier {
     _speechDetected = false;
     inputLevel = 0;
     if (discard) {
+      _dropStream();
       await _microphone.cancel();
     }
+  }
+
+  // -- live audio ---------------------------------------------------------
+
+  /// Speech started: open a stream and send what was said so far.
+  void _openStream(Duration speechSoFar) {
+    if (!_streamSupported || !_microphone.livePcm || _streamId != null) return;
+    if (_streamOpening != null) return;
+    _sinceUpload = Duration.zero;
+    // Keep a little audio before the detected speech; drop older silence.
+    _microphone.takePcm(keepLast: speechSoFar + const Duration(milliseconds: 600));
+    final opening = _backend.openStream().then<String?>((id) {
+      if (id == null) _streamSupported = false;
+      return id;
+    }, onError: (Object _) => null);
+    _streamOpening = opening;
+    _streamUpload = opening.then((id) async {
+      _streamId = id;
+      if (id != null) await _sendChunk(id);
+    });
+  }
+
+  void _uploadLive() {
+    final opening = _streamOpening;
+    if (opening == null) return;
+    final previous = _streamUpload ?? Future<void>.value();
+    _streamUpload = previous.then((_) async {
+      final id = await opening;
+      if (id != null && identical(opening, _streamOpening)) await _sendChunk(id);
+    });
+  }
+
+  Future<void> _sendChunk(String id) async {
+    final pcm = _microphone.takePcm();
+    try {
+      final partial = await _backend.appendStream(id, pcm);
+      if (partial != null && partial.trim().isNotEmpty && _streamId == id) {
+        liveHeard = partial.trim();
+        _notify();
+      }
+    } catch (_) {
+      // Lost chunk: the stream no longer matches the recording.
+      if (_streamId == id) _streamFailed = true;
+    }
+  }
+
+  bool _streamFailed = false;
+
+  void _dropStream() {
+    final id = _streamId;
+    _streamId = null;
+    _streamOpening = null;
+    _streamUpload = null;
+    _streamFailed = false;
+    liveHeard = null;
+    if (id != null) unawaited(_backend.cancelStream(id).catchError((_) {}));
+  }
+
+  /// Send the turn: the end of the live stream, or the whole file.
+  Future<VoiceTurn> _submit(XFile file) async {
+    final opening = _streamOpening;
+    final upload = _streamUpload;
+    _streamOpening = null;
+    _streamUpload = null;
+    final id = opening == null ? null : await opening;
+    if (upload != null) await upload;
+    _streamId = null;
+    final failed = _streamFailed;
+    _streamFailed = false;
+    if (id != null && !failed) {
+      try {
+        return await _backend.finishStream(id, _microphone.takePcm(),
+            roleId: selectedRoleId);
+      } catch (_) {
+        // Fall back to uploading the whole recording.
+      }
+    } else if (id != null) {
+      unawaited(_backend.cancelStream(id).catchError((_) {}));
+    }
+    return _backend.sendTurn(file, roleId: selectedRoleId);
   }
 
   Future<void> _finishUtterance() async {
@@ -368,8 +534,11 @@ class VoiceModeController extends ChangeNotifier {
     _recording = false;
     _speechDetected = false;
     inputLevel = 0;
+    // Instant local «recibido»: Bruno knows he was heard before any network.
+    unawaited(_cue.received().catchError((_) {}));
     final file = await _microphone.stop();
     if (file == null) {
+      _dropStream();
       await _listen();
       return;
     }
@@ -377,12 +546,14 @@ class VoiceModeController extends ChangeNotifier {
     statusText = 'Mandando…';
     _notify();
     try {
-      final turn = await _backend.sendTurn(file, roleId: selectedRoleId);
+      final turn = await _submit(file);
+      liveHeard = null;
       lastHeard = turn.transcript;
       activeRole = _roleFor(turn);
       _pending.add(_PendingReply(turn, DateTime.now()));
       statusText = _thinkingText();
     } catch (_) {
+      liveHeard = null;
       statusText = 'No te entendí, repetilo';
     }
     await _listen();
@@ -466,26 +637,20 @@ class VoiceModeController extends ChangeNotifier {
           _finish(pending, role, state);
           continue;
         }
-        if (state.commentary.length > pending.commentaryHeard) {
+        if (state.spokenText != null) {
+          _streamSentences(pending, role, state.spokenText!, flush: false);
+        } else if (state.commentary.length > pending.commentaryHeard) {
           for (final text in state.commentary.skip(pending.commentaryHeard)) {
             _enqueue(pending, role, text);
           }
           pending.commentaryHeard = state.commentary.length;
-          pending.acknowledged = true;
-          _queue.removeWhere((u) => u.isAck && u.jobId == pending.turn.jobId);
-        } else if (!pending.acknowledged && state.quickReady) {
-          pending.acknowledged = true;
-          final ack = state.quickReply;
-          if (ack != null && ack.trim().isNotEmpty) {
-            _queue.add(_Utterance(role, ack.trim(),
-                jobId: pending.turn.jobId, isAck: true));
-          }
         }
         if (state.activity != null && !_speaking) {
           statusText = '${pending.turn.roleName}: ${state.activity}';
         }
         if (!pending.announcedLong &&
             pending.commentaryHeard == 0 &&
+            pending.streamedSentences == 0 &&
             DateTime.now().difference(pending.sentAt) >= longTaskAfter) {
           pending.announcedLong = true;
           _queue.add(_Utterance(role, 'Esto lleva un rato. Te aviso cuando termine.',
@@ -510,10 +675,46 @@ class VoiceModeController extends ChangeNotifier {
     _queue.add(_Utterance(role, text, jobId: pending.turn.jobId));
   }
 
+  /// Queue the new complete sentences of the agent's live text, starting
+  /// their synthesis right away so they play back to back.
+  void _streamSentences(_PendingReply pending, VoiceRole role, String text,
+      {required bool flush}) {
+    if (pending.streamOffset > text.length) return;
+    final fresh = text.substring(pending.streamOffset);
+    final (sentences, used) = takeSpeakableSentences(fresh, flush: flush);
+    pending.streamOffset += used;
+    for (final raw in sentences) {
+      final spoken = sanitizeTextForSpeech(raw).trim();
+      if (spoken.isEmpty || !RegExp(r'[0-9A-Za-zÁÉÍÓÚÑáéíóúñü]').hasMatch(spoken)) {
+        continue;
+      }
+      pending.streamedSentences++;
+      pending.spoken.add(_speechKey(spoken));
+      _queue.removeWhere((u) => u.isAck && u.jobId == pending.turn.jobId);
+      _queue.add(_Utterance(role, spoken,
+          jobId: pending.turn.jobId, firstAudio: _prefetch(spoken, role)));
+    }
+  }
+
+  Future<List<int>?> _prefetch(String text, VoiceRole role) {
+    final chunks = splitIntoSpeechChunks(text);
+    if (chunks.isEmpty) return Future<List<int>?>.value(null);
+    return _backend
+        .speech(chunks.first, voice: role.voice)
+        .then<List<int>?>((audio) => audio, onError: (Object _) => null);
+  }
+
   void _finish(_PendingReply pending, VoiceRole role, VoiceJobState state) {
     final jobId = pending.turn.jobId;
-    // The real answer is here: a pending acknowledgement would only delay it.
+    // The real answer is here: a pending «esto lleva un rato» only delays it.
     _queue.removeWhere((u) => u.isAck && u.jobId == jobId);
+    if (state.spokenText != null && state.status == 'completed') {
+      _streamSentences(pending, role, state.spokenText!, flush: true);
+      if (pending.streamedSentences == 0) {
+        _queue.add(_Utterance(role, 'Listo.', jobId: jobId));
+      }
+      return;
+    }
     if (state.status != 'completed') {
       _queue.add(_Utterance(
           role, 'No pude terminarlo. ${state.error ?? ''}'.trim(),
@@ -542,7 +743,7 @@ class VoiceModeController extends ChangeNotifier {
       final next = _queue.removeAt(0);
       // A fresh recording per utterance keeps leftover echo out of the turn.
       await _startBargeListening();
-      await _say(next.role, next.text);
+      await _say(next.role, next.text, firstAudio: next.firstAudio);
       final noticeId = next.noticeId;
       if (noticeId != null) {
         // Heard (or skipped with a tap): the next notice comes after it.
@@ -556,7 +757,8 @@ class VoiceModeController extends ChangeNotifier {
     await _listen();
   }
 
-  Future<void> _say(VoiceRole role, String text) async {
+  Future<void> _say(VoiceRole role, String text,
+      {Future<List<int>?>? firstAudio}) async {
     activeRole = role;
     lastReply = text;
     phase = VoicePhase.speaking;
@@ -566,8 +768,12 @@ class VoiceModeController extends ChangeNotifier {
     _notify();
     try {
       final chunks = splitIntoSpeechChunks(text);
-      Future<List<int>>? next =
-          chunks.isEmpty ? null : _backend.speech(chunks.first, voice: role.voice);
+      Future<List<int>>? next = chunks.isEmpty
+          ? null
+          : firstAudio != null
+              ? firstAudio.then((audio) =>
+                  audio ?? _backend.speech(chunks.first, voice: role.voice))
+              : _backend.speech(chunks.first, voice: role.voice);
       for (var i = 0; i < chunks.length && !_interrupted && !_disposed; i++) {
         final audio = await next!;
         next = i + 1 < chunks.length
@@ -599,6 +805,8 @@ class VoiceModeController extends ChangeNotifier {
     _vadTimer?.cancel();
     _pollTimer?.cancel();
     unawaited(_speaker.stop());
+    _dropStream();
+    unawaited(_cue.dispose());
     if (_recording) unawaited(_microphone.cancel());
     unawaited(_microphone.dispose());
     unawaited(_speaker.dispose());

@@ -5648,6 +5648,7 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
             backend: ApiVoiceBackend(api),
             microphone: RecordVoiceMicrophone(),
             speaker: AudioPlayerVoiceSpeaker(),
+            cue: ChimeVoiceCue(),
             announceNoticesOnStart: announceNotices,
             // Talking over the reply cuts it (Android: echo-cancelled mic).
             bargeIn: !kIsWeb && defaultTargetPlatform == TargetPlatform.android,

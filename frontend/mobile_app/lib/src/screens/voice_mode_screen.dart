@@ -144,8 +144,12 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                         ),
                       ),
                       const SizedBox(height: 16),
-                      if (c.lastHeard != null)
-                        _Caption(label: 'Vos', text: c.lastHeard!),
+                      if ((c.liveHeard ?? c.lastHeard) != null)
+                        _Caption(
+                          key: const ValueKey('voice-mode-heard'),
+                          label: 'Vos',
+                          text: c.liveHeard ?? c.lastHeard!,
+                        ),
                       if (c.lastReply != null)
                         _Caption(label: role?.name ?? '', text: c.lastReply!),
                       const Spacer(),
@@ -316,7 +320,7 @@ class _Orb extends StatelessWidget {
 }
 
 class _Caption extends StatelessWidget {
-  const _Caption({required this.label, required this.text});
+  const _Caption({super.key, required this.label, required this.text});
 
   final String label;
   final String text;
