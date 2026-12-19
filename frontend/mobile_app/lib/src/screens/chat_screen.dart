@@ -24,6 +24,7 @@ import '../models/chat_session_summary.dart';
 import '../models/fleet.dart';
 import '../models/project_chat_entry.dart';
 import '../widgets/fleet_panel.dart';
+import '../widgets/claude_usage_button.dart';
 import '../models/chat_message.dart';
 import '../models/chat_turn_summary.dart';
 import '../models/agent_configuration.dart';
@@ -5418,7 +5419,16 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
         hasTurnSummaries ||
         (_chatController.currentSession?.turnSummariesEnabled ?? false);
     final showingSummaryView = _chatBodyView != _ChatBodyView.conversation;
+    final activeBase = _activeServer?.baseUrl ?? widget.initialApiBaseUrl;
     final primaryActions = <Widget>[
+      if (widget.enableServerBootstrap)
+        ClaudeUsageButton(
+          compact: isCompactAppBar,
+          baseUrls: <String>[
+            activeBase,
+            ..._serverProfiles.map((p) => p.baseUrl).where((u) => u != activeBase),
+          ],
+        ),
       AgentProposalsButton(
         key: ValueKey('proposals:${_activeServer?.baseUrl ?? widget.initialApiBaseUrl}'),
         baseUrl: _activeServer?.baseUrl ?? widget.initialApiBaseUrl,
