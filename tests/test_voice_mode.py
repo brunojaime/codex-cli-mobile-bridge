@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.application.services.voice_mode_service import (
     VoiceModeService,
-    clean_quick_reply,
+    spoken_text,
     detect_named_role,
     infer_role_by_topic,
 )
@@ -204,16 +204,17 @@ def test_two_idle_hours_rotate_the_session_with_a_summary(tmp_path: Path) -> Non
         calls.append((system, prompt))
         if "Resumís" in system:
             return "Lo último: Peloteo publicado en dev. Antes: nada."
-        return "Dale, me fijo."
+        raise AssertionError("no acknowledgement model any more")
 
-    service, messages = _service(
-        tmp_path, clock, quick_model=quick, run_in_background=lambda fn: fn()
-    )
+    service, messages = _service(tmp_path, clock, summary_model=quick)
     first = service.submit_text("Encargado, cómo viene Peloteo")
     messages.messages[first.session_id].append(
         _FakeMessage("assistant", "Peloteo está publicado en dev.")
     )
-    assert service.job_view(first.job_id)["quick_reply"] == "Dale, me fijo."
+    view = service.job_view(first.job_id)
+    # The phone plays its own «recibido»: no model acknowledgement.
+    assert view["quick_ready"] is True and view["quick_reply"] is None
+    assert calls == []
 
     clock[0] += timedelta(hours=1, minutes=50)
     assert service.rotate_idle_sessions() == []
@@ -250,14 +251,28 @@ def test_job_view_speaks_only_main_agent_text(tmp_path: Path) -> None:
     service, _ = _service(tmp_path, clock)
     view = service.job_view("j9")
     assert view["commentary"] == ["Peloteo ya está publicado."]
-    assert view["quick_ready"] is False
+    assert view["spoken_text"] == "Peloteo ya está publicado."
 
 
-def test_clean_quick_reply() -> None:
-    assert clean_quick_reply("Bruno pregunta algo.\nDale, lo miro.") == "Dale, lo miro."
-    assert clean_quick_reply("«Dale, me fijo»") == "Dale, me fijo"
-    assert clean_quick_reply("-") is None
-    assert clean_quick_reply(None) is None
+def test_spoken_text_only_grows_while_the_agent_writes() -> None:
+    # Partial text of the block being written, then the same block completed.
+    steps = [
+        ([], "Miro", "running"),
+        ([], "Miro el tablero.", "running"),
+        (["Miro el tablero."], "Miro el tablero.", "running"),  # tool call
+        (["Miro el tablero."], "Peloteo", "running"),
+        (["Miro el tablero."], "Peloteo ya está en dev.", "running"),
+        (["Miro el tablero.", "Peloteo ya está en dev."], "Peloteo ya está en dev.", "completed"),
+    ]
+    previous = ""
+    for commentary, response, status in steps:
+        text = spoken_text(commentary, response, status)
+        assert text.startswith(previous), (previous, text)
+        previous = text
+    assert previous == "Miro el tablero.\n\nPeloteo ya está en dev."
+    # Codex-like providers: only the final answer.
+    assert spoken_text([], "Listo.", "completed") == "Listo."
+    assert spoken_text([], None, "running") == ""
 
 
 # -- edge synthesizer -------------------------------------------------------
@@ -300,7 +315,7 @@ def _client(tmp_path: Path) -> TestClient:
         audio_transcription_backend="disabled",
         speech_synthesis_backend="edge",
         voice_mode_state_path=str(tmp_path / "voice.json"),
-        voice_mode_quick_model=None,
+        voice_mode_summary_model=None,
     )
     return TestClient(create_app(settings))
 

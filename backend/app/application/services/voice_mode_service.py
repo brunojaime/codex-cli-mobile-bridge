@@ -7,8 +7,9 @@ coincide, atiende el Encargado.
 
 Para que el contexto no crezca sin fin, cuando un rol pasa dos horas sin charla
 su sesión se cierra con un resumen (lo último con detalle, lo anterior apretado)
-y la siguiente charla arranca en una sesión nueva con ese resumen. Mientras el
-agente trabaja, un modelo rápido contesta al instante un acuse corto.
+y la siguiente charla arranca en una sesión nueva con ese resumen (Sonnet). El
+acuse de recibo es local en el teléfono (un sonido) y la respuesta del agente se
+lee en voz alta frase por frase mientras se genera (``spoken_text``).
 """
 from __future__ import annotations
 
@@ -29,7 +30,6 @@ CONTINUITY_WINDOW = timedelta(minutes=15)
 IDLE_ROTATION = timedelta(hours=2)
 SUMMARY_MESSAGES = 16
 SUMMARY_MESSAGE_CHARS = 1500
-QUICK_TIMEOUT_SECONDS = 8.0
 SUMMARY_TIMEOUT_SECONDS = 45.0
 
 QuickModel = Callable[[str, str, float], str | None]
@@ -142,18 +142,6 @@ DELEGATION_RULES = (
     "GET {bridge_url}/voice/board, sin escribirle al chat del proyecto."
 )
 
-QUICK_ACK_SYSTEM = (
-    "Sos {name} de Nienfos y Bruno te habla por voz desde el auto. Mientras "
-    "otro agente hace el trabajo real, vos contestás al instante un acuse de "
-    "recibo de 4 a 12 palabras en castellano rioplatense que muestre que "
-    "entendiste el pedido (por ejemplo «Dale, me fijo cómo viene Peloteo»). "
-    "Nunca inventes datos, estados ni resultados, y nunca digas que ya "
-    "mandás, publicás o cobrás algo: decí que lo mirás o lo preparás. Si "
-    "Bruno sólo agradece, "
-    "saluda o dice ok, respondé exactamente un guion: -. Tu salida se lee en "
-    "voz alta tal cual: sólo la frase, sin comillas ni explicaciones."
-)
-
 SUMMARY_SYSTEM = (
     "Resumís una charla por voz entre Bruno y {name} de Nienfos para que una "
     "sesión nueva la continúe sin releerla. Escribí en castellano, en texto "
@@ -230,9 +218,8 @@ class VoiceModeService:
         role_workspaces: dict[str, str] | None = None,
         language: str | None = "es",
         now: Callable[[], datetime] | None = None,
-        quick_model: QuickModel | None = None,
+        summary_model: QuickModel | None = None,
         idle_rotation: timedelta = IDLE_ROTATION,
-        run_in_background: Callable[[Callable[[], None]], None] | None = None,
         delegation=None,
         bridge_url: str | None = None,
     ) -> None:
@@ -243,10 +230,8 @@ class VoiceModeService:
         self._language = language
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._lock = threading.Lock()
-        self._quick_model = quick_model
+        self._summary_model = summary_model
         self._idle_rotation = idle_rotation
-        self._background = run_in_background or _start_daemon
-        self._quick_replies: dict[str, str | None] = {}
         self._delegation = delegation
         self._bridge_url = bridge_url or "http://127.0.0.1:8000"
         self._local_replies: dict[str, dict] = {}
@@ -423,36 +408,19 @@ class VoiceModeService:
             )
         parts.append("Lo más reciente (con detalle):\n" + "\n".join(recent))
         prompt = "\n\n".join(parts)
-        if self._quick_model is not None:
-            text = self._quick_model(
+        if self._summary_model is not None:
+            text = self._summary_model(
                 SUMMARY_SYSTEM.format(name=f"el rol {role.name}"),
                 prompt,
                 SUMMARY_TIMEOUT_SECONDS,
             )
             if text and text.strip():
                 return text.strip()
-        # Sin modelo rápido: conservar textual lo último y lo previo.
+        # Sin modelo de resumen: conservar textual lo último y lo previo.
         fallback = "Lo último:\n" + "\n".join(line[:400] for line in recent[-6:])
         if previous:
             fallback += f"\nAntes: {previous[:1200]}"
         return fallback
-
-    # -- quick acknowledgement ----------------------------------------------
-    def _quick_ack(self, role: VoiceRole, session_id: str, message: str, job_id: str) -> None:
-        context = self._conversation_lines(session_id)[-5:-1]
-        prompt = ""
-        if context:
-            prompt += "Charla reciente:\n" + "\n".join(line[:300] for line in context) + "\n\n"
-        prompt += f"Bruno dice ahora: {message}"
-        text = self._quick_model(
-            QUICK_ACK_SYSTEM.format(name=f"el {role.name}" if role.name.endswith("o") else f"la {role.name}"),
-            prompt,
-            QUICK_TIMEOUT_SECONDS,
-        ) if self._quick_model is not None else None
-        self._quick_replies[job_id] = clean_quick_reply(text)
-        if len(self._quick_replies) > 200:
-            for key in list(self._quick_replies)[:100]:
-                self._quick_replies.pop(key, None)
 
     def job_view(self, job_id: str) -> dict | None:
         local = self._local_replies.get(job_id)
@@ -476,8 +444,11 @@ class VoiceModeService:
             "error": job.error,
             "latest_activity": job.latest_activity,
             "commentary": commentary,
-            "quick_ready": job_id in self._quick_replies,
-            "quick_reply": self._quick_replies.get(job_id),
+            "spoken_text": spoken_text(commentary, job.response, str(status)),
+            # Apps 1.0.0+200 y anteriores esperaban un acuse del modelo rápido:
+            # ya no hay, el teléfono hace su propio sonido de recibido.
+            "quick_ready": True,
+            "quick_reply": None,
         }
 
     def submit_text(
@@ -524,10 +495,6 @@ class VoiceModeService:
             state["last_at"] = now
             state.setdefault("role_last_at", {})[role.id] = now
             self._save_state(state)
-        if self._quick_model is not None:
-            self._background(
-                lambda: self._quick_ack(role, session_id, message, job.id)
-            )
         return VoiceTurn(
             role=role,
             role_source=source,
@@ -561,6 +528,7 @@ class VoiceModeService:
             "error": None,
             "latest_activity": None,
             "commentary": [],
+            "spoken_text": reply.speech,
             "quick_ready": True,
             "quick_reply": None,
         }
@@ -600,18 +568,20 @@ class VoiceModeService:
         return self.submit_text(transcript, forced_role_id=forced_role_id)
 
 
-def clean_quick_reply(text: str | None) -> str | None:
-    """Keep the spoken acknowledgement only: one short line, no quotes."""
-    if not text:
-        return None
-    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
-    if not lines:
-        return None
-    line = lines[-1].strip(" \"'«»*`")
-    if not line or line in {"-", "—", "–"} or len(line) > 140:
-        return None
-    return line
+def spoken_text(commentary: list[str], response: str | None, status: str) -> str:
+    """Everything the agent has said so far, growing only at the end.
 
-
-def _start_daemon(target: Callable[[], None]) -> None:
-    threading.Thread(target=target, name="voice-quick", daemon=True).start()
+    Completed text blocks come first; while the agent is still writing, the
+    partial text of the current block (``response`` while running) follows.
+    When that block completes it becomes the last commentary with the same
+    text, so the phone can keep reading from the same character offset.
+    """
+    parts = [text.strip() for text in commentary if text.strip()]
+    live = (response or "").strip()
+    if status in {"pending", "running"}:
+        if live and not (parts and parts[-1] == live):
+            parts.append(live)
+    elif not parts and live:
+        # Providers without commentary (Codex) only have the final answer.
+        parts.append(live)
+    return "\n\n".join(parts)

@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:codex_mobile_frontend/src/models/voice_mode.dart';
 import 'package:codex_mobile_frontend/src/screens/voice_mode_screen.dart';
 import 'package:codex_mobile_frontend/src/services/delegated_notice_preference.dart';
+import 'package:codex_mobile_frontend/src/services/voice_mode_adapters.dart'
+    show pcm16LevelDb, receivedChimeWav, wavFromPcm16;
 import 'package:codex_mobile_frontend/src/services/voice_mode_controller.dart';
 import 'package:cross_file/cross_file.dart';
 import 'package:flutter/material.dart';
@@ -57,6 +60,39 @@ class FakeBackend implements VoiceBackend {
 
   @override
   Future<void> ackNotice(String noticeId) async => acked.add(noticeId);
+
+  // Live audio.
+  bool streams = false;
+  bool failFinish = false;
+  final List<int> chunkSizes = <int>[];
+  final List<String> finished = <String>[];
+  final List<String> cancelled = <String>[];
+  int opened = 0;
+
+  @override
+  Future<String?> openStream() async {
+    if (!streams) return null;
+    opened++;
+    return 'st$opened';
+  }
+
+  @override
+  Future<String?> appendStream(String streamId, Uint8List pcm) async {
+    chunkSizes.add(pcm.length);
+    return 'Tesorero, cuánto';
+  }
+
+  @override
+  Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
+      {String? roleId}) async {
+    if (failFinish) throw Exception('lost');
+    chunkSizes.add(pcm.length);
+    finished.add(streamId);
+    return sendTurn(XFile('unused'), roleId: roleId);
+  }
+
+  @override
+  Future<void> cancelStream(String streamId) async => cancelled.add(streamId);
 }
 
 class FakeMic implements VoiceMicrophone {
@@ -83,7 +119,31 @@ class FakeMic implements VoiceMicrophone {
   @override
   Future<void> cancel() async => cancels++;
   @override
-  Future<double> level() async => levels.isEmpty ? -80 : levels.removeAt(0);
+  Future<double> level() async {
+    pcmPending += 320; // 10 ms of PCM16 16 kHz per tick
+    return levels.isEmpty ? -80 : levels.removeAt(0);
+  }
+  @override
+  Future<void> dispose() async {}
+
+  bool live = false;
+  int pcmPending = 0;
+  final List<Duration?> takes = <Duration?>[];
+  @override
+  bool get livePcm => live;
+  @override
+  Uint8List takePcm({Duration? keepLast}) {
+    takes.add(keepLast);
+    final size = pcmPending;
+    pcmPending = 0;
+    return Uint8List(size);
+  }
+}
+
+class FakeCue implements VoiceCue {
+  int played = 0;
+  @override
+  Future<void> received() async => played++;
   @override
   Future<void> dispose() async {}
 }
@@ -122,12 +182,14 @@ class SlowSpeaker implements VoiceSpeaker {
 }
 
 VoiceModeController _controller(FakeBackend b, FakeMic m, VoiceSpeaker s,
-    {bool bargeIn = false}) {
+    {bool bargeIn = false, VoiceCue cue = const SilentVoiceCue()}) {
   return VoiceModeController(
     backend: b,
     microphone: m,
     speaker: s,
     bargeIn: bargeIn,
+    cue: cue,
+    streamEvery: const Duration(milliseconds: 20),
     vad: const VoiceVadSettings(
       tick: Duration(milliseconds: 10),
       minSpeech: Duration(milliseconds: 30),
@@ -179,7 +241,20 @@ void main() {
     controller.dispose();
   });
 
-  test('speaks the instant acknowledgement, then agent text as it streams, without repeating', () async {
+  test('plays the local «recibido» at once and no model acknowledgement', () async {
+    final backend = FakeBackend();
+    final mic = FakeMic()..levels.addAll(<double>[-20, -20, -20, -20, -70, -70, -70, -70, -70, -70, -70]);
+    final cue = FakeCue();
+    final controller = _controller(backend, mic, FakeSpeaker(), cue: cue);
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(cue.played, 1);
+    expect(backend.turns, 1);
+    expect(backend.spoken, isEmpty, reason: 'nothing said until the agent writes');
+    controller.dispose();
+  });
+
+  test('reads the reply sentence by sentence while the agent writes, without repeating', () async {
     final backend = FakeBackend();
     final mic = FakeMic()..levels.addAll(<double>[-20, -20, -20, -20, -70, -70, -70, -70, -70, -70, -70]);
     final speaker = FakeSpeaker();
@@ -189,41 +264,96 @@ void main() {
     expect(backend.turns, 1);
 
     backend.jobs['job1'] = const VoiceJobState(
-      status: 'running', quickReady: true, quickReply: 'Dale, me fijo en las deudas.');
-    await Future<void>.delayed(const Duration(milliseconds: 150));
-    expect(backend.spoken.map((e) => e.$2), contains('Dale, me fijo en las deudas.'));
+        status: 'running', spokenText: 'Encontré dos facturas pendie');
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(backend.spoken, isEmpty, reason: 'half a sentence waits');
 
     backend.jobs['job1'] = const VoiceJobState(
-      status: 'running', quickReady: true, quickReply: 'Dale, me fijo en las deudas.',
-      commentary: <String>['Encontré dos facturas pendientes.']);
+        status: 'running',
+        spokenText: 'Encontré dos facturas pendientes. La más vieja es de oc');
     await Future<void>.delayed(const Duration(milliseconds: 150));
-    expect(backend.spoken.last.$2, 'Encontré dos facturas pendientes.');
+    expect(backend.spoken.map((e) => e.$2).toList(),
+        <String>['Encontré dos facturas pendientes.']);
 
     backend.jobs['job1'] = const VoiceJobState(
-      status: 'completed', quickReady: true, quickReply: 'Dale, me fijo en las deudas.',
-      response: 'A Las Brasas debe la de noviembre.',
-      commentary: <String>['Encontré dos facturas pendientes.', 'A Las Brasas debe la de noviembre.']);
+        status: 'running',
+        spokenText: 'Encontré dos facturas pendientes. La más vieja es de octubre.\n\nA Las Brasas');
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(backend.spoken.last.$2, 'La más vieja es de octubre.');
+
+    backend.jobs['job1'] = const VoiceJobState(
+        status: 'completed',
+        response: 'A Las Brasas debe la de noviembre',
+        commentary: <String>['Encontré dos facturas pendientes. La más vieja es de octubre.', 'A Las Brasas debe la de noviembre'],
+        spokenText: 'Encontré dos facturas pendientes. La más vieja es de octubre.\n\nA Las Brasas debe la de noviembre');
     await Future<void>.delayed(const Duration(milliseconds: 200));
-    final texts = backend.spoken.map((e) => e.$2).toList();
-    expect(texts.where((t) => t == 'A Las Brasas debe la de noviembre.').length, 1);
-    expect(texts.where((t) => t == 'Dale, me fijo en las deudas.').length, 1);
+    expect(backend.spoken.map((e) => e.$2).toList(), <String>[
+      'Encontré dos facturas pendientes.',
+      'La más vieja es de octubre.',
+      'A Las Brasas debe la de noviembre',
+    ]);
+    expect(speaker.plays, 3);
     expect(controller.pendingCount, 0);
     expect(controller.phase, VoicePhase.listening);
     controller.dispose();
   });
 
-  test('a late acknowledgement is dropped once the answer arrives', () async {
-    final backend = FakeBackend();
-    final mic = FakeMic()..levels.addAll(<double>[-20, -20, -20, -20, -70, -70, -70, -70, -70, -70, -70]);
+  test('takeSpeakableSentences keeps the unfinished tail', () {
+    final (first, used) = takeSpeakableSentences('Hola. Cómo va');
+    expect(first, <String>['Hola.']);
+    expect(used, 5);
+    final (none, zero) = takeSpeakableSentences('Son 1.5 millones');
+    expect(none, isEmpty);
+    expect(zero, 0);
+    final (all, total) = takeSpeakableSentences('Listo\nFalta QA', flush: true);
+    expect(all, <String>['Listo', 'Falta QA']);
+    expect(total, 14);
+  });
+
+  test('streams the microphone while Bruno talks and sends only the end', () async {
+    final backend = FakeBackend()..streams = true;
+    final mic = FakeMic()
+      ..live = true
+      ..levels.addAll(<double>[...List<double>.filled(12, -20), ...List<double>.filled(10, -70)]);
     final controller = _controller(backend, mic, FakeSpeaker());
     await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(controller.liveHeard, 'Tesorero, cuánto');
     await Future<void>.delayed(const Duration(milliseconds: 250));
-    backend.jobs['job1'] = const VoiceJobState(
-      status: 'completed', quickReady: true, quickReply: 'Dale, me fijo.',
-      response: 'Nadie debe nada.');
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    expect(backend.spoken.map((e) => e.$2).toList(), <String>['Nadie debe nada.']);
+    expect(backend.finished, <String>['st1']);
+    expect(backend.turns, 1);
+    expect(mic.takes.first, isNotNull, reason: 'old silence is dropped');
+    expect(backend.chunkSizes.length, greaterThan(2));
+    expect(backend.chunkSizes.last, lessThan(backend.chunkSizes.reduce((a, b) => a + b)));
+    expect(controller.liveHeard, isNull);
+    expect(controller.lastHeard, 'Tesorero, cuánto nos deben');
     controller.dispose();
+  });
+
+  test('if the stream fails the whole recording is uploaded', () async {
+    final backend = FakeBackend()
+      ..streams = true
+      ..failFinish = true;
+    final mic = FakeMic()
+      ..live = true
+      ..levels.addAll(<double>[...List<double>.filled(6, -20), ...List<double>.filled(10, -70)]);
+    final controller = _controller(backend, mic, FakeSpeaker());
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(backend.finished, isEmpty);
+    expect(backend.turns, 1);
+    expect(mic.stops, 1);
+    controller.dispose();
+  });
+
+  test('pcm helpers: level and wav header', () {
+    final loud = Uint8List(4)..buffer.asByteData().setInt16(0, 16384, Endian.little);
+    expect(pcm16LevelDb(loud), closeTo(-6.02, 0.05));
+    expect(pcm16LevelDb(Uint8List(4)), -160);
+    final wav = wavFromPcm16(Uint8List(32000), sampleRate: 16000);
+    expect(String.fromCharCodes(wav.sublist(0, 4)), 'RIFF');
+    expect(wav.length, 32044);
+    expect(receivedChimeWav().length, greaterThan(44));
   });
 
   test('selected role is sent and mute stops listening', () async {

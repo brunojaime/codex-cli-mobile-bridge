@@ -2569,6 +2569,54 @@ class ApiClient {
     return jsonDecode(response.body) as Map<String, dynamic>;
   }
 
+  /// Live voice: null when this Bridge has no streaming (older backend).
+  Future<String?> openVoiceStream() async {
+    final response = await _client.post(Uri.parse('$baseUrl/voice/stream'));
+    if (response.statusCode == 404 || response.statusCode == 405) return null;
+    if (response.statusCode != 201) {
+      throw VoiceTurnException(response.statusCode, response.body);
+    }
+    final json = jsonDecode(response.body) as Map<String, dynamic>;
+    return json['stream_id'] as String?;
+  }
+
+  /// Uploads raw PCM16 mono 16 kHz; returns the partial transcript so far.
+  Future<String?> appendVoiceStream(String streamId, Uint8List pcm) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/voice/stream/${Uri.encodeComponent(streamId)}/audio'),
+      headers: const <String, String>{'Content-Type': 'application/octet-stream'},
+      body: pcm,
+    );
+    if (response.statusCode != 200) {
+      throw VoiceTurnException(response.statusCode, response.body);
+    }
+    final json = jsonDecode(response.body) as Map<String, dynamic>;
+    return json['partial'] as String?;
+  }
+
+  Future<VoiceTurn> finishVoiceStream(String streamId, Uint8List pcm,
+      {String? roleId}) async {
+    final uri = Uri.parse(
+            '$baseUrl/voice/stream/${Uri.encodeComponent(streamId)}/finish')
+        .replace(
+            queryParameters:
+                roleId == null ? null : <String, String>{'role_id': roleId});
+    final response = await _client.post(
+      uri,
+      headers: const <String, String>{'Content-Type': 'application/octet-stream'},
+      body: pcm,
+    );
+    if (response.statusCode != 202) {
+      throw VoiceTurnException(response.statusCode, response.body);
+    }
+    return VoiceTurn.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<void> cancelVoiceStream(String streamId) async {
+    await _client.delete(
+        Uri.parse('$baseUrl/voice/stream/${Uri.encodeComponent(streamId)}'));
+  }
+
   Future<VoiceTurn> sendVoiceTurn(XFile audioFile, {String? roleId}) async {
     final request = http.MultipartRequest(
       'POST',

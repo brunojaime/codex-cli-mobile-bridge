@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:cross_file/cross_file.dart';
@@ -37,10 +39,24 @@ class ApiVoiceBackend implements VoiceBackend {
       commentary: ((json['commentary'] as List<dynamic>?) ?? const <dynamic>[])
           .map((item) => item.toString())
           .toList(),
-      quickReady: json['quick_ready'] as bool? ?? false,
-      quickReply: json['quick_reply'] as String?,
+      spokenText: json['spoken_text'] as String?,
     );
   }
+
+  @override
+  Future<String?> openStream() => _api.openVoiceStream();
+
+  @override
+  Future<String?> appendStream(String streamId, Uint8List pcm) =>
+      _api.appendVoiceStream(streamId, pcm);
+
+  @override
+  Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
+          {String? roleId}) =>
+      _api.finishVoiceStream(streamId, pcm, roleId: roleId);
+
+  @override
+  Future<void> cancelStream(String streamId) => _api.cancelVoiceStream(streamId);
 
   @override
   Future<VoiceNotice?> nextNotice() async {
@@ -58,54 +74,102 @@ class ApiVoiceBackend implements VoiceBackend {
   }
 }
 
+/// Records PCM16 mono 16 kHz from a stream: the chunks go to the Bridge while
+/// Bruno talks and, if streaming fails, the same audio is sent as a WAV file.
+/// On web the plain WAV file recorder is used.
 class RecordVoiceMicrophone implements VoiceMicrophone {
   RecordVoiceMicrophone({AudioRecorder? recorder})
       : _recorder = recorder ?? AudioRecorder();
 
+  static const int sampleRate = 16000;
+  static const int _bytesPerSecond = sampleRate * 2;
+
   final AudioRecorder _recorder;
   RecordingTarget? _target;
+  StreamSubscription<Uint8List>? _sub;
+  final BytesBuilder _all = BytesBuilder(copy: false);
+  final BytesBuilder _pending = BytesBuilder(copy: false);
+  double _levelDb = -160;
+  bool _streaming = false;
+
+  @override
+  bool get livePcm => _streaming;
 
   @override
   Future<bool> hasPermission() => _recorder.hasPermission();
 
   @override
   Future<void> start({bool overPlayback = false}) async {
-    final fileName = kIsWeb ? 'voice-turn.wav' : 'voice-turn.m4a';
-    final target = await createRecordingTarget(fileName);
-    _target = target;
     if (!overPlayback) {
       // Taking focus while our own reply plays would pause or duck it.
       await AndroidAudioFocusController.requestTransientRecordingFocus();
     }
-    await _recorder.start(
-      RecordConfig(
-        encoder: kIsWeb ? AudioEncoder.wav : AudioEncoder.aacLc,
-        bitRate: kIsWeb ? 1411200 : 64000,
-        sampleRate: 16000,
-        numChannels: 1,
-        echoCancel: true,
-        noiseSuppress: true,
-        autoGain: true,
-        androidConfig: AndroidRecordConfig(
-          // Echo-cancelled source: the reply playing on the speaker is
-          // subtracted, so Bruno can talk over it.
-          audioSource: overPlayback
-              ? AndroidAudioSource.voiceCommunication
-              : AndroidAudioSource.defaultSource,
-        ),
+    final config = RecordConfig(
+      encoder: kIsWeb ? AudioEncoder.wav : AudioEncoder.pcm16bits,
+      bitRate: kIsWeb ? 1411200 : 256000,
+      sampleRate: sampleRate,
+      numChannels: 1,
+      echoCancel: true,
+      noiseSuppress: true,
+      autoGain: true,
+      androidConfig: AndroidRecordConfig(
+        // Echo-cancelled source: the reply playing on the speaker is
+        // subtracted, so Bruno can talk over it.
+        audioSource: overPlayback
+            ? AndroidAudioSource.voiceCommunication
+            : AndroidAudioSource.defaultSource,
       ),
-      path: target.path,
     );
+    _all.clear();
+    _pending.clear();
+    _levelDb = -160;
+    if (kIsWeb) {
+      _streaming = false;
+      final target = await createRecordingTarget('voice-turn.wav');
+      _target = target;
+      await _recorder.start(config, path: target.path);
+      return;
+    }
+    _streaming = true;
+    final stream = await _recorder.startStream(config);
+    await _sub?.cancel();
+    _sub = stream.listen((chunk) {
+      _all.add(chunk);
+      _pending.add(chunk);
+      _levelDb = pcm16LevelDb(chunk);
+    });
+  }
+
+  @override
+  Uint8List takePcm({Duration? keepLast}) {
+    final bytes = _pending.takeBytes();
+    if (keepLast == null) return bytes;
+    var keep = (keepLast.inMilliseconds * _bytesPerSecond) ~/ 1000;
+    keep -= keep % 2;
+    return keep >= bytes.length
+        ? bytes
+        : Uint8List.sublistView(bytes, bytes.length - keep);
   }
 
   @override
   Future<XFile?> stop() async {
-    final target = _target;
-    _target = null;
-    final path = await _recorder.stop();
+    if (!_streaming) {
+      final target = _target;
+      _target = null;
+      final path = await _recorder.stop();
+      await AndroidAudioFocusController.releaseRecordingFocus();
+      if (path == null) return null;
+      return XFile(path, name: target?.fileName ?? 'voice-turn.wav');
+    }
+    await _recorder.stop();
+    await _sub?.cancel();
+    _sub = null;
+    _streaming = false;
     await AndroidAudioFocusController.releaseRecordingFocus();
-    if (path == null) return null;
-    return XFile(path, name: target?.fileName ?? 'voice-turn.m4a');
+    final pcm = _all.takeBytes();
+    if (pcm.isEmpty) return null;
+    return XFile.fromData(wavFromPcm16(pcm, sampleRate: sampleRate),
+        name: 'voice-turn.wav', mimeType: 'audio/wav');
   }
 
   @override
@@ -113,6 +177,11 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
     final target = _target;
     _target = null;
     await _recorder.cancel();
+    await _sub?.cancel();
+    _sub = null;
+    _streaming = false;
+    _all.clear();
+    _pending.clear();
     await AndroidAudioFocusController.releaseRecordingFocus();
     if (target != null && !kIsWeb) {
       await cleanupRecordingTarget(target.path);
@@ -121,12 +190,109 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
 
   @override
   Future<double> level() async {
+    if (_streaming) return _levelDb;
     final amplitude = await _recorder.getAmplitude();
     return amplitude.current.isFinite ? amplitude.current : -160;
   }
 
   @override
-  Future<void> dispose() => _recorder.dispose();
+  Future<void> dispose() async {
+    await _sub?.cancel();
+    await _recorder.dispose();
+  }
+}
+
+/// Loudness of a PCM16 little-endian chunk in dBFS (peak, like getAmplitude).
+double pcm16LevelDb(Uint8List chunk) {
+  final data = ByteData.sublistView(chunk);
+  var peak = 0;
+  for (var i = 0; i + 1 < chunk.length; i += 2) {
+    final v = data.getInt16(i, Endian.little).abs();
+    if (v > peak) peak = v;
+  }
+  if (peak == 0) return -160;
+  return 20 * math.log(peak / 32768) / math.ln10;
+}
+
+/// A WAV container around PCM16 mono audio.
+Uint8List wavFromPcm16(Uint8List pcm, {required int sampleRate}) {
+  final header = ByteData(44);
+  void ascii(int offset, String text) {
+    for (var i = 0; i < text.length; i++) {
+      header.setUint8(offset + i, text.codeUnitAt(i));
+    }
+  }
+
+  ascii(0, 'RIFF');
+  header.setUint32(4, 36 + pcm.length, Endian.little);
+  ascii(8, 'WAVE');
+  ascii(12, 'fmt ');
+  header.setUint32(16, 16, Endian.little);
+  header.setUint16(20, 1, Endian.little); // PCM
+  header.setUint16(22, 1, Endian.little); // mono
+  header.setUint32(24, sampleRate, Endian.little);
+  header.setUint32(28, sampleRate * 2, Endian.little);
+  header.setUint16(32, 2, Endian.little);
+  header.setUint16(34, 16, Endian.little);
+  ascii(36, 'data');
+  header.setUint32(40, pcm.length, Endian.little);
+  return (BytesBuilder(copy: false)
+        ..add(header.buffer.asUint8List())
+        ..add(pcm))
+      .takeBytes();
+}
+
+/// A short soft two-note chime, made in code (no asset, no network).
+Uint8List receivedChimeWav({int sampleRate = 22050}) {
+  const notes = <(double, int)>[(660, 70), (990, 110)];
+  final samples = <int>[];
+  for (final (freq, ms) in notes) {
+    final n = sampleRate * ms ~/ 1000;
+    for (var i = 0; i < n; i++) {
+      final fadeIn = math.min(1.0, i / (sampleRate * 0.006));
+      final fadeOut = math.min(1.0, (n - i) / (sampleRate * 0.04));
+      final v = math.sin(2 * math.pi * freq * i / sampleRate) *
+          0.28 *
+          math.min(fadeIn, fadeOut);
+      samples.add((v * 32767).round());
+    }
+  }
+  final pcm = ByteData(samples.length * 2);
+  for (var i = 0; i < samples.length; i++) {
+    pcm.setInt16(i * 2, samples[i], Endian.little);
+  }
+  return wavFromPcm16(pcm.buffer.asUint8List(), sampleRate: sampleRate);
+}
+
+/// Plays the «recibido» chime from a local file with a low-latency player.
+class ChimeVoiceCue implements VoiceCue {
+  ChimeVoiceCue({AudioPlayer? player}) : _player = player ?? AudioPlayer();
+
+  final AudioPlayer _player;
+  Future<String>? _path;
+
+  @override
+  Future<void> received() async {
+    try {
+      final path = await (_path ??=
+          cacheReplyAudioFile(receivedChimeWav(), fileExtension: 'wav'));
+      await _player.stop();
+      await _player.play(DeviceFileSource(path), mode: PlayerMode.lowLatency);
+    } catch (_) {
+      // The chime is a courtesy: never block a turn on it.
+    }
+  }
+
+  @override
+  Future<void> dispose() async {
+    final path = _path;
+    await _player.dispose();
+    if (path != null) {
+      try {
+        await deleteReplyAudioFile(await path);
+      } catch (_) {}
+    }
+  }
 }
 
 class AudioPlayerVoiceSpeaker implements VoiceSpeaker {
