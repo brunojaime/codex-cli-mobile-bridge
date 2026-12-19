@@ -335,6 +335,10 @@ from backend.app.application.services.voice_delegation_service import (
     DelegationService,
     ROLE_NAMES as VOICE_DELEGATION_ROLES,
 )
+from backend.app.application.services.voice_stream_service import (
+    SAMPLE_RATE as VOICE_STREAM_SAMPLE_RATE,
+    VoiceStreamService,
+)
 from backend.app.application.services.voice_mode_service import (
     VoiceModeService,
 )
@@ -390,6 +394,7 @@ _BACKEND_FEATURES = {
     "message_outbox": True,
     "voice_mode_v1": True,
     "voice_delegation_v1": True,
+    "voice_stream_v1": True,
     "video_preview_v1": True,
     "video_transcription_v1": True,
     "project_factory": True,
@@ -8099,7 +8104,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
     if service is None:
         settings = container.settings
         role_workspaces = _voice_mode_role_workspaces(settings)
-        quick_model = _voice_quick_model(settings)
+        summary_model = _voice_summary_model(settings)
         delegation = None
         if settings.voice_mode_delegation_enabled:
             delegation = DelegationService(
@@ -8107,7 +8112,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
                 state_path=settings.voice_mode_delegation_state_path,
                 project_aliases=settings.voice_mode_project_aliases,
                 platform_workspace=role_workspaces.get("ingeniera"),
-                quick_model=quick_model,
+                quick_model=summary_model,
             )
         service = VoiceModeService(
             message_service=container.message_service,
@@ -8115,7 +8120,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
             state_path=settings.voice_mode_state_path,
             role_workspaces=role_workspaces,
             language=settings.voice_mode_language,
-            quick_model=quick_model,
+            summary_model=summary_model,
             idle_rotation=timedelta(
                 minutes=settings.voice_mode_idle_rotation_minutes
             ),
@@ -8129,8 +8134,8 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
     return service
 
 
-def _voice_quick_model(settings):
-    model = (settings.voice_mode_quick_model or "").strip()
+def _voice_summary_model(settings):
+    model = (settings.voice_mode_summary_model or "").strip()
     if not model:
         return None
     return ClaudeQuickModel(command=settings.claude_command, model=model).complete
@@ -8223,6 +8228,92 @@ async def post_voice_turn(
         temp_path.unlink(missing_ok=True)
         await audio.close()
     return _voice_turn_response(turn)
+
+
+_VOICE_STREAMS: dict[int, VoiceStreamService] = {}
+
+
+def _voice_stream_service(container: AppContainer) -> VoiceStreamService:
+    _voice_mode_service(container)  # 404 when voice mode is disabled
+    service = _VOICE_STREAMS.get(id(container))
+    if service is None:
+        service = VoiceStreamService(
+            transcribe=container.audio_transcriber.transcribe,
+            language=container.settings.voice_mode_language,
+        )
+        _VOICE_STREAMS[id(container)] = service
+    return service
+
+
+async def _voice_stream_body(request: Request, container: AppContainer) -> bytes:
+    body = await request.body()
+    if len(body) > container.settings.audio_max_upload_bytes:
+        raise HTTPException(status_code=413, detail="Audio chunk too large.")
+    return body
+
+
+@router.post("/voice/stream", status_code=201)
+async def open_voice_stream(
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    """Start streaming one utterance as raw PCM16 mono 16 kHz."""
+    service = _voice_stream_service(container)
+    return {"stream_id": service.open(), "sample_rate": VOICE_STREAM_SAMPLE_RATE}
+
+
+@router.post("/voice/stream/{stream_id}/audio")
+async def append_voice_stream(
+    stream_id: str,
+    request: Request,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    service = _voice_stream_service(container)
+    body = await _voice_stream_body(request, container)
+    try:
+        return service.append(stream_id, body)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Voice stream not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post(
+    "/voice/stream/{stream_id}/finish",
+    response_model=VoiceTurnResponse,
+    status_code=202,
+)
+async def finish_voice_stream(
+    stream_id: str,
+    request: Request,
+    role_id: str | None = None,
+    container: AppContainer = Depends(get_container),
+) -> VoiceTurnResponse:
+    voice = _voice_mode_service(container)
+    service = _voice_stream_service(container)
+    body = await _voice_stream_body(request, container)
+    try:
+        transcript = await run_in_threadpool(service.finish, stream_id, body)
+        turn = await run_in_threadpool(
+            voice.submit_text, transcript, forced_role_id=role_id
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Voice stream not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AudioTranscriptionUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AudioTranscriptionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _voice_turn_response(turn)
+
+
+@router.delete("/voice/stream/{stream_id}", status_code=204)
+async def cancel_voice_stream(
+    stream_id: str,
+    container: AppContainer = Depends(get_container),
+) -> Response:
+    _voice_stream_service(container).cancel(stream_id)
+    return Response(status_code=204)
 
 
 @router.get("/voice/jobs/{job_id}", response_model=VoiceJobResponse)

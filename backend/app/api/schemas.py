@@ -3866,6 +3866,9 @@ class VoiceJobResponse(BaseModel):
     error: str | None = None
     latest_activity: str | None = None
     commentary: list[str] = Field(default_factory=list)
+    # Todo lo dicho por el agente hasta ahora (crece sólo al final): el
+    # teléfono lo lee en voz alta frase por frase mientras se genera.
+    spoken_text: str = ""
     quick_ready: bool = False
     quick_reply: str | None = None
 
