@@ -102,12 +102,14 @@ class Settings(BaseSettings):
         "command",
         "openai",
         "faster_whisper",
+        "mlx_whisper",
     ] = "auto"
     audio_transcription_command: str | None = None
     audio_transcription_model: str = "gpt-4o-mini-transcribe"
     audio_transcription_language: str | None = None
     audio_transcription_timeout_seconds: int = 120
     audio_transcription_local_model: str = "small"
+    audio_transcription_mlx_model: str = "mlx-community/whisper-large-v3-turbo"
     audio_transcription_local_compute_type: str = "int8"
     audio_transcription_local_device: str = "auto"
     speech_synthesis_backend: Literal["disabled", "openai", "kokoro", "edge"] = "disabled"
