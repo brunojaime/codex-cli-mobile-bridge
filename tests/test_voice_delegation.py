@@ -605,7 +605,7 @@ def test_delegation_api_against_the_app(tmp_path: Path) -> None:
         audio_transcription_backend="disabled",
         voice_mode_state_path=str(tmp_path / "voice.json"),
         voice_mode_delegation_state_path=str(tmp_path / "delegations.json"),
-        voice_mode_quick_model=None,
+        voice_mode_summary_model=None,
     )
     client = TestClient(create_app(settings))
     assert client.get("/capabilities").json()["features"]["voice_delegation_v1"] is True
@@ -681,3 +681,107 @@ def test_correction_resends_the_whole_request_to_the_right_project(tmp_path: Pat
     assert bridge.steered and "no era para este proyecto" in bridge.steered[-1][1]
     # Sin un segundo pedido sin contexto: LEIF recibe una sola tarea.
     assert sum(1 for m in bridge.submitted if m["session_id"] == fixed.session_id) == 1
+
+
+def test_finished_job_summary_runs_outside_the_lock(tmp_path: Path) -> None:
+    """Sonnet summaries take seconds: turns and notices must not wait for them."""
+    import threading
+
+    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
+    seen: list[bool] = []
+    holder: dict = {}
+
+    def summary_model(system: str, prompt: str, timeout: float) -> str:
+        result: list[bool] = []
+
+        def probe_lock() -> None:
+            got = holder["d"]._lock.acquire(blocking=False)
+            if got:
+                holder["d"]._lock.release()
+            result.append(got)
+
+        probe = threading.Thread(target=probe_lock)
+        probe.start()
+        probe.join()
+        seen.append(result[0])
+        assert "PATSA" in system and timeout >= 30
+        return "Quedó el título nuevo en dev; falta pasarlo a QA."
+
+    voice, delegation, bridge = _setup(tmp_path, clock, quick_model=summary_model)
+    holder["d"] = delegation
+    turn = voice.submit_text("Encargado, modificá el título del login en PATSA")
+    bridge.finish(turn.session_id, "Cambié el título del login y publiqué en dev. Corrí las pruebas.")
+
+    # The phone asking for notices does not settle it with a lesser summary.
+    assert delegation.next_notice() is None
+    created = delegation.refresh()
+    assert [n["kind"] for n in created] == ["finished"]
+    assert seen == [True]  # the model ran with the lock free
+    notice = delegation.next_notice()
+    assert notice["speech"].endswith("Quedó el título nuevo en dev; falta pasarlo a QA.")
+    assert delegation.refresh() == []
+
+
+def test_voice_stream_service_partials_and_final(tmp_path: Path) -> None:
+    from backend.app.application.services.voice_stream_service import (
+        BYTES_PER_SECOND,
+        VoiceStreamService,
+    )
+    import wave
+
+    transcribed: list[float] = []
+
+    def transcribe(path, **kwargs):
+        with wave.open(str(path)) as wav:
+            seconds = wav.getnframes() / wav.getframerate()
+        assert kwargs["content_type"] == "audio/wav" and kwargs["language"] == "es"
+        transcribed.append(seconds)
+        return f"texto de {seconds:.1f} segundos"
+
+    service = VoiceStreamService(transcribe=transcribe, run_in_background=lambda fn: fn())
+    sid = service.open()
+    second = b"\x00\x01" * (BYTES_PER_SECOND // 2)
+    assert service.append(sid, second[: BYTES_PER_SECOND // 2])["partial"] is None
+    view = service.append(sid, second[: BYTES_PER_SECOND // 2])
+    assert transcribed == [1.0]
+    assert service.append(sid, b"")["partial"] == "texto de 1.0 segundos"
+    final = service.finish(sid, second)
+    assert final == "texto de 2.0 segundos"
+    try:
+        service.append(sid, second)
+    except KeyError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("finished stream must be closed")
+
+
+def test_voice_stream_api_submits_the_turn(tmp_path: Path, monkeypatch) -> None:
+    from backend.app.api import routes
+
+    settings = Settings(
+        codex_command=f"python3 {Path('tests/fixtures/fake_codex.py').resolve()}",
+        codex_use_exec=False,
+        projects_root="..",
+        chat_store_backend="memory",
+        bridge_environment="dev",
+        execution_timeout_seconds=10,
+        poll_interval_seconds=0,
+        audio_transcription_backend="disabled",
+        voice_mode_state_path=str(tmp_path / "voice.json"),
+        voice_mode_delegation_enabled=False,
+        voice_mode_summary_model=None,
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    assert client.get("/capabilities").json()["features"]["voice_stream_v1"] is True
+    opened = client.post("/voice/stream")
+    assert opened.status_code == 201 and opened.json()["sample_rate"] == 16000
+    sid = opened.json()["stream_id"]
+    service = next(iter(routes._VOICE_STREAMS.values()))
+    monkeypatch.setattr(service, "_transcribe", lambda path, **_: "Tesorero, hola")
+    assert client.post(f"/voice/stream/{sid}/audio", content=b"\x00" * 3200).status_code == 200
+    turn = client.post(f"/voice/stream/{sid}/finish", content=b"\x00" * 3200)
+    assert turn.status_code == 202, turn.text
+    assert turn.json()["role_id"] == "tesorero" and turn.json()["message"] == "hola"
+    assert client.post(f"/voice/stream/{sid}/audio", content=b"\x00").status_code == 404
+    assert client.post("/voice/stream/nope/finish", content=b"\x00").status_code == 404

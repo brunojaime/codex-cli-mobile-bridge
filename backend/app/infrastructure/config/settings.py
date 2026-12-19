@@ -131,9 +131,10 @@ class Settings(BaseSettings):
     voice_mode_state_path: str = str(Path.cwd() / ".data" / "voice_mode_state.json")
     voice_mode_language: str = "es"
     voice_mode_role_workspaces: dict[str, str] = Field(default_factory=dict)
-    # Modelo rápido (CLI de Claude) para el acuse inmediato y los resúmenes;
-    # vacío lo desactiva.
-    voice_mode_quick_model: str | None = "haiku"
+    # Modelo (CLI de Claude, sin herramientas) para los resúmenes de fondo:
+    # avisos de proyectos delegados y charla comprimida al rotar la sesión.
+    # Vacío lo desactiva. El acuse de recibo ya no usa modelo: es local.
+    voice_mode_summary_model: str | None = "claude-sonnet-5-5"
     voice_mode_idle_rotation_minutes: int = Field(default=120, ge=5)
     # El Encargado delega en chats por proyecto (tablero en .data).
     voice_mode_delegation_enabled: bool = True

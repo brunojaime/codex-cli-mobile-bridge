@@ -159,6 +159,7 @@ SUMMARY_SYSTEM = (
 )
 
 QuickModel = Callable[[str, str, float], str | None]
+SUMMARY_TIMEOUT_SECONDS = 45.0
 
 
 # -- texto -------------------------------------------------------------------
@@ -523,6 +524,10 @@ class DelegationService:
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._quick_model = quick_model
         self._lock = threading.RLock()
+        # Resúmenes del modelo (Sonnet) por id de mensaje: se calculan fuera
+        # del candado para no frenar los turnos de voz mientras el modelo piensa.
+        self._summary_cache: dict[str, str] = {}
+        self._summary_requests: list[tuple[str, dict, str]] | None = None
 
     # -- estado durable ----------------------------------------------------------
     def _load(self) -> dict:
@@ -782,13 +787,39 @@ class DelegationService:
 
     # -- seguimiento del hijo ------------------------------------------------------
     def refresh(self) -> list[dict]:
-        """Poll child chats; returns the notices created now."""
+        """Poll child chats; returns the notices created now.
+
+        The spoken summary of a finished job comes from the summary model,
+        which can take several seconds: it runs between two short locked
+        passes so voice turns and notices never wait for it.
+        """
+        if self._quick_model is not None:
+            with self._lock:
+                self._summary_requests = []
+                try:
+                    self._refresh(json.loads(json.dumps(self._load())))
+                finally:
+                    requests, self._summary_requests = self._summary_requests, None
+            for message_id, record, content in requests:
+                if message_id not in self._summary_cache:
+                    self._summary_cache[message_id] = self._model_summary(record, content)
         with self._lock:
             data = self._load()
             created = self._refresh(data)
             if created or data.get("_dirty"):
                 self._save(data)
+            if len(self._summary_cache) > 50:
+                self._summary_cache.clear()
             return created
+
+    def _needs_model_summary(self, content: str, status: str) -> bool:
+        return (
+            self._quick_model is not None
+            and status == "completed"
+            and bool(content.strip())
+            and not marker_line(content, DECISION_MARKER)
+            and not marker_line(content, SPOKEN_MARKER)
+        )
 
     def _child_busy(self, record: dict) -> bool:
         session = self._messages.get_session(record["session_id"])
@@ -843,6 +874,15 @@ class DelegationService:
                 continue
             if message.id == record.get("seen_message_id"):
                 continue
+            content = str(getattr(message, "content", "") or "")
+            if (
+                self._needs_model_summary(content, status)
+                and message.id not in self._summary_cache
+            ):
+                # Settled by refresh() once the summary is ready (≤ 10 s).
+                if self._summary_requests is not None:
+                    self._summary_requests.append((message.id, dict(record), content))
+                continue
             finished.append((record, message, status))
         # Several chats ending between two polls: announce in the order they ended.
         finished.sort(key=lambda item: str(getattr(item[1], "updated_at", "") or ""))
@@ -868,7 +908,7 @@ class DelegationService:
             kind = "decision"
         else:
             record["status"] = FINISHED
-            record["summary"] = self._spoken_summary(record, content)
+            record["summary"] = self._spoken_summary(record, content, message.id)
             clients = marker_line(content, CLIENTS_MARKER)
             if record.get("kind") == "platform" and clients:
                 record["clients"] = [
@@ -894,21 +934,26 @@ class DelegationService:
         data["notices"].append(notice)
         return notice
 
-    def _spoken_summary(self, record: dict, content: str) -> str:
+    def _spoken_summary(self, record: dict, content: str, message_id: str | None = None) -> str:
         marked = marker_line(content, SPOKEN_MARKER)
         if marked:
             return spoken_excerpt(marked)
-        if self._quick_model is not None and content.strip():
-            try:
-                text = self._quick_model(
-                    SUMMARY_SYSTEM.format(project=record["project_name"]),
-                    content[-6000:],
-                    30.0,
-                )
-            except Exception:
-                text = None
-            if text and text.strip():
-                return spoken_excerpt(text.strip())
+        cached = self._summary_cache.get(message_id) if message_id else None
+        if cached:
+            return cached
+        return spoken_excerpt(content) or "Quedó listo."
+
+    def _model_summary(self, record: dict, content: str) -> str:
+        try:
+            text = self._quick_model(
+                SUMMARY_SYSTEM.format(project=record["project_name"]),
+                content[-6000:],
+                SUMMARY_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            text = None
+        if text and text.strip():
+            return spoken_excerpt(text.strip())
         return spoken_excerpt(content) or "Quedó listo."
 
     # -- avisos hablados --------------------------------------------------------
