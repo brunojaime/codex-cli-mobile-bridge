@@ -44,3 +44,21 @@ cuando Bruno termina de hablar.
 - Fin del turno → turno creado: 0,41 s (antes: subida del archivo + 0,35 s).
 - Turno creado → primeras palabras del agente: ~1,3 s; primera frase completa
   ~2 s (antes se esperaba la respuesta entera).
+
+## Equipo: voz o texto, escuchar o leer (1.0.0+202)
+
+La pantalla del modo voz pasa a ser «Equipo»: los mismos cuatro roles y las
+mismas sesiones, con dos botones arriba:
+
+- **Voz / Texto** (cómo habla Bruno). En Texto el micrófono queda apagado y
+  aparece una caja para escribir (`POST /voice/turn/text`); nombrar al rol al
+  principio lo elige igual que por voz.
+- **Escuchar / Leer** (cómo responde el equipo). En Leer no se sintetiza nada:
+  la respuesta se escribe en vivo y los avisos de trabajos se muestran y se
+  marcan vistos. Es la misma preferencia que los botones Escuchar/Leer de las
+  notificaciones. El Bridge recibe `output=read` y el agente puede responder un
+  poco más largo (`READ_RULES`).
+
+La charla escrita se ve siempre, en los cuatro modos. Se recuerda la última
+elección. Al conectarse un audio Bluetooth (el auto, o auriculares) la
+pantalla pasa sola a Voz + Escuchar.

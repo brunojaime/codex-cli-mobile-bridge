@@ -9,6 +9,25 @@ import 'reply_speech_player.dart' show sanitizeTextForSpeech;
 /// What the voice screen is doing right now.
 enum VoicePhase { starting, listening, sending, thinking, speaking, paused, error }
 
+/// How Bruno talks to the team: by voice or typing.
+enum VoiceInputMode { voice, text }
+
+/// How the team answers: read aloud or only written on screen.
+enum VoiceOutputMode { listen, read }
+
+/// One line of the written conversation shown on the screen.
+class VoiceLine {
+  VoiceLine({required this.speaker, required this.text, this.roleId, this.jobId});
+
+  /// «Vos» or the role name.
+  final String speaker;
+  final String? roleId;
+  final String? jobId;
+  String text;
+
+  bool get fromBruno => roleId == null;
+}
+
 /// Microphone access the controller needs: record to a file and report level.
 abstract class VoiceMicrophone {
   Future<bool> hasPermission();
@@ -51,7 +70,11 @@ class SilentVoiceCue implements VoiceCue {
 /// Server calls used by the voice mode.
 abstract class VoiceBackend {
   Future<List<VoiceRole>> roles();
-  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId});
+  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId, String? output});
+
+  /// A typed message: same roles, sessions and delegation as a spoken one.
+  Future<VoiceTurn> sendText(String text, {String? roleId, String? output}) =>
+      Future<VoiceTurn>.error(UnsupportedError('voice text turn'));
 
   /// Returns (status, response, latestActivity) for a job.
   Future<VoiceJobState> job(String jobId);
@@ -63,7 +86,7 @@ abstract class VoiceBackend {
   Future<String?> openStream() async => null;
   Future<String?> appendStream(String streamId, Uint8List pcm) async => null;
   Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
-          {String? roleId}) =>
+          {String? roleId, String? output}) =>
       Future<VoiceTurn>.error(UnsupportedError('voice stream'));
   Future<void> cancelStream(String streamId) async {}
 
@@ -193,6 +216,8 @@ class VoiceModeController extends ChangeNotifier {
     this.noticeEvery = const Duration(seconds: 5),
     this.announceNoticesOnStart = false,
     this.bargeIn = false,
+    this.inputMode = VoiceInputMode.voice,
+    this.outputMode = VoiceOutputMode.listen,
   })  : _backend = backend,
         _microphone = microphone,
         _speaker = speaker,
@@ -230,6 +255,16 @@ class VoiceModeController extends ChangeNotifier {
   String? statusText;
   double inputLevel = 0; // 0..1 for the orb animation
   bool muted = false;
+  VoiceInputMode inputMode;
+  VoiceOutputMode outputMode;
+
+  /// The written conversation (newest last), in every mode.
+  final List<VoiceLine> lines = <VoiceLine>[];
+  final Map<String, VoiceLine> _replyLines = <String, VoiceLine>{};
+
+  bool get reading => outputMode == VoiceOutputMode.read;
+  bool get typing => inputMode == VoiceInputMode.text;
+  String? get _output => reading ? 'read' : null;
 
   final List<_PendingReply> _pending = <_PendingReply>[];
   final List<_Utterance> _queue = <_Utterance>[];
@@ -285,6 +320,92 @@ class VoiceModeController extends ChangeNotifier {
     _notify();
   }
 
+  Future<void> setInputMode(VoiceInputMode mode) async {
+    if (mode == inputMode) return;
+    inputMode = mode;
+    if (mode == VoiceInputMode.text) {
+      await _stopListening(discard: true);
+      if (!_speaking) {
+        phase = _pending.isEmpty ? VoicePhase.paused : VoicePhase.thinking;
+        statusText = _pending.isEmpty ? 'Escribí tu mensaje' : _thinkingText();
+      }
+      _notify();
+    } else if (_speaking) {
+      await _startBargeListening();
+    } else {
+      await _listen();
+    }
+  }
+
+  Future<void> setOutputMode(VoiceOutputMode mode) async {
+    if (mode == outputMode) return;
+    outputMode = mode;
+    if (mode == VoiceOutputMode.read) {
+      // What was about to be said is already written: stop talking.
+      for (final u in _queue) {
+        final noticeId = u.noticeId;
+        if (noticeId != null) {
+          unawaited(_backend.ackNotice(noticeId).catchError((_) {}));
+        }
+      }
+      _queue.clear();
+      if (_speaking) {
+        _interrupted = true;
+        await _speaker.stop();
+      }
+    }
+    _notify();
+  }
+
+  /// Send a typed message to the team.
+  Future<void> sendText(String raw) async {
+    final text = raw.trim();
+    if (text.isEmpty || _disposed) return;
+    phase = VoicePhase.sending;
+    statusText = 'Mandando…';
+    _addLine(VoiceLine(speaker: 'Vos', text: text));
+    _notify();
+    try {
+      final turn = await _backend.sendText(text,
+          roleId: selectedRoleId, output: _output);
+      _accept(turn, echo: false);
+    } catch (_) {
+      statusText = 'No pude mandarlo, probá de nuevo';
+    }
+    await _listen();
+  }
+
+  void _addLine(VoiceLine line) {
+    lines.add(line);
+    if (lines.length > 80) lines.removeRange(0, lines.length - 80);
+  }
+
+  /// A turn was accepted by the Bridge: remember it and wait for the reply.
+  void _accept(VoiceTurn turn, {required bool echo}) {
+    lastHeard = turn.transcript;
+    activeRole = _roleFor(turn);
+    if (echo) _addLine(VoiceLine(speaker: 'Vos', text: turn.transcript));
+    _pending.add(_PendingReply(turn, DateTime.now()));
+    statusText = _thinkingText();
+  }
+
+  /// Keep the written reply of a job up to date (all the agent said so far).
+  void _writeReply(_PendingReply pending, VoiceRole role, String text) {
+    final clean = text.trim();
+    if (clean.isEmpty) return;
+    final jobId = pending.turn.jobId;
+    final line = _replyLines[jobId];
+    if (line == null) {
+      final created = VoiceLine(
+          speaker: role.name, text: clean, roleId: role.id, jobId: jobId);
+      _replyLines[jobId] = created;
+      _addLine(created);
+    } else {
+      line.text = clean;
+    }
+    if (reading) lastReply = clean;
+  }
+
   Future<void> toggleMute() async {
     muted = !muted;
     if (muted) {
@@ -312,6 +433,7 @@ class VoiceModeController extends ChangeNotifier {
       await _speaker.stop();
       return;
     }
+    if (typing) return;
     if (phase == VoicePhase.paused || phase == VoicePhase.error) {
       muted = false;
       await _listen();
@@ -330,6 +452,12 @@ class VoiceModeController extends ChangeNotifier {
     }
     if (_queue.isNotEmpty) {
       unawaited(_drainSpeech());
+      return;
+    }
+    if (typing) {
+      phase = _pending.isEmpty ? VoicePhase.paused : VoicePhase.thinking;
+      statusText = _pending.isEmpty ? 'Escribí tu mensaje' : _thinkingText();
+      _notify();
       return;
     }
     if (!_recording) {
@@ -417,7 +545,7 @@ class VoiceModeController extends ChangeNotifier {
 
   /// Open the microphone (fresh file) while the app is about to speak.
   Future<void> _startBargeListening() async {
-    if (!bargeIn || muted || _disposed || _speechDetected) return;
+    if (!bargeIn || muted || typing || _disposed || _speechDetected) return;
     if (_recording) {
       await _stopListening(discard: true);
     }
@@ -526,14 +654,14 @@ class VoiceModeController extends ChangeNotifier {
     if (id != null && !failed) {
       try {
         return await _backend.finishStream(id, _microphone.takePcm(),
-            roleId: selectedRoleId);
+            roleId: selectedRoleId, output: _output);
       } catch (_) {
         // Fall back to uploading the whole recording.
       }
     } else if (id != null) {
       unawaited(_backend.cancelStream(id).catchError((_) {}));
     }
-    return _backend.sendTurn(file, roleId: selectedRoleId);
+    return _backend.sendTurn(file, roleId: selectedRoleId, output: _output);
   }
 
   Future<void> _finishUtterance() async {
@@ -556,10 +684,7 @@ class VoiceModeController extends ChangeNotifier {
     try {
       final turn = await _submit(file);
       liveHeard = null;
-      lastHeard = turn.transcript;
-      activeRole = _roleFor(turn);
-      _pending.add(_PendingReply(turn, DateTime.now()));
-      statusText = _thinkingText();
+      _accept(turn, echo: true);
     } catch (_) {
       liveHeard = null;
       statusText = 'No te entendí, repetilo';
@@ -614,6 +739,8 @@ class VoiceModeController extends ChangeNotifier {
       final speaker = roles.firstWhere((r) => r.id == notice.roleId,
           orElse: () => roles.firstWhere((r) => r.isDefault,
               orElse: () => activeRole ?? roles.first));
+      _addLine(VoiceLine(
+          speaker: speaker.name, text: notice.speech.trim(), roleId: speaker.id));
       _queue.add(_Utterance(speaker, notice.speech.trim(),
           noticeId: notice.id));
       if (!_speaking && !_speechDetected) unawaited(_drainSpeech());
@@ -646,6 +773,7 @@ class VoiceModeController extends ChangeNotifier {
           continue;
         }
         if (state.spokenText != null) {
+          _writeReply(pending, role, state.spokenText!);
           _streamSentences(pending, role, state.spokenText!, flush: false);
         } else if (state.commentary.length > pending.commentaryHeard) {
           for (final text in state.commentary.skip(pending.commentaryHeard)) {
@@ -656,7 +784,8 @@ class VoiceModeController extends ChangeNotifier {
         if (state.activity != null && !_speaking) {
           statusText = '${pending.turn.roleName}: ${state.activity}';
         }
-        if (!pending.announcedLong &&
+        if (!reading &&
+            !pending.announcedLong &&
             pending.commentaryHeard == 0 &&
             pending.streamedSentences == 0 &&
             DateTime.now().difference(pending.sentAt) >= longTaskAfter) {
@@ -705,6 +834,7 @@ class VoiceModeController extends ChangeNotifier {
   }
 
   Future<List<int>?> _prefetch(String text, VoiceRole role) {
+    if (reading) return Future<List<int>?>.value(null);
     final chunks = splitIntoSpeechChunks(text);
     if (chunks.isEmpty) return Future<List<int>?>.value(null);
     return _backend
@@ -716,6 +846,14 @@ class VoiceModeController extends ChangeNotifier {
     final jobId = pending.turn.jobId;
     // The real answer is here: a pending «esto lleva un rato» only delays it.
     _queue.removeWhere((u) => u.isAck && u.jobId == jobId);
+    _writeReply(
+        pending,
+        role,
+        state.status != 'completed'
+            ? 'No pude terminarlo. ${state.error ?? ''}'
+            : (state.spokenText?.trim().isNotEmpty ?? false)
+                ? state.spokenText!
+                : (state.response ?? 'Listo.'));
     if (state.spokenText != null && state.status == 'completed') {
       _streamSentences(pending, role, state.spokenText!, flush: true);
       if (pending.streamedSentences == 0) {
@@ -745,6 +883,23 @@ class VoiceModeController extends ChangeNotifier {
   }
 
   Future<void> _drainSpeech() async {
+    if (reading) {
+      // Nothing is said aloud: mark it shown and keep the microphone as is.
+      while (_queue.isNotEmpty) {
+        final next = _queue.removeAt(0);
+        if (!next.isAck) lastReply = next.text;
+        final noticeId = next.noticeId;
+        if (noticeId != null) {
+          unawaited(_backend.ackNotice(noticeId).catchError((_) {}));
+        }
+      }
+      if (!_recording) {
+        await _listen();
+      } else {
+        _notify();
+      }
+      return;
+    }
     if (_speaking || _disposed || _speechDetected) return;
     await _stopListening(discard: true);
     while (_queue.isNotEmpty && !_disposed) {

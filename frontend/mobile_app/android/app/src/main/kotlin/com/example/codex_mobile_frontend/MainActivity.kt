@@ -38,8 +38,21 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(null)
                 }
+                "bluetoothAudioConnected" -> {
+                    result.success(bluetoothAudioConnected())
+                }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    /** A Bluetooth audio output (car or headset) is connected right now. */
+    private fun bluetoothAudioConnected(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
         }
     }
 

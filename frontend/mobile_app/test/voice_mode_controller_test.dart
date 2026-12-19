@@ -25,9 +25,19 @@ class FakeBackend implements VoiceBackend {
   @override
   Future<List<VoiceRole>> roles() async => _roles;
 
+  final List<String?> outputs = <String?>[];
+  final List<String> texts = <String>[];
+
   @override
-  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId}) async {
+  Future<VoiceTurn> sendText(String text, {String? roleId, String? output}) {
+    texts.add(text);
+    return sendTurn(XFile('unused'), roleId: roleId, output: output);
+  }
+
+  @override
+  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId, String? output}) async {
     sentRoles.add(roleId);
+    outputs.add(output);
     turns++;
     final id = 'job$turns';
     jobs[id] = const VoiceJobState(status: 'running', activity: 'Revisando Gestión');
@@ -84,11 +94,11 @@ class FakeBackend implements VoiceBackend {
 
   @override
   Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
-      {String? roleId}) async {
+      {String? roleId, String? output}) async {
     if (failFinish) throw Exception('lost');
     chunkSizes.add(pcm.length);
     finished.add(streamId);
-    return sendTurn(XFile('unused'), roleId: roleId);
+    return sendTurn(XFile('unused'), roleId: roleId, output: output);
   }
 
   @override
@@ -473,6 +483,8 @@ void main() {
     await tester.pumpWidget(MaterialApp(
       home: VoiceModeScreen(
         keepScreenOn: false,
+        inputModeStore: MemoryVoiceInputModeStore(),
+        bluetoothProbe: () async => false,
         controllerFactory: () => _controller(backend, FakeMic(), FakeSpeaker()),
       ),
     ));
@@ -489,26 +501,114 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
   });
 
-  testWidgets('voice screen switch changes how delegated notices open', (tester) async {
-    final preference = MemoryDelegatedNoticePreference();
+  testWidgets('voice screen toggles talk/type and listen/read, remembered', (tester) async {
+    final preference = MemoryDelegatedNoticePreference(DelegatedNoticeMode.voice);
+    final inputStore = MemoryVoiceInputModeStore();
+    final backend = FakeBackend();
     await tester.pumpWidget(MaterialApp(
       home: VoiceModeScreen(
         keepScreenOn: false,
         noticePreference: preference,
+        inputModeStore: inputStore,
+        bluetoothProbe: () async => false,
+        controllerFactory: () => _controller(backend, FakeMic(), FakeSpeaker()),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('voice-text-input')), findsNothing);
+    await tester.tap(find.text('Texto'));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(inputStore.mode, VoiceInputMode.text);
+    expect(find.byKey(const ValueKey('voice-text-input')), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-mode-mute')), findsNothing);
+    await tester.tap(find.text('Leer'));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(preference.mode, DelegatedNoticeMode.text);
+
+    await tester.enterText(find.byKey(const ValueKey('voice-text-input')), 'Tesorero, cuánto nos deben');
+    await tester.tap(find.byKey(const ValueKey('voice-text-send')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(backend.texts, <String>['Tesorero, cuánto nos deben']);
+    expect(backend.outputs.last, 'read');
+    expect(find.text('Tesorero, cuánto nos deben'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  testWidgets('connecting the car Bluetooth switches to voice and listen', (tester) async {
+    final preference = MemoryDelegatedNoticePreference(DelegatedNoticeMode.text);
+    final inputStore = MemoryVoiceInputModeStore(VoiceInputMode.text);
+    var car = false;
+    await tester.pumpWidget(MaterialApp(
+      home: VoiceModeScreen(
+        keepScreenOn: false,
+        noticePreference: preference,
+        inputModeStore: inputStore,
+        bluetoothProbe: () async => car,
+        bluetoothEvery: const Duration(milliseconds: 40),
         controllerFactory: () => _controller(FakeBackend(), FakeMic(), FakeSpeaker()),
       ),
     ));
     await tester.pump(const Duration(milliseconds: 50));
-    expect(find.text('Avisos de trabajos: leerlos en el chat'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('voice-notice-mode-switch')));
-    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('voice-text-input')), findsOneWidget);
+    car = true;
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(inputStore.mode, VoiceInputMode.voice);
     expect(preference.mode, DelegatedNoticeMode.voice);
-    expect(find.text('Avisos de trabajos: escucharlos'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('voice-notice-mode-switch')));
-    await tester.pump(const Duration(milliseconds: 50));
-    expect(preference.mode, DelegatedNoticeMode.text);
+    expect(find.byKey(const ValueKey('voice-mode-mute')), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  test('typing: no microphone, and the reply is written without speaking in read mode', () async {
+    final backend = FakeBackend();
+    final mic = FakeMic();
+    final controller = _controller(backend, mic, FakeSpeaker());
+    await controller.setInputMode(VoiceInputMode.text);
+    await controller.setOutputMode(VoiceOutputMode.read);
+    await controller.start();
+    expect(mic.starts, 0);
+    await controller.sendText('Tesorero, cuánto nos deben');
+    expect(backend.outputs.last, 'read');
+    expect(controller.lines.single.text, 'Tesorero, cuánto nos deben');
+    backend.jobs['job1'] = const VoiceJobState(
+        status: 'running', spokenText: 'Nos deben dos facturas. A Las');
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(controller.lines.last.text, 'Nos deben dos facturas. A Las');
+    backend.jobs['job1'] = const VoiceJobState(
+        status: 'completed', spokenText: 'Nos deben dos facturas. A Las Brasas, la de noviembre.');
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(controller.lines.length, 2);
+    expect(controller.lines.last.speaker, 'Tesorero');
+    expect(controller.lines.last.text, 'Nos deben dos facturas. A Las Brasas, la de noviembre.');
+    expect(backend.spoken, isEmpty, reason: 'read mode never synthesizes');
+    expect(mic.starts, 0);
+    controller.dispose();
+  });
+
+  test('switching to read stops talking and marks queued notices as seen', () async {
+    final backend = FakeBackend()
+      ..notices.add(const VoiceNotice(id: 'n1', kind: 'finished', speech: 'Terminó lo de PATSA. Falta que lo pruebes.'));
+    final speaker = SlowSpeaker();
+    final controller = VoiceModeController(
+      backend: backend,
+      microphone: FakeMic(),
+      speaker: speaker,
+      announceNoticesOnStart: true,
+      vad: const VoiceVadSettings(tick: Duration(milliseconds: 10), idleRestart: Duration(seconds: 30)),
+      pollInterval: const Duration(seconds: 10),
+      noticeEvery: const Duration(seconds: 10),
+    );
+    unawaited(controller.start());
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(controller.phase, VoicePhase.speaking);
+    await controller.setOutputMode(VoiceOutputMode.read);
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(speaker.stops, greaterThan(0));
+    expect(controller.lines.single.text, contains('Terminó lo de PATSA'));
+    expect(backend.acked, <String>['n1']);
+    controller.dispose();
   });
 
   test('talking over a reply cuts it and what Bruno says becomes the next turn', () async {

@@ -8207,6 +8207,7 @@ async def list_voice_roles(
 async def post_voice_turn(
     audio: UploadFile = File(...),
     role_id: str | None = Form(default=None),
+    output: str | None = Form(default=None),
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     service = _voice_mode_service(container)
@@ -8221,6 +8222,7 @@ async def post_voice_turn(
             filename=audio.filename or temp_path.name,
             content_type=audio.content_type,
             forced_role_id=role_id,
+            output=output,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -8290,6 +8292,7 @@ async def finish_voice_stream(
     stream_id: str,
     request: Request,
     role_id: str | None = None,
+    output: str | None = None,
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     voice = _voice_mode_service(container)
@@ -8298,7 +8301,7 @@ async def finish_voice_stream(
     try:
         transcript = await run_in_threadpool(service.finish, stream_id, body)
         turn = await run_in_threadpool(
-            voice.submit_text, transcript, forced_role_id=role_id
+            voice.submit_text, transcript, forced_role_id=role_id, output=output
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Voice stream not found.") from exc
@@ -8340,7 +8343,10 @@ async def post_voice_turn_text(
     service = _voice_mode_service(container)
     try:
         turn = await run_in_threadpool(
-            service.submit_text, payload.text, forced_role_id=payload.role_id
+            service.submit_text,
+            payload.text,
+            forced_role_id=payload.role_id,
+            output=payload.output,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
