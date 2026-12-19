@@ -2595,12 +2595,14 @@ class ApiClient {
   }
 
   Future<VoiceTurn> finishVoiceStream(String streamId, Uint8List pcm,
-      {String? roleId}) async {
+      {String? roleId, String? output}) async {
+    final query = <String, String>{
+      if (roleId != null) 'role_id': roleId,
+      if (output != null) 'output': output,
+    };
     final uri = Uri.parse(
             '$baseUrl/voice/stream/${Uri.encodeComponent(streamId)}/finish')
-        .replace(
-            queryParameters:
-                roleId == null ? null : <String, String>{'role_id': roleId});
+        .replace(queryParameters: query.isEmpty ? null : query);
     final response = await _client.post(
       uri,
       headers: const <String, String>{'Content-Type': 'application/octet-stream'},
@@ -2617,13 +2619,34 @@ class ApiClient {
         Uri.parse('$baseUrl/voice/stream/${Uri.encodeComponent(streamId)}'));
   }
 
-  Future<VoiceTurn> sendVoiceTurn(XFile audioFile, {String? roleId}) async {
+  Future<VoiceTurn> sendVoiceTextTurn(String text,
+      {String? roleId, String? output}) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/voice/turn/text'),
+      headers: const <String, String>{'Content-Type': 'application/json'},
+      body: jsonEncode(<String, String>{
+        'text': text,
+        if (roleId != null) 'role_id': roleId,
+        if (output != null) 'output': output,
+      }),
+    );
+    if (response.statusCode != 202) {
+      throw VoiceTurnException(response.statusCode, response.body);
+    }
+    return VoiceTurn.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<VoiceTurn> sendVoiceTurn(XFile audioFile,
+      {String? roleId, String? output}) async {
     final request = http.MultipartRequest(
       'POST',
       Uri.parse('$baseUrl/voice/turn'),
     );
     if (roleId != null) {
       request.fields['role_id'] = roleId;
+    }
+    if (output != null) {
+      request.fields['output'] = output;
     }
     request.files.add(await _multipartFileFromXFile('audio', audioFile));
     final streamedResponse = await _client.send(request);

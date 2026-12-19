@@ -29,4 +29,12 @@ class AndroidAudioFocusController {
     }
     await _channel.invokeMethod<void>('setKeepScreenOn', enabled);
   }
+
+  /// A Bluetooth audio output (the car, a headset) is connected.
+  static Future<bool> bluetoothAudioConnected() async {
+    if (!_isAndroidMobile) {
+      return false;
+    }
+    return await _channel.invokeMethod<bool>('bluetoothAudioConnected') ?? false;
+  }
 }

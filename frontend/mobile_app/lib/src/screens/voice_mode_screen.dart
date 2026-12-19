@@ -4,24 +4,80 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/voice_mode.dart';
 import '../services/android_audio_focus_controller.dart';
 import '../services/delegated_notice_preference.dart';
 import '../services/voice_mode_controller.dart';
 
-/// Modo voz: pantalla única, sin elegir chats. Hablás, responde el rol.
+/// Remembers whether Bruno last talked or typed to the team.
+abstract class VoiceInputModeStore {
+  Future<VoiceInputMode> read();
+  Future<void> write(VoiceInputMode mode);
+}
+
+class SharedPrefsVoiceInputModeStore implements VoiceInputModeStore {
+  const SharedPrefsVoiceInputModeStore();
+  static const _key = 'voice_team_input_mode_v1';
+
+  @override
+  Future<VoiceInputMode> read() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(_key) == 'text'
+          ? VoiceInputMode.text
+          : VoiceInputMode.voice;
+    } catch (_) {
+      return VoiceInputMode.voice;
+    }
+  }
+
+  @override
+  Future<void> write(VoiceInputMode mode) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_key, mode == VoiceInputMode.text ? 'text' : 'voice');
+    } catch (_) {}
+  }
+}
+
+class MemoryVoiceInputModeStore implements VoiceInputModeStore {
+  MemoryVoiceInputModeStore([this.mode = VoiceInputMode.voice]);
+  VoiceInputMode mode;
+  @override
+  Future<VoiceInputMode> read() async => mode;
+  @override
+  Future<void> write(VoiceInputMode value) async => mode = value;
+}
+
+/// Equipo: una sola pantalla para hablar o escribir con todos los roles y
+/// escuchar o leer lo que responden. Sin elegir chats: responde el rol.
 class VoiceModeScreen extends StatefulWidget {
   const VoiceModeScreen({
     super.key,
     required this.controllerFactory,
     this.keepScreenOn = true,
     this.noticePreference,
+    this.inputModeStore = const SharedPrefsVoiceInputModeStore(),
+    this.bluetoothProbe = AndroidAudioFocusController.bluetoothAudioConnected,
+    this.bluetoothEvery = const Duration(seconds: 4),
+    this.forceListen = false,
   });
 
   final VoiceModeController Function() controllerFactory;
   final bool keepScreenOn;
 
-  /// How notices about delegated work open (voice or written chat).
+  /// «Escuchar» / «Leer»: also how notices about delegated work open.
   final DelegatedNoticePreference? noticePreference;
+  final VoiceInputModeStore inputModeStore;
+
+  /// When the car (any Bluetooth audio) connects: voice and listen.
+  final Future<bool> Function() bluetoothProbe;
+  final Duration bluetoothEvery;
+
+  /// Opened from «Escuchar» on a notification.
+  final bool forceListen;
 
   @override
   State<VoiceModeScreen> createState() => _VoiceModeScreenState();
@@ -31,17 +87,13 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     with SingleTickerProviderStateMixin {
   late final VoiceModeController _controller;
   late final AnimationController _pulse;
-  DelegatedNoticeMode? _noticeMode;
+  final TextEditingController _text = TextEditingController();
+  Timer? _bluetoothTimer;
+  bool _bluetooth = false;
 
   @override
   void initState() {
     super.initState();
-    final preference = widget.noticePreference;
-    if (preference != null) {
-      unawaited(preference.read().then((mode) {
-        if (mounted) setState(() => _noticeMode = mode);
-      }));
-    }
     _controller = widget.controllerFactory();
     _pulse = AnimationController(
       vsync: this,
@@ -50,14 +102,56 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     if (widget.keepScreenOn) {
       unawaited(AndroidAudioFocusController.setKeepScreenOn(true).catchError((_) {}));
     }
-    unawaited(_controller.start());
+    unawaited(_open());
+  }
+
+  Future<void> _open() async {
+    try {
+      final input = await widget.inputModeStore.read();
+      await _controller.setInputMode(input);
+      final notice = await widget.noticePreference?.read();
+      if (notice != null && !widget.forceListen) {
+        await _controller.setOutputMode(notice == DelegatedNoticeMode.voice
+            ? VoiceOutputMode.listen
+            : VoiceOutputMode.read);
+      }
+      _bluetooth = await widget.bluetoothProbe().catchError((_) => false);
+      if (_bluetooth) await _carMode();
+    } catch (_) {}
+    if (!mounted) return;
+    await _controller.start();
+    _bluetoothTimer = Timer.periodic(widget.bluetoothEvery, (_) async {
+      final now = await widget.bluetoothProbe().catchError((_) => false);
+      if (now && !_bluetooth && mounted) await _carMode();
+      _bluetooth = now;
+    });
+  }
+
+  /// In the car: talk and listen, without touching the screen.
+  Future<void> _carMode() async {
+    await _setInput(VoiceInputMode.voice);
+    await _setOutput(VoiceOutputMode.listen);
+  }
+
+  Future<void> _setInput(VoiceInputMode mode) async {
+    await _controller.setInputMode(mode);
+    unawaited(widget.inputModeStore.write(mode));
+  }
+
+  Future<void> _setOutput(VoiceOutputMode mode) async {
+    await _controller.setOutputMode(mode);
+    unawaited(widget.noticePreference?.write(mode == VoiceOutputMode.listen
+        ? DelegatedNoticeMode.voice
+        : DelegatedNoticeMode.text));
   }
 
   @override
   void dispose() {
+    _bluetoothTimer?.cancel();
     if (widget.keepScreenOn) {
       unawaited(AndroidAudioFocusController.setKeepScreenOn(false).catchError((_) {}));
     }
+    _text.dispose();
     _pulse.dispose();
     _controller.dispose();
     super.dispose();
@@ -76,10 +170,18 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
       case VoicePhase.speaking:
         return 'Hablando';
       case VoicePhase.paused:
+        if (c.typing) return c.statusText ?? 'Escribí tu mensaje';
         return '${c.statusText ?? 'Micrófono apagado'} · tocá para seguir';
       case VoicePhase.error:
         return c.statusText ?? 'Algo falló · tocá para reintentar';
     }
+  }
+
+  void _send() {
+    final text = _text.text;
+    if (text.trim().isEmpty) return;
+    _text.clear();
+    unawaited(_controller.sendText(text));
   }
 
   @override
@@ -88,6 +190,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
       value: SystemUiOverlayStyle.light,
       child: Scaffold(
         backgroundColor: const Color(0xFF0B0F1A),
+        resizeToAvoidBottomInset: true,
         body: AnimatedBuilder(
           animation: Listenable.merge(<Listenable>[_controller, _pulse]),
           builder: (context, _) {
@@ -96,65 +199,75 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
             final color = role?.color ?? const Color(0xFF4F8DFD);
             return SafeArea(
               child: Semantics(
-                label: 'Modo voz',
-                child: GestureDetector(
-                  key: const ValueKey('voice-mode-tap-area'),
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => unawaited(c.tap()),
-                  child: Column(
-                    children: <Widget>[
-                      const SizedBox(height: 12),
-                      _RoleChips(controller: c),
-                      if (_noticeMode != null)
-                        _NoticeModeSwitch(
-                          mode: _noticeMode!,
-                          onChanged: (mode) {
-                            setState(() => _noticeMode = mode);
-                            unawaited(widget.noticePreference?.write(mode));
-                          },
-                        ),
-                      const Spacer(),
-                      Text(
-                        role?.name ?? '',
-                        key: const ValueKey('voice-mode-role-name'),
-                        style: TextStyle(
-                          color: color,
-                          fontSize: 30,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.5,
-                        ),
+                label: 'Equipo',
+                child: Column(
+                  children: <Widget>[
+                    const SizedBox(height: 12),
+                    _RoleChips(controller: c),
+                    _ModeToggles(
+                      input: c.inputMode,
+                      output: c.outputMode,
+                      onInput: (m) => unawaited(_setInput(m)),
+                      onOutput: (m) => unawaited(_setOutput(m)),
+                    ),
+                    GestureDetector(
+                      key: const ValueKey('voice-mode-tap-area'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => unawaited(c.tap()),
+                      child: Column(
+                        children: <Widget>[
+                          const SizedBox(height: 8),
+                          Text(
+                            role?.name ?? '',
+                            key: const ValueKey('voice-mode-role-name'),
+                            style: TextStyle(
+                              color: color,
+                              fontSize: c.typing ? 20 : 26,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.5,
+                            ),
+                          ),
+                          if (!c.typing) ...<Widget>[
+                            const SizedBox(height: 18),
+                            _Orb(
+                              color: color,
+                              phase: c.phase,
+                              level: c.inputLevel,
+                              t: _pulse.value,
+                              size: 130,
+                            ),
+                            const SizedBox(height: 18),
+                          ] else
+                            const SizedBox(height: 6),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 32),
+                            child: Text(
+                              _phaseLabel(c),
+                              key: const ValueKey('voice-mode-status'),
+                              textAlign: TextAlign.center,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white70, fontSize: 16),
+                            ),
+                          ),
+                          if (c.liveHeard != null)
+                            _Caption(
+                              key: const ValueKey('voice-mode-heard'),
+                              label: 'Vos',
+                              text: c.liveHeard!,
+                            ),
+                        ],
                       ),
-                      const SizedBox(height: 28),
-                      _Orb(
-                        color: color,
-                        phase: c.phase,
-                        level: c.inputLevel,
-                        t: _pulse.value,
-                      ),
-                      const SizedBox(height: 28),
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(child: _Conversation(lines: c.lines, roles: c.roles)),
+                    if (c.typing)
+                      _Composer(controller: _text, onSend: _send,
+                          onClose: () => Navigator.of(context).maybePop())
+                    else
                       Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 32),
-                        child: Text(
-                          _phaseLabel(c),
-                          key: const ValueKey('voice-mode-status'),
-                          textAlign: TextAlign.center,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(color: Colors.white70, fontSize: 17),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      if ((c.liveHeard ?? c.lastHeard) != null)
-                        _Caption(
-                          key: const ValueKey('voice-mode-heard'),
-                          label: 'Vos',
-                          text: c.liveHeard ?? c.lastHeard!,
-                        ),
-                      if (c.lastReply != null)
-                        _Caption(label: role?.name ?? '', text: c.lastReply!),
-                      const Spacer(),
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 24),
+                        padding: const EdgeInsets.only(bottom: 16, top: 8),
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                           children: <Widget>[
@@ -173,8 +286,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                           ],
                         ),
                       ),
-                    ],
-                  ),
+                  ],
                 ),
               ),
             );
@@ -185,43 +297,165 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
   }
 }
 
-/// «Avisos en voz»: the same preference «Escuchar» / «Leer» set from a
-/// notification. On: a tapped notice opens here and is said aloud; off: it
-/// opens the written chat.
-class _NoticeModeSwitch extends StatelessWidget {
-  const _NoticeModeSwitch({required this.mode, required this.onChanged});
+/// «Voz / Texto» for how Bruno talks, «Escuchar / Leer» for the answers.
+class _ModeToggles extends StatelessWidget {
+  const _ModeToggles({
+    required this.input,
+    required this.output,
+    required this.onInput,
+    required this.onOutput,
+  });
 
-  final DelegatedNoticeMode mode;
-  final ValueChanged<DelegatedNoticeMode> onChanged;
+  final VoiceInputMode input;
+  final VoiceOutputMode output;
+  final ValueChanged<VoiceInputMode> onInput;
+  final ValueChanged<VoiceOutputMode> onOutput;
 
   @override
   Widget build(BuildContext context) {
-    final voice = mode == DelegatedNoticeMode.voice;
+    final style = ButtonStyle(
+      foregroundColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected) ? Colors.white : Colors.white60),
+      backgroundColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected) ? Colors.white24 : Colors.transparent),
+      side: const WidgetStatePropertyAll(BorderSide(color: Colors.white24)),
+      visualDensity: VisualDensity.compact,
+    );
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 8, 16, 0),
-      child: MergeSemantics(
-        child: Row(
-          children: <Widget>[
-            Icon(voice ? Icons.record_voice_over : Icons.chat_bubble_outline,
-                color: Colors.white60, size: 20),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                voice
-                    ? 'Avisos de trabajos: escucharlos'
-                    : 'Avisos de trabajos: leerlos en el chat',
-                key: const ValueKey('voice-notice-mode-label'),
-                style: const TextStyle(color: Colors.white70, fontSize: 14),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 12,
+        runSpacing: 8,
+        children: <Widget>[
+          SegmentedButton<VoiceInputMode>(
+            key: const ValueKey('voice-input-mode'),
+            style: style,
+            showSelectedIcon: false,
+            segments: const <ButtonSegment<VoiceInputMode>>[
+              ButtonSegment(value: VoiceInputMode.voice,
+                  icon: Icon(Icons.mic), label: Text('Voz')),
+              ButtonSegment(value: VoiceInputMode.text,
+                  icon: Icon(Icons.keyboard), label: Text('Texto')),
+            ],
+            selected: <VoiceInputMode>{input},
+            onSelectionChanged: (s) => onInput(s.first),
+          ),
+          SegmentedButton<VoiceOutputMode>(
+            key: const ValueKey('voice-output-mode'),
+            style: style,
+            showSelectedIcon: false,
+            segments: const <ButtonSegment<VoiceOutputMode>>[
+              ButtonSegment(value: VoiceOutputMode.listen,
+                  icon: Icon(Icons.volume_up), label: Text('Escuchar')),
+              ButtonSegment(value: VoiceOutputMode.read,
+                  icon: Icon(Icons.chrome_reader_mode), label: Text('Leer')),
+            ],
+            selected: <VoiceOutputMode>{output},
+            onSelectionChanged: (s) => onOutput(s.first),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The written conversation, newest at the bottom.
+class _Conversation extends StatelessWidget {
+  const _Conversation({required this.lines, required this.roles});
+
+  final List<VoiceLine> lines;
+  final List<VoiceRole> roles;
+
+  @override
+  Widget build(BuildContext context) {
+    if (lines.isEmpty) return const SizedBox.shrink();
+    final items = lines.reversed.toList();
+    return ListView.builder(
+      key: const ValueKey('voice-conversation'),
+      reverse: true,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      itemCount: items.length,
+      itemBuilder: (context, i) {
+        final line = items[i];
+        final role = roles.where((r) => r.id == line.roleId).firstOrNull;
+        final mine = line.fromBruno;
+        final accent = role?.color ?? const Color(0xFF4F8DFD);
+        return Align(
+          alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+          child: Container(
+            margin: const EdgeInsets.symmetric(vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            constraints: BoxConstraints(
+                maxWidth: MediaQuery.sizeOf(context).width * 0.82),
+            decoration: BoxDecoration(
+              color: mine ? Colors.white12 : accent.withValues(alpha: 0.16),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                if (!mine)
+                  Text(line.speaker,
+                      style: TextStyle(
+                          color: accent, fontSize: 12, fontWeight: FontWeight.w700)),
+                SelectableText(line.text,
+                    style: const TextStyle(color: Colors.white, fontSize: 15)),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _Composer extends StatelessWidget {
+  const _Composer({required this.controller, required this.onSend, required this.onClose});
+
+  final TextEditingController controller;
+  final VoidCallback onSend;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 6, 8, 10),
+      child: Row(
+        children: <Widget>[
+          IconButton(
+            key: const ValueKey('voice-mode-close'),
+            onPressed: onClose,
+            icon: const Icon(Icons.close, color: Colors.white70, semanticLabel: 'Salir'),
+          ),
+          Expanded(
+            child: TextField(
+              key: const ValueKey('voice-text-input'),
+              controller: controller,
+              minLines: 1,
+              maxLines: 5,
+              textInputAction: TextInputAction.send,
+              onSubmitted: (_) => onSend(),
+              style: const TextStyle(color: Colors.white),
+              decoration: InputDecoration(
+                hintText: 'Escribile al equipo (nombrá a quién, si querés)',
+                hintStyle: const TextStyle(color: Colors.white38),
+                filled: true,
+                fillColor: Colors.white10,
+                border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(22),
+                    borderSide: BorderSide.none),
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
               ),
             ),
-            Switch(
-              key: const ValueKey('voice-notice-mode-switch'),
-              value: voice,
-              onChanged: (on) => onChanged(
-                  on ? DelegatedNoticeMode.voice : DelegatedNoticeMode.text),
-            ),
-          ],
-        ),
+          ),
+          IconButton(
+            key: const ValueKey('voice-text-send'),
+            onPressed: onSend,
+            icon: const Icon(Icons.send, color: Colors.white, semanticLabel: 'Mandar'),
+          ),
+        ],
       ),
     );
   }
@@ -268,12 +502,14 @@ class _Orb extends StatelessWidget {
     required this.phase,
     required this.level,
     required this.t,
+    this.size = 190,
   });
 
   final Color color;
   final VoicePhase phase;
   final double level;
   final double t;
+  final double size;
 
   @override
   Widget build(BuildContext context) {
@@ -294,8 +530,8 @@ class _Orb extends StatelessWidget {
     return Transform.scale(
       scale: scale,
       child: Container(
-        width: 190,
-        height: 190,
+        width: size,
+        height: size,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
           gradient: RadialGradient(

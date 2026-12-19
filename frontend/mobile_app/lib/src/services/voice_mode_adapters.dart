@@ -25,8 +25,12 @@ class ApiVoiceBackend implements VoiceBackend {
   Future<List<VoiceRole>> roles() => _api.listVoiceRoles();
 
   @override
-  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId}) =>
-      _api.sendVoiceTurn(audio, roleId: roleId);
+  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId, String? output}) =>
+      _api.sendVoiceTurn(audio, roleId: roleId, output: output);
+
+  @override
+  Future<VoiceTurn> sendText(String text, {String? roleId, String? output}) =>
+      _api.sendVoiceTextTurn(text, roleId: roleId, output: output);
 
   @override
   Future<VoiceJobState> job(String jobId) async {
@@ -52,8 +56,8 @@ class ApiVoiceBackend implements VoiceBackend {
 
   @override
   Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
-          {String? roleId}) =>
-      _api.finishVoiceStream(streamId, pcm, roleId: roleId);
+          {String? roleId, String? output}) =>
+      _api.finishVoiceStream(streamId, pcm, roleId: roleId, output: output);
 
   @override
   Future<void> cancelStream(String streamId) => _api.cancelVoiceStream(streamId);

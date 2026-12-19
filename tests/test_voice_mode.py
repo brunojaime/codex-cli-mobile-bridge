@@ -395,3 +395,14 @@ def test_default_role_workspaces_use_nienfos_repos(tmp_path: Path) -> None:
         voice_mode_role_workspaces={"tesorero": "/x"},
     )
     assert _voice_mode_role_workspaces(explicit) == {"tesorero": "/x"}
+
+
+def test_read_output_uses_screen_rules(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 19, 10, tzinfo=timezone.utc)]
+    service, messages = _service(tmp_path, clock)
+    service.submit_text("Tesorero, cuánto nos deben", output="read")
+    assert "lee tu respuesta en pantalla" in messages.submitted[-1]["exec"]
+    assert "se va a escuchar en voz alta" not in messages.submitted[-1]["exec"]
+    clock[0] += timedelta(minutes=1)
+    service.submit_text("y A Las Brasas")
+    assert "se va a escuchar en voz alta" in messages.submitted[-1]["exec"]

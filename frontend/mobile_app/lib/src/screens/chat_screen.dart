@@ -896,7 +896,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         actions: <Widget>[
           IconButton(
             key: const ValueKey('open-voice-mode'),
-            tooltip: 'Modo voz',
+            tooltip: 'Equipo (voz o texto)',
             onPressed: () => unawaited(_openVoiceMode()),
             icon: const Icon(Icons.graphic_eq),
           ),
@@ -5642,6 +5642,7 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
       await Navigator.of(context).push<void>(MaterialPageRoute(
         fullscreenDialog: true,
         builder: (_) => VoiceModeScreen(
+          forceListen: announceNotices,
           noticePreference: _delegatedNavigation?.noticePreference ??
               const SharedPrefsDelegatedNoticePreference(),
           controllerFactory: () => VoiceModeController(
