@@ -472,6 +472,18 @@ def _build_audio_transcriber(settings: Settings) -> AudioTranscriber:
             default_language=settings.audio_transcription_language,
         )
 
+    if settings.audio_transcription_backend == "mlx_whisper":
+        from backend.app.infrastructure.transcription.mlx_whisper_transcriber import (
+            MlxWhisperAudioTranscriber,
+        )
+
+        return MlxWhisperAudioTranscriber(
+            mlx_model=settings.audio_transcription_mlx_model,
+            model=settings.audio_transcription_local_model,
+            device=settings.audio_transcription_local_device,
+            compute_type=settings.audio_transcription_local_compute_type,
+        )
+
     if settings.audio_transcription_backend == "faster_whisper":
         return FasterWhisperAudioTranscriber(
             model=settings.audio_transcription_local_model,
