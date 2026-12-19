@@ -65,6 +65,18 @@ GENERIC_TOKENS = {
     "de", "la", "el", "los", "las", "y", "mi", "dev", "qa", "prod",
 }
 PLATFORM_KEYWORDS = {"sdk", "plataforma", "paquete", "paquetes", "fabrica"}
+# Nombres de proyecto que también son palabras comunes del castellano hablado:
+# «o sea», «que sea», «ya sea» no nombran a SEA. Sólo cuentan con una palabra
+# que lo ancle («a SEA», «en SEA», «el proyecto SEA»…) o escritos en mayúsculas.
+COMMON_WORD_KEYS = {"sea"}
+NAME_ANCHORS = {
+    "a", "al", "en", "de", "del", "con", "para", "proyecto", "app", "chat",
+    "pasale", "pasaselo", "pasalo", "mandale", "mandaselo", "mandalo", "decile",
+}
+_REDIRECT = re.compile(
+    r"\bno (se lo |lo |la |se la |le )?(mandes|mandaras|pases|pasaras|des|era|es|va|iba)\b"
+    r"|\bno era para\b|\bte equivocaste\b|\bentendiste mal\b"
+)
 
 DEFAULT_ROLE = "encargado"
 ROLE_NAMES = {
@@ -298,17 +310,45 @@ class ProjectDirectory:
                 return project
         return self.match(name)
 
+    @staticmethod
+    def _named(text: str, tokens: list[str], key: tuple[str, ...], i: int) -> bool:
+        """«o sea» is not SEA: common words need an anchor or capitals."""
+        if len(key) != 1 or key[0] not in COMMON_WORD_KEYS:
+            return True
+        if re.search(rf"\b{re.escape(key[0].upper())}\b", text or ""):
+            return True
+        return i > 0 and tokens[i - 1] in NAME_ANCHORS
+
+    def _hits(self, text: str) -> list[tuple[int, Project]]:
+        tokens = words(text)
+        hits: list[tuple[int, Project]] = []
+        for key, project in self._keys:
+            size = len(key)
+            for i in range(len(tokens) - size + 1):
+                if tuple(tokens[i:i + size]) == key and self._named(text, tokens, key, i):
+                    hits.append((i, project))
+        return hits
+
+    def match_all(self, text: str) -> list[Project]:
+        """Every project named, in the order they were said."""
+        out: list[Project] = []
+        for _, project in sorted(self._hits(text), key=lambda h: h[0]):
+            if project not in out:
+                out.append(project)
+        return out
+
     def match(self, text: str) -> Project | None:
         tokens = words(text)
         if not tokens:
             return None
-        for key, project in self._keys:
-            size = len(key)
-            for i in range(len(tokens) - size + 1):
-                if tuple(tokens[i:i + size]) == key:
-                    return project
+        hits = self._hits(text)
+        if hits:
+            return hits[0][1]  # keys are sorted longest first
         # Whisper variants: «Patza», «Pehuén»… only for long single words.
-        singles = {key[0]: project for key, project in self._keys if len(key) == 1 and len(key[0]) >= 5}
+        singles = {
+            key[0]: project for key, project in self._keys
+            if len(key) == 1 and len(key[0]) >= 5 and key[0] not in COMMON_WORD_KEYS
+        }
         for token in tokens:
             if len(token) < 5:
                 continue
@@ -662,10 +702,11 @@ class DelegationService:
                 "aviso y vemos a qué clientes pasarlo."
             )
         else:
+            gist = short_request(" ".join(request.split()), 70).rstrip(".…")
             speech = (
-                f"Listo, abrí un chat nuevo en {project.display}. Te aviso cuando termine."
+                f"Listo, abrí un chat nuevo en {project.display} con esto: {gist}. Te aviso cuando termine."
                 if fresh
-                else f"Listo, se lo pasé al chat de {project.display}. Te aviso cuando termine."
+                else f"Listo, se lo pasé al chat de {project.display} con esto: {gist}. Te aviso cuando termine."
             )
         return LocalReply("delegated", speech, session.id, record["id"])
 
@@ -993,6 +1034,12 @@ class DelegationService:
             data.pop("clarify", None)
             data["_dirty"] = True
 
+        # 0b. «No se lo mandes a SEA, mandáselo a LEIF»: el pedido completo va al bueno.
+        if is_encargado:
+            redirected = self._redirect(data, directory, text)
+            if redirected is not None:
+                return redirected
+
         # 1. «¿Qué quedó pendiente?» — resumen de todos los trabajos, sin despertar chats.
         if project is None and not platform and is_overview_question(text):
             return LocalReply("overview", self._overview(data))
@@ -1082,6 +1129,51 @@ class DelegationService:
         if project is not None and len(words(text)) >= 3:
             return self._delegate_locked(data, directory, project, text)
         return None
+
+    def _redirect(
+        self, data: dict, directory: ProjectDirectory, text: str
+    ) -> LocalReply | None:
+        """Bruno corrige a dónde fue el último pedido: lo reenvía entero."""
+        if not _REDIRECT.search(" ".join(words(text))):
+            return None
+        named = directory.match_all(text)
+        if len(named) < 2:
+            return None
+        now = self._now()
+        recent = [
+            d for d in data["delegations"]
+            if (d.get("role") or DEFAULT_ROLE) == DEFAULT_ROLE
+            and now - (_parse(d.get("created_at") or d["updated_at"]) or now) <= FOCUS_WINDOW
+        ]
+        if not recent:
+            return None
+        wrong = recent[-1]
+        if wrong["workspace_path"] not in {p.path for p in named}:
+            return None
+        target = next((p for p in named if p.path != wrong["workspace_path"]), None)
+        if target is None or directory.is_platform(target):
+            return None
+        if wrong["status"] == WORKING and wrong.get("last_job_id"):
+            job = self._messages.get_job(wrong["last_job_id"])
+            if job is not None and _status(job.status) in {"pending", "running"}:
+                try:
+                    self._messages.steer_job(
+                        wrong["last_job_id"],
+                        f"Bruno aclara: este pedido no era para este proyecto sino para "
+                        f"{target.display}. No cambies nada acá; si ya tocaste algo, "
+                        "dejalo como estaba y cerrá.",
+                    )
+                except Exception:
+                    pass
+        request = f"{wrong['request']}\n\n(Aclaración de Bruno: «{text.strip()}»)"
+        reply = self._delegate_locked(data, directory, target, request)
+        return LocalReply(
+            "delegated",
+            f"Perdón, lo había mandado a {wrong['project_name']}. "
+            f"Le pasé el pedido completo a {target.display}. Te aviso cuando termine.",
+            reply.session_id,
+            reply.delegation_id,
+        )
 
     def _follow_up(
         self, data: dict, directory: ProjectDirectory, target: dict, text: str
