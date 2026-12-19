@@ -642,3 +642,42 @@ def test_delegation_api_against_the_app(tmp_path: Path) -> None:
         "/voice/delegations", json={"project": "nada-que-ver", "request": "x"}
     )
     assert direct.status_code == 422
+
+
+# -- «o sea» no es SEA ---------------------------------------------------------
+
+def test_o_sea_is_not_the_sea_project() -> None:
+    directory = ProjectDirectory(
+        [Project(n, f"/ws/{n}") for n in WORKSPACES + ["sea", "leif"]]
+    )
+    assert directory.match("quiero un mcp, o sea tendría que ser administrador") is None
+    assert directory.match("que sea rápido, ya sea por correo") is None
+    assert directory.match("pasale esto a SEA") .name == "sea"
+    assert directory.match("en sea falla el login").name == "sea"
+    assert directory.match("el proyecto sea tiene un error").name == "sea"
+    assert directory.match("o sea, en Leif quiero el conector").name == "leif"
+    assert [p.name for p in directory.match_all("No se lo mandes a SEA, mandáselo a LEIF")] == ["sea", "leif"]
+
+
+def test_correction_resends_the_whole_request_to_the_right_project(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 19, 21, tzinfo=timezone.utc)]
+    bridge = FakeBridge(WORKSPACES + ["sea", "leif"])
+    delegation = DelegationService(
+        message_service=bridge,
+        state_path=str(tmp_path / "delegations.json"),
+        platform_workspace="/ws/nienfos-platform",
+        now=lambda: clock[0],
+    )
+    first = delegation.handle_turn("Quiero el conector de Claude con OAuth para el administrador de SEA")
+    assert first.action == "delegated"
+    assert "con esto: Quiero el conector de Claude" in first.speech
+    clock[0] += timedelta(seconds=30)
+    fixed = delegation.handle_turn("No se lo mandes a SEA, mandáselo al proyecto que veníamos hablando, el proyecto es LEIF.")
+    assert fixed.action == "delegated"
+    assert fixed.speech.startswith("Perdón, lo había mandado a SEA. Le pasé el pedido completo a LEIF")
+    assert bridge.sessions[fixed.session_id].workspace_path == "/ws/leif"
+    sent = bridge.submitted[-1]["message"]
+    assert sent.startswith("Quiero el conector de Claude con OAuth") and "Aclaración de Bruno" in sent
+    assert bridge.steered and "no era para este proyecto" in bridge.steered[-1][1]
+    # Sin un segundo pedido sin contexto: LEIF recibe una sola tarea.
+    assert sum(1 for m in bridge.submitted if m["session_id"] == fixed.session_id) == 1
