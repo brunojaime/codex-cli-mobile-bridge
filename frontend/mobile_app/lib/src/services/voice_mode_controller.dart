@@ -463,6 +463,13 @@ class VoiceModeController extends ChangeNotifier {
     }, onError: (Object _) => null);
     _streamOpening = opening;
     _streamUpload = opening.then((id) async {
+      if (!identical(opening, _streamOpening)) {
+        // Dropped (or already sent) while opening.
+        if (id != null && _streamOpening == null && _streamId == null) {
+          unawaited(_backend.cancelStream(id).catchError((_) {}));
+        }
+        return;
+      }
       _streamId = id;
       if (id != null) await _sendChunk(id);
     });
@@ -506,12 +513,13 @@ class VoiceModeController extends ChangeNotifier {
 
   /// Send the turn: the end of the live stream, or the whole file.
   Future<VoiceTurn> _submit(XFile file) async {
+    // The VAD timer is stopped: no more chunks get chained meanwhile.
     final opening = _streamOpening;
+    final id = opening == null ? null : await opening;
     final upload = _streamUpload;
+    if (upload != null) await upload;
     _streamOpening = null;
     _streamUpload = null;
-    final id = opening == null ? null : await opening;
-    if (upload != null) await upload;
     _streamId = null;
     final failed = _streamFailed;
     _streamFailed = false;
