@@ -5603,6 +5603,10 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     if (_voiceModeOpen) return;
     _voiceModeOpen = true;
     final api = await _voiceModeApi();
+    if (!mounted) {
+      _voiceModeOpen = false;
+      return;
+    }
     try {
       await Navigator.of(context).push<void>(MaterialPageRoute(
         fullscreenDialog: true,
