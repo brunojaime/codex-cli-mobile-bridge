@@ -25,6 +25,7 @@ import '../models/fleet.dart';
 import '../models/project_chat_entry.dart';
 import '../widgets/fleet_panel.dart';
 import '../widgets/claude_usage_button.dart';
+import 'package:http/http.dart' as http;
 import '../models/chat_message.dart';
 import '../models/chat_turn_summary.dart';
 import '../models/agent_configuration.dart';
@@ -478,11 +479,14 @@ class ChatScreen extends StatefulWidget {
     this.projectDocumentsClientOverride,
     this.enableRunsDashboard = false,
     this.loadFleetWithControllerOverride = false,
+    this.claudeUsageHttpClient,
   });
 
   /// Pruebas: con [controllerOverride] también consulta la flota al abrir.
   @visibleForTesting
   final bool loadFleetWithControllerOverride;
+  /// Sólo pruebas: muestra el indicador de uso aunque no haya bootstrap.
+  final http.Client? claudeUsageHttpClient;
 
   /// Starts on the live runs dashboard (the app's home) instead of a chat.
   final bool enableRunsDashboard;
@@ -5342,26 +5346,42 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                     fontSize: 16, fontWeight: FontWeight.w600, letterSpacing: -0.1),
               ),
             ),
-            if (_fleetOverview != null && _fleetOverview!.selfLabel.isNotEmpty) ...[
-              const SizedBox(width: 8),
-              FleetHostBadge(
-                key: const ValueKey('fleet-current-host'),
-                label: _fleetOverview!.selfLabel,
+            // En el celular las etiquetas se achican antes que pisar los botones
+            // de la derecha; el equipo ya figura en el subtítulo («Corre en …»).
+            Flexible(
+              flex: isCompactAppBar ? 2 : 0,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (!isCompactAppBar &&
+                        _fleetOverview != null &&
+                        _fleetOverview!.selfLabel.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      FleetHostBadge(
+                        key: const ValueKey('fleet-current-host'),
+                        label: _fleetOverview!.selfLabel,
+                      ),
+                    ],
+                    if (_activeServerHealth?.environmentIdentity != null) ...[
+                      const SizedBox(width: 8),
+                      _EnvironmentIdentityBadge(
+                        identity: _activeServerHealth!.environmentIdentity!,
+                      ),
+                    ],
+                    if (!isCompactAppBar && currentSession != null) ...[
+                      const SizedBox(width: 6),
+                      _AgentProfilePill(
+                        label: currentSession.agentProfileName,
+                        color: _colorFromHex(currentSession.agentProfileColor),
+                      ),
+                    ],
+                  ],
+                ),
               ),
-            ],
-            if (_activeServerHealth?.environmentIdentity != null) ...[
-              const SizedBox(width: 8),
-              _EnvironmentIdentityBadge(
-                identity: _activeServerHealth!.environmentIdentity!,
-              ),
-            ],
-            if (!isCompactAppBar && currentSession != null) ...[
-              const SizedBox(width: 6),
-              _AgentProfilePill(
-                label: currentSession.agentProfileName,
-                color: _colorFromHex(currentSession.agentProfileColor),
-              ),
-            ],
+            ),
           ],
         ),
         const SizedBox(height: 2),
@@ -5421,9 +5441,10 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     final showingSummaryView = _chatBodyView != _ChatBodyView.conversation;
     final activeBase = _activeServer?.baseUrl ?? widget.initialApiBaseUrl;
     final primaryActions = <Widget>[
-      if (widget.enableServerBootstrap)
+      if (widget.enableServerBootstrap || widget.claudeUsageHttpClient != null)
         ClaudeUsageButton(
           compact: isCompactAppBar,
+          httpClient: widget.claudeUsageHttpClient,
           baseUrls: <String>[
             activeBase,
             ..._serverProfiles.map((p) => p.baseUrl).where((u) => u != activeBase),

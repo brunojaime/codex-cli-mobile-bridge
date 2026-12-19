@@ -252,53 +252,80 @@ class _ClaudeUsageButtonState extends State<ClaudeUsageButton>
     final stale = status.updatedAt != null &&
         DateTime.now().difference(status.updatedAt!) >
             const Duration(minutes: 20);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 10),
-      child: Tooltip(
-        message: 'Uso de Claude Code · ${top.name} ${top.percent}%',
-        child: InkWell(
-          key: const ValueKey('claude-usage-button'),
-          borderRadius: BorderRadius.circular(18),
-          onTap: _openSheet,
-          child: Container(
-            padding: EdgeInsets.symmetric(horizontal: widget.compact ? 6 : 9),
-            decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.10),
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: color.withValues(alpha: 0.35)),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(
-                    value: top.percent / 100,
-                    strokeWidth: 2.6,
-                    backgroundColor: AppPalette.borderStrong,
-                    color: color,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  '${top.percent}%',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: stale ? AppPalette.textMuted : AppPalette.text,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-                if (stale || status.error != null) ...[
-                  const SizedBox(width: 3),
-                  const Icon(Icons.schedule, size: 12, color: AppPalette.amber),
-                ],
-              ],
+    final ring = SizedBox(
+      width: widget.compact ? 30 : 16,
+      height: widget.compact ? 30 : 16,
+      child: Stack(
+        alignment: Alignment.center,
+        children: <Widget>[
+          Positioned.fill(
+            child: CircularProgressIndicator(
+              value: top.percent / 100,
+              strokeWidth: widget.compact ? 2.8 : 2.6,
+              backgroundColor: AppPalette.borderStrong,
+              color: color,
             ),
           ),
-        ),
+          if (widget.compact)
+            Text(
+              '${top.percent}',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: stale ? AppPalette.textMuted : AppPalette.text,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+        ],
       ),
+    );
+    return Tooltip(
+      message: 'Uso de Claude Code · ${top.name} ${top.percent}%',
+      child: widget.compact
+          // Celular: sólo el aro con el número, del tamaño de un ícono.
+          ? IconButton(
+              key: const ValueKey('claude-usage-button'),
+              onPressed: _openSheet,
+              visualDensity: VisualDensity.compact,
+              icon: ring,
+            )
+          : Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 10),
+              child: InkWell(
+                key: const ValueKey('claude-usage-button'),
+                borderRadius: BorderRadius.circular(18),
+                onTap: _openSheet,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.10),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: color.withValues(alpha: 0.35)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      ring,
+                      const SizedBox(width: 6),
+                      Text(
+                        '${top.percent}%',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: stale ? AppPalette.textMuted : AppPalette.text,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      if (stale || status.error != null) ...[
+                        const SizedBox(width: 3),
+                        const Icon(Icons.schedule,
+                            size: 12, color: AppPalette.amber),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
     );
   }
 }
