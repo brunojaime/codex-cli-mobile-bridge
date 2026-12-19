@@ -5601,8 +5601,8 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
 
   Future<void> _openVoiceMode({bool announceNotices = false}) async {
     if (_voiceModeOpen) return;
-    final api = ApiClient(baseUrl: _activeServer?.baseUrl ?? widget.initialApiBaseUrl);
     _voiceModeOpen = true;
+    final api = await _voiceModeApi();
     try {
       await Navigator.of(context).push<void>(MaterialPageRoute(
         fullscreenDialog: true,
@@ -5625,6 +5625,28 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     if (mounted) {
       unawaited(_chatController.refreshSessions());
     }
+  }
+
+  /// Voice mode lives on Bridges that have it (today the Mac): use the active
+  /// one if it answers /voice/roles, otherwise the first saved Bridge that does.
+  Future<ApiClient> _voiceModeApi() async {
+    final active = _activeServer?.baseUrl ?? widget.initialApiBaseUrl;
+    final candidates = <String>[
+      active,
+      for (final profile in _serverProfiles)
+        if (_normalizeUrl(profile.baseUrl) != _normalizeUrl(active)) profile.baseUrl,
+    ];
+    for (final url in candidates) {
+      final api = ApiClient(baseUrl: url);
+      try {
+        final roles =
+            await api.listVoiceRoles().timeout(const Duration(seconds: 3));
+        if (roles.isNotEmpty) return api;
+      } catch (_) {
+        // This Bridge has no voice mode (or is offline): try the next one.
+      }
+    }
+    return ApiClient(baseUrl: active);
   }
 
   Future<void> _openObjectiveTeam() async {
