@@ -452,6 +452,7 @@ class MessageService:
         turn_summaries_enabled: bool = False,
         title_is_placeholder: bool | None = None,
         session_id: str | None = None,
+        origin_role: str | None = None,
     ) -> ChatSession:
         if session_id is not None and self.get_session(session_id) is not None:
             raise ValueError("Session identifier already exists")
@@ -475,6 +476,7 @@ class MessageService:
             agent_profile_name=profile.name,
             agent_profile_color=profile.color_hex,
             agent_configuration=configuration.normalized(),
+            origin_role=origin_role,
         )
         self._repository.save_session(session)
         return session

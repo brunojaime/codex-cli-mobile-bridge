@@ -34,6 +34,7 @@ class ChatSessionSummary {
     this.hasFullAgentConfiguration = true,
     this.agentLabels = const {},
     this.isMultiAgent,
+    this.originRole,
   });
 
   final String id;
@@ -66,6 +67,9 @@ class ChatSessionSummary {
   final bool hasFullAgentConfiguration;
   final Map<String, String> agentLabels;
   final bool? isMultiAgent;
+
+  /// Rol que abrió el chat como ejecución («ingeniera»…); null si lo abrió Bruno.
+  final String? originRole;
   bool get isArchived => archivedAt != null;
   DateTime get latestActivityAt => lastMessageAt ?? createdAt;
 
@@ -75,6 +79,7 @@ class ChatSessionSummary {
       agentLabels: (json['agent_labels'] as Map<String, dynamic>? ?? const {})
           .map((key, value) => MapEntry(key, value as String)),
       isMultiAgent: json['is_multi_agent'] as bool?,
+      originRole: json['origin_role'] as String?,
       id: json['id'] as String,
       title: json['title'] as String,
       archivedAt: json['archived_at'] != null

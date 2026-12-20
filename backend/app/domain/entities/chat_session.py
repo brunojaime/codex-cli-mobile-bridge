@@ -31,6 +31,9 @@ class ChatSession:
     auto_max_turns: int = 0
     auto_reviewer_prompt: str | None = None
     auto_turn_index: int = 0
+    # Rol del equipo que abrió el chat como ejecución («ingeniera», «encargado»…).
+    # None para los chats que abre Bruno a mano.
+    origin_role: str | None = None
     archived_at: datetime | None = None
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)

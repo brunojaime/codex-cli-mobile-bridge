@@ -21,6 +21,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_session_summary.dart';
+import '../models/execution_origin.dart';
 import '../models/fleet.dart';
 import '../models/project_chat_entry.dart';
 import '../widgets/fleet_panel.dart';
@@ -7033,6 +7034,8 @@ class _SessionTile extends StatelessWidget {
                 color: session.isArchived
                     ? const Color(0xFF8891A6)
                     : const Color(0xFF939BAD),
+                // Origen de los chats que abre un rol: chiquito y en gris.
+                note: executionOriginText(session.originRole, session.title),
               ),
             ],
           ),
@@ -7114,12 +7117,14 @@ class _SessionMomentLine extends StatelessWidget {
     required this.label,
     required this.value,
     required this.color,
+    this.note,
   });
 
   final IconData icon;
   final String label;
   final String value;
   final Color color;
+  final String? note;
 
   @override
   Widget build(BuildContext context) {
@@ -7137,8 +7142,20 @@ class _SessionMomentLine extends StatelessWidget {
         ),
         const SizedBox(width: 6),
         Expanded(
-          child: Text(
-            value,
+          child: Text.rich(
+            TextSpan(
+              text: value,
+              children: <InlineSpan>[
+                if (note != null)
+                  TextSpan(
+                    text: '  ·  ${note!}',
+                    style: TextStyle(
+                      color: color.withValues(alpha: 0.75),
+                      fontSize: 10.5,
+                    ),
+                  ),
+              ],
+            ),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(color: color, fontSize: 12),
@@ -7150,7 +7167,7 @@ class _SessionMomentLine extends StatelessWidget {
 }
 
 String _sessionDisplayTitle(ChatSessionSummary session) {
-  final title = session.title.trim();
+  final title = executionDisplayTitle(session.title.trim());
   if (title.isEmpty || title.toLowerCase() == 'new chat') {
     return 'Untitled chat';
   }

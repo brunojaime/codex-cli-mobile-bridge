@@ -29,6 +29,7 @@ class _Session:
         self.id = session_id
         self.workspace_path = workspace
         self.title = title
+        self.origin_role = None
         self.active_agent_run_id = None
         self.archived_at = None
 
@@ -77,10 +78,15 @@ class FakeBridge:
     def list_workspaces(self):
         return self.workspaces
 
-    def create_session(self, *, title: str, workspace_path: str | None = None):
+    def create_session(self, *, title: str, workspace_path: str | None = None, origin_role: str | None = None):
         session = _Session(self._id("s"), workspace_path or "/ws/nienfos-platform", title)
+        session.origin_role = origin_role
         self.sessions[session.id] = session
         return session
+
+    def rename_session(self, *, session_id: str, title: str):
+        self.sessions[session_id].title = title
+        return self.sessions[session_id]
 
     def get_session(self, session_id: str):
         return self.sessions.get(session_id)
@@ -203,6 +209,49 @@ def test_push_wording_for_execution_chats() -> None:
     assert decision == ("PATSA necesita tu decisión", "¿azul o verde?", "Necesita tu decisión")
     failed = delegated_push_text("Encargo · cambiar", "patsa", "error", "failed")
     assert failed[2] == "Necesita atención"
+    # Los chats nuevos se reconocen por el metadato, no por el título.
+    by_origin = delegated_push_text("Login en azul", "patsa", "PARA BRUNO: Listo.\nEJECUCIÓN: TERMINADA", "completed", "ingeniera")
+    assert by_origin == ("Terminó lo de PATSA", "Listo.", "Trabajo finalizado")
+    assert delegated_push_text("Login en azul", "patsa", "x", "completed", None) is None
+
+
+def test_execution_titles_are_short_and_real() -> None:
+    from backend.app.domain.execution_origin import clean_request_title, parse_legacy_execution_title
+
+    assert clean_request_title(
+        "Pedido de Bruno (por voz): cambiar el login de PATSA a Bienvenido. Verificar en dev."
+    ) == "Cambiar el login de PATSA a Bienvenido"
+    assert clean_request_title("Bruno pide que: arreglar la caja de Polo") == "Arreglar la caja de Polo"
+    assert clean_request_title("Pedido de Bruno: Pedido completo: subir la versión") == "Subir la versión"
+    long = clean_request_title("Bridge (backend + app móvil y web): títulos de los chats que abren las ejecuciones de los roles")
+    assert len(long) <= 48 and long.endswith("…") and "Pedido" not in long
+    assert parse_legacy_execution_title("Encargo · Ingeniera · Pedido de Bruno (por voz): subir…") == ("Subir…", "ingeniera")
+    assert parse_legacy_execution_title("Encargo · cambiar el login") == ("Cambiar el login", "encargado")
+    assert parse_legacy_execution_title("Chat normal") is None
+
+
+def test_model_title_replaces_the_clean_one_unless_renamed(tmp_path: Path) -> None:
+    from backend.app.application.services.voice_delegation_service import model_title
+
+    assert model_title("«Login en azul para PATSA».") == "Login en azul para PATSA"
+    assert model_title("Pedido de Bruno sobre el login") is None
+    assert model_title("") is None and model_title("x " * 30) is None
+    bridge = FakeBridge(["patsa"])
+    replies = iter(["Login en azul de PATSA", "Otro título"])
+    delegation = DelegationService(
+        message_service=bridge,
+        state_path=str(tmp_path / "d.json"),
+        quick_model=lambda system, prompt, timeout: next(replies),
+    )
+    delegation._refine_title_later = lambda *args: None  # sin hilos en la prueba
+    out = delegation.launch("patsa", "Pedido de Bruno: cambiar el login a azul", role="ingeniera")
+    session = bridge.sessions[out.session_id]
+    assert session.title == "Cambiar el login a azul" and session.origin_role == "ingeniera"
+    assert delegation._refine_title(session.id, session.title, "x") == "Login en azul de PATSA"
+    assert session.title == "Login en azul de PATSA"
+    # Si Bruno lo renombró, no se pisa.
+    assert delegation._refine_title(session.id, "Cambiar el login a azul", "x") is None
+    assert session.title == "Login en azul de PATSA"
 
 
 # -- charlar sin delegar ------------------------------------------------------
@@ -264,7 +313,7 @@ def test_execution_gets_the_whole_context_and_the_pin_waits(tmp_path: Path) -> N
         brief="Cambiar el título del login de PATSA a «Bienvenido» en azul; verificar en dev.",
     )
     child = bridge.sessions[out["session_id"]]
-    assert child.workspace_path == "/ws/patsa" and child.title.startswith("Encargo · Cambiar el título")
+    assert child.workspace_path == "/ws/patsa" and child.title.startswith("Cambiar el título") and child.origin_role == "encargado"
     sent = _child_exec(bridge, child.id)
     assert "orden explícita de ejecutarlo" in sent
     assert "Cambiar el título del login de PATSA a «Bienvenido» en azul" in sent
@@ -582,6 +631,8 @@ def test_finished_job_summary_runs_outside_the_lock(tmp_path: Path) -> None:
     holder: dict = {}
 
     def summary_model(system: str, prompt: str, timeout: float) -> str:
+        if system.startswith("Ponés títulos"):
+            return "Título del login de PATSA"
         result: list[bool] = []
 
         def probe_lock() -> None:
@@ -675,7 +726,9 @@ def test_execution_api_against_the_app(tmp_path: Path) -> None:
     body = launched.json()
     session = client.get(f"/sessions/{body['session_id']}").json()
     assert session["workspace_path"].endswith("demo-encargo")
-    assert session["title"].startswith("Encargo · Agregar una línea")
+    assert session["title"].startswith("Agregar una línea") and session["origin_role"] == "encargado"
+    card = next(c for c in client.get("/sessions/page").json()["items"] if c["id"] == body["session_id"])
+    assert card["origin_role"] == "encargado" and not card["title"].startswith("Encargo")
 
     deadline = time.time() + 15
     notice = None
