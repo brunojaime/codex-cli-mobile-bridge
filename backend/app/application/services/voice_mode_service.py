@@ -131,6 +131,16 @@ VOICE_RULES = (
     "esperá."
 )
 
+READ_RULES = (
+    "Bruno te escribe o te habla desde el celular y esta vez lee tu respuesta "
+    "en pantalla, no la escucha. Respondé en castellano rioplatense, claro y "
+    "breve: unas pocas frases o una lista corta si ayuda. Sin rutas de "
+    "archivos, código ni identificadores largos salvo que los pida. Si la "
+    "tarea lleva tiempo, hacela y al final contá el resultado. Si necesitás "
+    "su OK (producción, mensajes a terceros, plata real), preguntale sí o no y "
+    "esperá."
+)
+
 DELEGATION_RULES = (
     "Delegación: si Bruno pide un cambio o una tarea en un proyecto, no lo hagas "
     "vos. Delegalo con una sola llamada: curl -s -X POST {bridge_url}/voice/delegations "
@@ -452,7 +462,11 @@ class VoiceModeService:
         }
 
     def submit_text(
-        self, transcript: str, *, forced_role_id: str | None = None
+        self,
+        transcript: str,
+        *,
+        forced_role_id: str | None = None,
+        output: str | None = None,
     ) -> VoiceTurn:
         transcript = (transcript or "").strip()
         if not transcript:
@@ -482,7 +496,8 @@ class VoiceModeService:
                     + "\n\n"
                 )
             execution_message = (
-                f"{role.brief}\n\n{VOICE_RULES}\n\n{delegation_context}{context}"
+                f"{role.brief}\n\n{READ_RULES if output == 'read' else VOICE_RULES}"
+                f"\n\n{delegation_context}{context}"
                 f"Bruno dice: {message}"
             )
             job = self._message_service.submit_message(
@@ -558,6 +573,7 @@ class VoiceModeService:
         filename: str | None = None,
         content_type: str | None = None,
         forced_role_id: str | None = None,
+        output: str | None = None,
     ) -> VoiceTurn:
         transcript = self._transcribe(
             Path(audio_path),
@@ -565,7 +581,9 @@ class VoiceModeService:
             content_type=content_type,
             language=self._language,
         ).strip()
-        return self.submit_text(transcript, forced_role_id=forced_role_id)
+        return self.submit_text(
+            transcript, forced_role_id=forced_role_id, output=output
+        )
 
 
 def spoken_text(commentary: list[str], response: str | None, status: str) -> str:

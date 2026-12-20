@@ -3857,6 +3857,9 @@ class VoiceRoleResponse(BaseModel):
 class VoiceTextTurnRequest(BaseModel):
     text: str
     role_id: str | None = None
+    # «read»: Bruno lee la respuesta en pantalla (puede ser un poco más larga);
+    # «listen» o nada: se lee en voz alta.
+    output: str | None = None
 
 
 class VoiceJobResponse(BaseModel):
