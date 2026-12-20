@@ -233,7 +233,8 @@ def test_delegated_event_carries_role_and_kind_for_the_listen_read_actions(tmp_p
     assert event["delegated"] is True
     assert event["notice_kind"] == "decision"
     assert event["role_id"] == "vendedora"
-    assert event["title"] == "PATSA necesita tu decisión"
+    assert event["title"] == "Vendedora · PATSA necesita tu decisión"
+    assert event["role_label"] == "Vendedora"
 
 
 def test_delegated_event_without_board_falls_back_to_the_encargado(tmp_path):
@@ -244,6 +245,7 @@ def test_delegated_event_without_board_falls_back_to_the_encargado(tmp_path):
     )
     assert event["delegated"] is True and event["notice_kind"] == "finished"
     assert event["role_id"] == "encargado"
+    assert event["title"].startswith("Encargado · ")
 
 
 def test_ordinary_chat_event_has_no_delegated_actions(tmp_path):

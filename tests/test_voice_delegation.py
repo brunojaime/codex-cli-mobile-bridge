@@ -392,7 +392,8 @@ def test_semi_mode_asks_and_yes_opens_it_with_the_owner_role(tmp_path: Path) -> 
     delegation.refresh()
     notice = delegation.next_notice()
     assert notice["mode"] == "semi" and notice["role_id"] == "tesorero"
-    assert notice["speech"] == "Me llegó la respuesta de PATSA. ¿Querés que la veamos?"
+    assert notice["speech"] == "Te habla el Tesorero. Me llegó la respuesta de PATSA. ¿Querés que la veamos?"
+    assert notice["role_label"] == "Tesorero" and notice["pending"] == 1
     clock[0] += timedelta(seconds=30)
     assert delegation.ack_notice(notice["id"])
     assert delegation.next_notice() is None  # no se repite la pregunta
@@ -463,7 +464,7 @@ def test_auto_mode_opens_right_away_whatever_the_topic(tmp_path: Path) -> None:
     bridge.finish(child, "Listo.\nPARA BRUNO: Quedó el título en dev.\nEJECUCIÓN: TERMINADA")
     delegation.refresh()
     notice = delegation.next_notice()
-    assert notice["mode"] == "auto" and notice["speech"] == "Terminó lo de PATSA. Quedó el título en dev."
+    assert notice["mode"] == "auto" and notice["speech"] == "Te habla el Encargado. Terminó lo de PATSA. Quedó el título en dev."
     delegation.ack_notice(notice["id"])
     assert delegation.pending_offer(timedelta(minutes=5)) is None  # no pregunta
     turn = voice.open_result(notice["id"], via="auto")
@@ -689,6 +690,14 @@ def test_execution_api_against_the_app(tmp_path: Path) -> None:
     assert client.post(f"/voice/notices/{notice['id']}/ack").json() == {"acknowledged": True}
     listing = client.get("/voice/results").json()
     assert listing["pending"] == 1 and listing["items"][0]["id"] == notice["id"]
+    assert listing["pending_by_role"] == {"encargado": 1, "vendedora": 0, "tesorero": 0, "ingeniera": 0}
+    assert listing["role"] is None
+    mine = client.get("/voice/results?role=encargado").json()
+    assert mine["pending"] == 1 and mine["role"] == "encargado"
+    other = client.get("/voice/results?role=ingeniera").json()
+    assert other["pending"] == 0 and other["items"] == []
+    assert other["pending_by_role"]["encargado"] == 1
+    assert client.get("/voice/results?role=nadie").status_code == 422
 
     opened = client.post(f"/voice/results/{notice['id']}/open", json={"via": "auto"})
     assert opened.status_code == 202, opened.text
@@ -774,3 +783,68 @@ def test_voice_stream_api_submits_the_turn(tmp_path: Path, monkeypatch) -> None:
     assert turn.json()["role_id"] == "tesorero" and turn.json()["message"] == "hola"
     assert client.post(f"/voice/stream/{sid}/audio", content=b"\x00").status_code == 404
     assert client.post("/voice/stream/nope/finish", content=b"\x00").status_code == 404
+
+
+def test_pending_results_are_kept_per_role(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    delegation.set_notice_mode("manual")
+    patsa = _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA", role="Encargado")
+    clock[0] += timedelta(minutes=1)
+    sdk = _launch(voice, bridge, "nienfos-platform", "Separar los pendientes por rol", role="Ingeniera")
+    clock[0] += timedelta(minutes=1)
+    sureste = _launch(voice, bridge, "sureste", "Subir la portada de Sureste", role="Ingeniera")
+    for child in (patsa, sdk, sureste):
+        bridge.finish(child, "Listo.\nEJECUCIÓN: TERMINADA")
+    delegation.refresh()
+    assert delegation.pending_by_role() == {"encargado": 1, "vendedora": 0, "tesorero": 0, "ingeniera": 2}
+    assert [r["project_name"] for r in delegation.results(role_id="encargado")] == ["PATSA"]
+    ingeniera = delegation.results(role_id="ingeniera")
+    assert {r["role_id"] for r in ingeniera} == {"ingeniera"} and len(ingeniera) == 2
+    assert delegation.results(role_id="vendedora") == []
+    assert len(delegation.results()) == 3  # sin filtro: como antes, todos
+
+    # Abrir uno de la Ingeniera sigue la charla con ella y no toca los del Encargado.
+    turn = voice.open_result(ingeniera[0]["id"])
+    assert turn.role.id == "ingeniera"
+    assert delegation.pending_by_role()["ingeniera"] == 1
+    assert delegation.pending_by_role()["encargado"] == 1
+    # Charlar con otro rol tampoco los marca vistos.
+    clock[0] += timedelta(minutes=1)
+    talk = voice.submit_text("Vendedora, ¿qué prospectos respondieron?")
+    bridge.finish(talk.session_id, "Dos.")
+    assert delegation.pending_by_role() == {"encargado": 1, "vendedora": 0, "tesorero": 0, "ingeniera": 1}
+
+
+def test_forward_from_another_role_keeps_the_owner_pending(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    delegation.set_notice_mode("manual")
+    child = _launch(voice, bridge, "sureste", "Subir la portada de Sureste", role="Encargado")
+    bridge.finish(child, "DECISIÓN: ¿la roja o la azul?")
+    delegation.refresh()
+    execution = delegation.results(role_id="encargado")[0]["delegation_id"]
+    # Otro rol le manda algo a esa ejecución: el pendiente del Encargado queda.
+    delegation.forward(execution, "Dato de la Vendedora: el cliente prefiere azul.", by_role="vendedora")
+    assert delegation.pending_by_role()["encargado"] == 1
+    # Si lo manda el propio Encargado, el resultado viejo queda superado.
+    delegation.forward(execution, "Bruno elige la azul.", by_role="encargado")
+    assert delegation.pending_by_role()["encargado"] == 0
+
+
+def test_notices_say_the_role_and_can_be_filtered(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    a = _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA", role="Encargado")
+    clock[0] += timedelta(minutes=1)
+    b = _launch(voice, bridge, "nienfos-platform", "Separar los pendientes por rol", role="Ingeniera")
+    bridge.finish(a, "Listo.\nEJECUCIÓN: TERMINADA")
+    bridge.finish(b, "Listo.\nEJECUCIÓN: TERMINADA")
+    delegation.refresh()
+    only = delegation.next_notice(role_id="ingeniera")
+    assert only["role_id"] == "ingeniera" and only["speech"].startswith("Te habla la Ingeniera.")
+    assert only["pending"] == 1 and only["pending_all"] == 2
+    assert delegation.next_notice(role_id="tesorero") is None
+    first = delegation.next_notice()
+    assert first["role_id"] == "encargado" and first["speech"].startswith("Te habla el Encargado.")
+

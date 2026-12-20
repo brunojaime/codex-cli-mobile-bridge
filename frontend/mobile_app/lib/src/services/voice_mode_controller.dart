@@ -280,6 +280,23 @@ class VoiceModeController extends ChangeNotifier {
   /// Pending results of executions (unseen first): the «Pendientes» list.
   List<VoiceResult> results = const <VoiceResult>[];
 
+  /// The role the screen is on: the one Bruno picked, else who spoke last.
+  String? get currentRoleId => selectedRoleId ?? activeRole?.id;
+
+  /// Pending results of one role only (each role sees and opens its own).
+  List<VoiceResult> resultsFor(String? roleId) => roleId == null
+      ? results
+      : results.where((r) => r.roleId == roleId).toList();
+
+  /// Pending results per role, every known role listed (zero included).
+  Map<String, int> get pendingByRole {
+    final counts = <String, int>{for (final r in roles) r.id: 0};
+    for (final r in results) {
+      counts[r.roleId] = (counts[r.roleId] ?? 0) + 1;
+    }
+    return counts;
+  }
+
   /// The written conversation (newest last), in every mode.
   final List<VoiceLine> lines = <VoiceLine>[];
   final Map<String, VoiceLine> _replyLines = <String, VoiceLine>{};
@@ -848,6 +865,8 @@ class VoiceModeController extends ChangeNotifier {
       }
       _addLine(VoiceLine(
           speaker: speaker.name, text: notice.speech.trim(), roleId: speaker.id));
+      // The screen shows who brings it (unless Bruno picked a role himself).
+      if (selectedRoleId == null) activeRole = speaker;
       _queue.add(_Utterance(speaker, notice.speech.trim(),
           noticeId: notice.id));
       if (!_speaking && !_speechDetected) unawaited(_drainSpeech());

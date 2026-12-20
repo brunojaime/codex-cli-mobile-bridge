@@ -87,6 +87,12 @@ ROLE_FROM = {
     "tesorero": "del Tesorero",
     "ingeniera": "de la Ingeniera",
 }
+ROLE_LABELS = {
+    "encargado": "Encargado",
+    "vendedora": "Vendedora",
+    "tesorero": "Tesorero",
+    "ingeniera": "Ingeniera",
+}
 ROLE_TITLES = {"vendedora": "Vendedora · ", "tesorero": "Tesorero · ", "ingeniera": "Ingeniera · "}
 
 EXECUTION_BRIEF = (
@@ -701,7 +707,9 @@ class DelegationService:
             record["id"],
         )
 
-    def forward(self, delegation_id: str, message: str) -> LaunchResult:
+    def forward(
+        self, delegation_id: str, message: str, *, by_role: str | None = None
+    ) -> LaunchResult:
         message = (message or "").strip()
         if not message:
             raise ValueError("Mensaje vacío.")
@@ -734,8 +742,9 @@ class DelegationService:
             record["status"] = WORKING
             record["question"] = None
             record["updated_at"] = _iso(self._now())
-            # Un resultado sin ver de esta ejecución ya quedó viejo.
-            self._mark_seen(data, record["id"])
+            # Un resultado sin ver de esta ejecución ya quedó viejo (si lo
+            # manda su propio rol: desde otro rol no se tocan sus pendientes).
+            self._mark_seen(data, record["id"], role_id=by_role or record.get("role") or DEFAULT_ROLE)
             self._save(data)
             return LaunchResult(
                 "forwarded",
@@ -947,17 +956,36 @@ class DelegationService:
             "seen_at": n.get("seen_at"),
         }
 
-    def results(self, *, include_seen: bool = False) -> list[dict]:
-        """Results of executions, newest first; unseen ones first."""
+    @staticmethod
+    def _role_of(n: dict) -> str:
+        return n.get("role_id") or DEFAULT_ROLE
+
+    def results(self, *, include_seen: bool = False, role_id: str | None = None) -> list[dict]:
+        """Results of executions, newest first; unseen ones first.
+
+        [role_id] keeps only the results of executions launched by that role.
+        """
         with self._lock:
             data = self._synced()
             items = [
                 self._public_result(n) for n in data["notices"]
-                if include_seen or not n.get("seen_at")
+                if (include_seen or not n.get("seen_at"))
+                and (role_id is None or self._role_of(n) == role_id)
             ]
         unseen = sorted([n for n in items if not n["seen_at"]], key=lambda n: n["created_at"] or "", reverse=True)
         seen = sorted([n for n in items if n["seen_at"]], key=lambda n: n["created_at"] or "", reverse=True)
         return unseen + seen
+
+    def pending_by_role(self) -> dict[str, int]:
+        """Unseen results per role (every role listed, zero included)."""
+        with self._lock:
+            data = self._synced()
+            counts = {role: 0 for role in ROLE_NAMES}
+            for n in data["notices"]:
+                if not n.get("seen_at"):
+                    role = self._role_of(n)
+                    counts[role] = counts.get(role, 0) + 1
+            return counts
 
     def result(self, result_id: str) -> dict | None:
         with self._lock:
@@ -965,9 +993,16 @@ class DelegationService:
             notice = next((n for n in data["notices"] if n["id"] == result_id), None)
             return self._public_result(notice) if notice else None
 
-    def _mark_seen(self, data: dict, delegation_id: str) -> None:
+    def _mark_seen(self, data: dict, delegation_id: str, *, role_id: str | None = None) -> None:
+        """Older unseen results of this execution leave the list.
+
+        With [role_id], only if that role owns them: acting from another role
+        never clears someone else's pending results.
+        """
         now = _iso(self._now())
         for notice in data["notices"]:
+            if role_id is not None and self._role_of(notice) != role_id:
+                continue
             if notice.get("delegation_id") == delegation_id and not notice.get("seen_at"):
                 notice["seen_at"] = now
                 notice["delivered_at"] = notice.get("delivered_at") or now
@@ -990,28 +1025,44 @@ class DelegationService:
             self._save(data)
             return self._public_result(notice)
 
-    def next_notice(self, mode: str | None = None) -> dict | None:
-        """Next result not announced yet, worded for the current notice mode."""
+    def next_notice(self, mode: str | None = None, role_id: str | None = None) -> dict | None:
+        """Next result not announced yet, worded for the current notice mode.
+
+        The words say which role it comes from; [role_id] keeps only that role's.
+        """
         with self._lock:
             data = self._synced()
             mode = mode or (data.get("notice_mode") if data.get("notice_mode") in NOTICE_MODES else DEFAULT_NOTICE_MODE)
             fresh = [
                 n for n in data["notices"]
                 if not n.get("seen_at") and not n.get("announced_at")
+                and (role_id is None or self._role_of(n) == role_id)
             ]
-            pending = [n for n in data["notices"] if not n.get("seen_at")]
             if mode == "manual" or not fresh:
                 return None
             notice = fresh[0]
+            role = self._role_of(notice)
+            pending = [
+                n for n in data["notices"]
+                if not n.get("seen_at") and self._role_of(n) == role
+            ]
             out = self._public_result(notice)
             name = notice.get("project_name") or "un proyecto"
-            role_name = ROLE_NAMES.get(notice.get("role_id") or DEFAULT_ROLE, "")
+            role_name = ROLE_NAMES.get(role, "")
+            intro = f"Te habla {role_name}. " if role_name else ""
             if mode == "semi":
                 what = "una decisión que te pide" if notice.get("kind") == "decision" else "la respuesta de"
-                speech = f"Me llegó {what} {name}. ¿Querés que la veamos?"
+                speech = f"{intro}Me llegó {what} {name}. ¿Querés que la veamos?"
             else:
-                speech = notice.get("speech") or f"Llegó la respuesta de {name}."
-            out.update({"speech": speech, "mode": mode, "pending": len(pending), "role_name": role_name})
+                speech = intro + (notice.get("speech") or f"Llegó la respuesta de {name}.")
+            out.update({
+                "speech": speech,
+                "mode": mode,
+                "pending": len(pending),
+                "pending_all": sum(1 for n in data["notices"] if not n.get("seen_at")),
+                "role_name": role_name,
+                "role_label": ROLE_LABELS.get(role, ""),
+            })
             return out
 
     def ack_notice(self, notice_id: str) -> bool:

@@ -809,7 +809,7 @@ class VoiceModeService:
             raise ValueError("Esa ejecución ya no está en el tablero.")
         role, session_id = self._role_session_for(role_id or record.get("role"))
         self._check_order(session_id, force=force)
-        sent = self._delegation.forward(execution_id, text)
+        sent = self._delegation.forward(execution_id, text, by_role=role.id)
         if session_id:
             self._schedule_compaction(role, session_id, execution_id)
         return {
