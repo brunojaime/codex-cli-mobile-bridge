@@ -29,6 +29,7 @@ import io.flutter.FlutterInjector
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -171,7 +172,10 @@ class CarCallService : Service() {
                         }
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled // Hung up: not a failure.
             } catch (error: Exception) {
+                if (ending) return@launch
                 Log.e(TAG, "Telecom refused the call", error)
                 main.post {
                     notifyProblem("No pude iniciar la llamada con ${roleLabel}.")
