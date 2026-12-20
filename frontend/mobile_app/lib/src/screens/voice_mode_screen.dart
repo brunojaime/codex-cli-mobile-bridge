@@ -183,6 +183,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
   Future<void> _carMode() async {
     await _setInput(VoiceInputMode.voice);
     await _setOutput(VoiceOutputMode.listen);
+    await _controller.unmute();
   }
 
   Future<void> _setInput(VoiceInputMode mode) async {
@@ -278,7 +279,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
 
   /// Roles (with their pending count), talk/type, listen/read, notices.
   List<Widget> _controls(VoiceModeController c) => <Widget>[
-        _RoleChips(controller: c),
+        _RoleChips(controller: c, carMode: _bluetooth),
         _ModeToggles(
           input: c.inputMode,
           output: c.outputMode,
@@ -1175,9 +1176,12 @@ class _Composer extends StatelessWidget {
 }
 
 class _RoleChips extends StatelessWidget {
-  const _RoleChips({required this.controller});
+  const _RoleChips({required this.controller, this.carMode = false});
 
   final VoiceModeController controller;
+
+  /// Bluetooth audio connected: hands-free, a role change keeps the mic on.
+  final bool carMode;
 
   @override
   Widget build(BuildContext context) {
@@ -1225,8 +1229,11 @@ class _RoleChips extends StatelessWidget {
                 backgroundColor: Colors.white10,
                 labelStyle: const TextStyle(color: Colors.white),
                 side: BorderSide(color: role.color.withValues(alpha: 0.6)),
-                onSelected: (selected) =>
-                    controller.selectRole(selected ? role.id : null),
+                onSelected: (selected) {
+                  controller.selectRole(selected ? role.id : null);
+                  // A new role starts silent too (except hands-free in the car).
+                  if (!carMode) unawaited(controller.mute());
+                },
               ),
             ),
         ],
