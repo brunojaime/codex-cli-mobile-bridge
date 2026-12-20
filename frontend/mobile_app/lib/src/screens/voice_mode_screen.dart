@@ -235,7 +235,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     unawaited(widget.panelStore.writeCollapsed(_collapsed));
   }
 
-  /// «Texto · Leer · Semi · 3 pendientes»: what is on, in one line.
+  /// «Texto · Leer · Semi · 3 pendientes (+2)»: what is on, in one line.
   String _summary(VoiceModeController c) {
     final parts = <String>[
       c.typing ? 'Texto' : 'Voz',
@@ -249,8 +249,9 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
       });
       final mine = c.resultsFor(c.currentRoleId).length;
       final others = c.results.length - mine;
-      parts.add(mine == 1 ? '1 pendiente' : '$mine pendientes');
-      if (others > 0) parts.add('$others de otros');
+      // De este rol; entre paréntesis, los de los otros roles.
+      final label = mine == 1 ? '1 pendiente' : '$mine pendientes';
+      parts.add(others > 0 ? '$label (+$others)' : label);
     }
     return parts.join(' · ');
   }

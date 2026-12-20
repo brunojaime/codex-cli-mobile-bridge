@@ -94,7 +94,8 @@ por defecto `semi`), elegible en la pantalla Equipo.
   amplio, burbujas anchas, scroll con la respuesta nueva abajo, a la vista).
 - Roles, Voz/Texto, Escuchar/Leer, Auto/Semi/Manual y Pendientes van en un
   panel colapsable. Plegado muestra una línea con lo vigente
-  («Texto · Leer · Semi · 3 pendientes · 1 de otros») y un acceso directo a
+  («Texto · Leer · Semi · 3 pendientes (+1)», el número entre paréntesis
+  son los de los otros roles) y un acceso directo a
   Pendientes; al tocarla se despliega todo. Arranca plegado y recuerda la
   última elección (`voice_team_read_panel_collapsed_v1`).
 - Con voz en modo leer, micrófono y salir pasan a una barra fina abajo.

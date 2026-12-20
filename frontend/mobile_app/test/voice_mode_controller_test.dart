@@ -704,7 +704,7 @@ void main() {
     ));
     await tester.pump(const Duration(milliseconds: 100));
     // Plegado: una línea con lo vigente, sin botones de modo.
-    expect(find.text('Texto · Leer · Semi · 1 pendiente · 1 de otros'), findsOneWidget);
+    expect(find.text('Texto · Leer · Semi · 1 pendiente (+1)'), findsOneWidget);
     expect(find.byKey(const ValueKey('voice-input-mode')), findsNothing);
     expect(find.byKey(const ValueKey('voice-notice-mode')), findsNothing);
     expect(find.byKey(const ValueKey('voice-controls-pending')), findsOneWidget);
