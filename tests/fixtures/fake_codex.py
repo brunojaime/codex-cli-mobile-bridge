@@ -55,6 +55,12 @@ def main() -> int:
         )
         return 0
 
+    # Modo voz: «responder: …» hace que el rol conteste exactamente ese texto.
+    said = message.rsplit("Bruno dice: ", 1)[-1] if "Bruno dice: " in message else ""
+    if said.startswith("responder: "):
+        print(said[len("responder: "):].split("\n\nAcceptance intake", 1)[0])
+        return 0
+
     print(f"Codex response: {message}")
     return 0
 

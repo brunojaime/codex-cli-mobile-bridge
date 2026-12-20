@@ -124,3 +124,35 @@ por defecto `semi`), elegible en la pantalla Equipo.
   Encargado mientras se hablaba con el Tesorero; el Tesorero lanzó precios de
   Polo y el «sí, veamos» se lo abrió a él. La barrera frenó con 409 un intento
   de lanzar después de una pregunta.
+
+## Botones de respuesta rápida (20/12/2026)
+
+Cuando un rol (Encargado, Vendedora, Tesorero, Ingeniera) le pide una decisión
+a Bruno, pregunta igual que siempre y además cierra su respuesta con una línea
+`[[opciones: Sí, mandalo | No]]` (2 a 4 opciones propias del caso, regla
+`DECISION_RULES` en `voice_mode_service.py`).
+
+- El Bridge saca esa línea de todo lo que se lee o se muestra (`response`,
+  `commentary`, `spoken_text`, también a medio escribir mientras se genera, y la
+  vista previa del push) y la entrega aparte en `GET /voice/jobs/{id}` →
+  `options`, sólo con la respuesta terminada (`voice_decision_options.py`).
+- La app (Equipo) las muestra como botones grandes debajo de la respuesta.
+  Tocar uno manda ese texto como mensaje de Bruno al rol que preguntó (igual
+  que si lo dijera). Al tocar, hablar o escribir otra cosa, los botones
+  desaparecen; si Bruno ya dijo otra cosa antes de que termine la pregunta, no
+  aparecen.
+- La barrera de orden explícita no cambia: «Sí, mandalo», «Dale, pasalo a QA»
+  o «Mandalo con el camino corto» son órdenes; «No», «Todavía no», «Esperá» no.
+  Se reforzó: «No, dejalo…» o «No, seguí investigando» ya no cuentan como orden
+  (sí «No, mandalo a Polo», que corrige el destino).
+- Bridges viejos no mandan `options` y apps viejas lo ignoran: el marcador ya
+  no aparece en ninguna.
+
+Verificación: `tests/test_voice_decision_options.py` (extracción, marcador a
+medias, los 4 roles, sí/no/QA/caminos, de punta a punta contra la API con 200 y
+409) y `test/voice_quick_answers_test.dart`. Bridge aislado con Claude: el
+Encargado propuso «Sí, mandalo con ícono provisorio / Esperá, tengo el logo /
+No»; «No» no lanzó nada y «Sí, mandalo» lanzó con 200; la Ingeniera ofreció
+«Sí, mandalo con el corto / Mandalo con el largo / Todavía no» y el primero
+lanzó; «Sí, pasalo a QA» siguió la ejecución con 200; Tesorero y Vendedora
+propusieron opciones propias y las respuestas comunes no trajeron botones.

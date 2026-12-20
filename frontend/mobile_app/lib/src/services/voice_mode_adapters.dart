@@ -44,6 +44,10 @@ class ApiVoiceBackend implements VoiceBackend {
           .map((item) => item.toString())
           .toList(),
       spokenText: json['spoken_text'] as String?,
+      options: ((json['options'] as List<dynamic>?) ?? const <dynamic>[])
+          .map((item) => item.toString())
+          .where((item) => item.trim().isNotEmpty)
+          .toList(),
     );
   }
 

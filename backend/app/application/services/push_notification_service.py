@@ -16,6 +16,7 @@ import threading
 import time
 from uuid import uuid4
 
+from backend.app.application.services.voice_decision_options import strip_options
 from backend.app.application.services.voice_delegation_service import (
     DEFAULT_ROLE,
     ROLE_LABELS,
@@ -316,7 +317,7 @@ class PushNotificationService:
             if read:
                 raise PushError("Este aviso ya fue leído.", 410)
             preview = re.sub(
-                r"\s+", " ", re.sub(r"[`#*>]", "", row["content"] or "")
+                r"\s+", " ", re.sub(r"[`#*>]", "", strip_options(row["content"]) or "")
             ).strip()
             if len(preview) > 160:
                 preview = preview[:157] + "..."
