@@ -71,6 +71,50 @@ class FakeBackend implements VoiceBackend {
   @override
   Future<void> ackNotice(String noticeId) async => acked.add(noticeId);
 
+  // Results of executions and notice modes.
+  VoiceNoticeMode? mode;
+  final List<VoiceNoticeMode> modesSet = <VoiceNoticeMode>[];
+  List<VoiceResult> pendingResults = <VoiceResult>[];
+  final List<(String, String?, String?)> openedResults = <(String, String?, String?)>[];
+  final List<String> seenResults = <String>[];
+
+  @override
+  Future<List<VoiceResult>> results() async => pendingResults;
+
+  @override
+  Future<VoiceNoticeMode?> noticeMode() async => mode;
+
+  @override
+  Future<void> setNoticeMode(VoiceNoticeMode value) async {
+    modesSet.add(value);
+    mode = value;
+  }
+
+  @override
+  Future<VoiceTurn> openResult(String resultId,
+      {String? text, String? via, String? output}) async {
+    openedResults.add((resultId, text, via));
+    pendingResults = pendingResults.where((r) => r.id != resultId).toList();
+    turns++;
+    final id = 'job$turns';
+    jobs[id] = const VoiceJobState(
+        status: 'completed',
+        response: 'Me llegó lo de PATSA: quedó en dev.',
+        spokenText: 'Me llegó lo de PATSA: quedó en dev.');
+    return VoiceTurn(
+      roleId: 'tesorero', roleName: 'Tesorero', roleSource: 'result',
+      voice: 'es-UY-MateoNeural', colorHex: '#2FBF71',
+      transcript: text ?? 'Ver resultado de PATSA', message: text ?? '',
+      sessionId: 's1', jobId: id,
+    );
+  }
+
+  @override
+  Future<void> markResultSeen(String resultId) async {
+    seenResults.add(resultId);
+    pendingResults = pendingResults.where((r) => r.id != resultId).toList();
+  }
+
   // Live audio.
   bool streams = false;
   bool failFinish = false;
@@ -467,6 +511,125 @@ void main() {
     expect(backend.acked, <String>['n1']);
     expect(mic.starts, 1); // and then listens
     controller.dispose();
+  });
+
+
+  const patsaResult = VoiceResult(
+    id: 'r1', kind: 'finished', done: true, projectName: 'PATSA', roleId: 'tesorero',
+    summary: 'Quedó el título nuevo en dev.', request: 'Cambiar el título del login',
+    content: 'Cambié el título.\nEJECUCIÓN: TERMINADA',
+  );
+
+  VoiceModeController noticeController(FakeBackend backend) => VoiceModeController(
+        backend: backend,
+        microphone: FakeMic(),
+        speaker: FakeSpeaker(),
+        vad: const VoiceVadSettings(tick: Duration(milliseconds: 10), idleRestart: Duration(seconds: 30)),
+        pollInterval: const Duration(milliseconds: 20),
+        noticeEvery: const Duration(milliseconds: 40),
+      );
+
+  test('automático: the owner role looks at the result right away', () async {
+    final backend = FakeBackend()
+      ..mode = VoiceNoticeMode.auto
+      ..notices.add(const VoiceNotice(
+          id: 'r1', kind: 'finished', roleId: 'tesorero', mode: VoiceNoticeMode.auto,
+          speech: 'Terminó lo de PATSA. Quedó en dev.'));
+    final controller = noticeController(backend);
+    await controller.start();
+    expect(controller.noticeMode, VoiceNoticeMode.auto);
+    expect(controller.resultsSupported, isTrue);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(backend.acked, <String>['r1']);
+    expect(backend.openedResults, <(String, String?, String?)>[('r1', null, 'auto')]);
+    final said = backend.spoken.map((e) => e.$2).join(' ');
+    // The analysis of the role, not the canned notice.
+    expect(said, contains('Me llegó lo de PATSA'));
+    expect(said, isNot(contains('Terminó lo de PATSA')));
+    expect(backend.spoken.first.$1, 'es-UY-MateoNeural');
+    controller.dispose();
+  });
+
+  test('semiautomático: asks first and does not open it by itself', () async {
+    final backend = FakeBackend()
+      ..mode = VoiceNoticeMode.semi
+      ..pendingResults = <VoiceResult>[patsaResult]
+      ..notices.add(const VoiceNotice(
+          id: 'r1', kind: 'finished', roleId: 'tesorero', mode: VoiceNoticeMode.semi,
+          speech: 'Me llegó la respuesta de PATSA. ¿Querés que la veamos?'));
+    final controller = noticeController(backend);
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(backend.spoken.map((e) => e.$2).join(' '), contains('¿Querés que la veamos?'));
+    expect(backend.acked, <String>['r1']);
+    expect(backend.openedResults, isEmpty);
+    // It stays on the pending list until opened.
+    expect(controller.results.map((r) => r.id), <String>['r1']);
+    controller.dispose();
+  });
+
+  test('manual: the list opens a result with what Bruno asks, or archives it', () async {
+    final backend = FakeBackend()
+      ..mode = VoiceNoticeMode.manual
+      ..pendingResults = <VoiceResult>[
+        patsaResult,
+        const VoiceResult(id: 'r2', kind: 'decision', done: false, projectName: 'Polo', roleId: 'encargado'),
+      ];
+    final controller = noticeController(backend);
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(controller.results.length, 2);
+    await controller.openResult(controller.results.first, text: 'revisalo y pensalo en corto');
+    expect(backend.openedResults, <(String, String?, String?)>[('r1', 'revisalo y pensalo en corto', 'manual')]);
+    expect(controller.lines.first.text, 'revisalo y pensalo en corto');
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(backend.spoken.map((e) => e.$2).join(' '), contains('Me llegó lo de PATSA'));
+    expect(controller.lines.last.speaker, 'Tesorero');
+    await controller.archiveResult(controller.results.single);
+    expect(backend.seenResults, <String>['r2']);
+    expect(controller.results, isEmpty);
+    await controller.setNoticeMode(VoiceNoticeMode.auto);
+    expect(backend.modesSet, <VoiceNoticeMode>[VoiceNoticeMode.auto]);
+    controller.dispose();
+  });
+
+  testWidgets('pending list: badge, expand, ask and open with the role', (tester) async {
+    final backend = FakeBackend()
+      ..mode = VoiceNoticeMode.manual
+      ..pendingResults = <VoiceResult>[patsaResult];
+    await tester.pumpWidget(MaterialApp(
+      home: VoiceModeScreen(
+        keepScreenOn: false,
+        inputModeStore: MemoryVoiceInputModeStore(),
+        bluetoothProbe: () async => false,
+        controllerFactory: () => _controller(backend, FakeMic(), FakeSpeaker()),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('voice-notice-mode')), findsOneWidget);
+    expect(find.text('Manual'), findsOneWidget);
+    expect(find.text('1'), findsOneWidget); // badge
+    await tester.tap(find.text('Auto'));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(backend.modesSet, <VoiceNoticeMode>[VoiceNoticeMode.auto]);
+    await tester.tap(find.byKey(const ValueKey('voice-pending-button')));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(find.byKey(const ValueKey('voice-result-r1')), findsOneWidget);
+    expect(find.text('Tesorero · Terminado'), findsOneWidget);
+    await tester.tap(find.text('PATSA'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Cambiar el título del login'), findsOneWidget);
+    await tester.enterText(find.byKey(const ValueKey('voice-result-text')), 'mirá si falta QA');
+    await tester.tap(find.byKey(const ValueKey('voice-result-open')));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(backend.openedResults, <(String, String?, String?)>[('r1', 'mirá si falta QA', 'manual')]);
+    expect(find.byKey(const ValueKey('voice-result-r1')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 50));
   });
 
   test('reports missing microphone permission', () async {

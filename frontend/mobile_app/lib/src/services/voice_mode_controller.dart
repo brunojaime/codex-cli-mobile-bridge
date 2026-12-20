@@ -90,9 +90,22 @@ abstract class VoiceBackend {
       Future<VoiceTurn>.error(UnsupportedError('voice stream'));
   Future<void> cancelStream(String streamId) async {}
 
-  /// Encargado's news about delegated project chats, one at a time.
+  /// Results of executions, announced one at a time.
   Future<VoiceNotice?> nextNotice();
   Future<void> ackNotice(String noticeId);
+
+  /// Pending results (unseen first). Empty on Bridges without executions.
+  Future<List<VoiceResult>> results() async => const <VoiceResult>[];
+
+  /// How results reach Bruno (kept by the Bridge). Null: not supported.
+  Future<VoiceNoticeMode?> noticeMode() async => null;
+  Future<void> setNoticeMode(VoiceNoticeMode mode) async {}
+
+  /// The role that launched the execution looks at its result with Bruno.
+  Future<VoiceTurn> openResult(String resultId,
+          {String? text, String? via, String? output}) =>
+      Future<VoiceTurn>.error(UnsupportedError('voice results'));
+  Future<void> markResultSeen(String resultId) async {}
 }
 
 class VoiceJobState {
@@ -258,6 +271,15 @@ class VoiceModeController extends ChangeNotifier {
   VoiceInputMode inputMode;
   VoiceOutputMode outputMode;
 
+  /// How results of executions reach Bruno.
+  VoiceNoticeMode noticeMode = VoiceNoticeMode.semi;
+
+  /// The Bridge supports executions and notice modes.
+  bool resultsSupported = false;
+
+  /// Pending results of executions (unseen first): the «Pendientes» list.
+  List<VoiceResult> results = const <VoiceResult>[];
+
   /// The written conversation (newest last), in every mode.
   final List<VoiceLine> lines = <VoiceLine>[];
   final Map<String, VoiceLine> _replyLines = <String, VoiceLine>{};
@@ -281,6 +303,8 @@ class VoiceModeController extends ChangeNotifier {
   bool _polling = false;
   bool _checkingNotice = false;
   DateTime? _lastNoticeCheck;
+  DateTime? _lastResultsCheck;
+  bool _checkingResults = false;
   final Set<String> _noticesQueued = <String>{};
 
   // Live audio stream of the current utterance.
@@ -304,6 +328,14 @@ class VoiceModeController extends ChangeNotifier {
       _fail('Necesito permiso de micrófono.');
       return;
     }
+    try {
+      final mode = await _backend.noticeMode();
+      if (mode != null) {
+        noticeMode = mode;
+        resultsSupported = true;
+      }
+    } catch (_) {}
+    unawaited(refreshResults());
     _pollTimer = Timer.periodic(pollInterval, (_) => unawaited(_pollJobs()));
     if (announceNoticesOnStart) {
       await _checkNotice();
@@ -355,6 +387,71 @@ class VoiceModeController extends ChangeNotifier {
       }
     }
     _notify();
+  }
+
+  /// Automático, semiautomático o manual (kept by the Bridge).
+  Future<void> setNoticeMode(VoiceNoticeMode mode) async {
+    if (mode == noticeMode) return;
+    final previous = noticeMode;
+    noticeMode = mode;
+    _notify();
+    try {
+      await _backend.setNoticeMode(mode);
+    } catch (_) {
+      noticeMode = previous;
+      statusText = 'No pude cambiar el modo de avisos';
+      _notify();
+    }
+  }
+
+  /// Reload the pending list now (also every few seconds while open).
+  Future<void> refreshResults() async {
+    if (_checkingResults || _disposed) return;
+    _checkingResults = true;
+    _lastResultsCheck = DateTime.now();
+    try {
+      final fresh = await _backend.results();
+      results = fresh.where((r) => !r.seen).toList();
+      if (fresh.isNotEmpty) resultsSupported = true;
+      _notify();
+    } catch (_) {
+      // Older Bridges: no list.
+    } finally {
+      _checkingResults = false;
+    }
+  }
+
+  /// Bruno opens a pending result from the list, optionally saying what to do.
+  Future<void> openResult(VoiceResult result, {String? text}) async {
+    if (_disposed) return;
+    final asked = text?.trim() ?? '';
+    results = results.where((r) => r.id != result.id).toList();
+    _addLine(VoiceLine(
+        speaker: 'Vos',
+        text: asked.isEmpty ? 'Ver lo de ${result.projectName}' : asked));
+    phase = VoicePhase.sending;
+    statusText = 'Mandando…';
+    _notify();
+    try {
+      final turn = await _backend.openResult(result.id,
+          text: asked.isEmpty ? null : asked, via: 'manual', output: _output);
+      _accept(turn, echo: false);
+    } catch (_) {
+      statusText = 'No pude abrirlo, probá de nuevo';
+      unawaited(refreshResults());
+    }
+    await _listen();
+  }
+
+  /// Archive a result without discussing it.
+  Future<void> archiveResult(VoiceResult result) async {
+    results = results.where((r) => r.id != result.id).toList();
+    _notify();
+    try {
+      await _backend.markResultSeen(result.id);
+    } catch (_) {
+      unawaited(refreshResults());
+    }
   }
 
   /// Send a typed message to the team.
@@ -735,10 +832,20 @@ class VoiceModeController extends ChangeNotifier {
         return;
       }
       _noticesQueued.add(notice.id);
-      // The role that owns the job says it; the Encargado otherwise.
+      // The role that launched the execution says it; the Encargado otherwise.
       final speaker = roles.firstWhere((r) => r.id == notice.roleId,
           orElse: () => roles.firstWhere((r) => r.isDefault,
               orElse: () => activeRole ?? roles.first));
+      if (notice.mode == VoiceNoticeMode.auto) {
+        // Automático: the role looks at it right away and tells what it found.
+        await _backend.ackNotice(notice.id).catchError((_) {});
+        final turn = await _backend.openResult(notice.id,
+            via: 'auto', output: _output);
+        results = results.where((r) => r.id != notice.id).toList();
+        _accept(turn, echo: false);
+        _notify();
+        return;
+      }
       _addLine(VoiceLine(
           speaker: speaker.name, text: notice.speech.trim(), roleId: speaker.id));
       _queue.add(_Utterance(speaker, notice.speech.trim(),
@@ -752,6 +859,11 @@ class VoiceModeController extends ChangeNotifier {
   }
 
   Future<void> _pollJobs() async {
+    final now = DateTime.now();
+    if (_lastResultsCheck == null ||
+        now.difference(_lastResultsCheck!) >= noticeEvery) {
+      unawaited(refreshResults());
+    }
     if (_pending.isEmpty) {
       await _checkNotice();
       return;
