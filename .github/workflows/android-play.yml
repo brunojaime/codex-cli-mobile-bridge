@@ -7,6 +7,9 @@ on:
   push:
     tags:
       - "android-play-v*"
+    # Feature branches build a NON-publishable test APK for the emulator.
+    branches:
+      - "feat/android-auto*"
   workflow_dispatch:
     inputs:
       api_base_url:
@@ -57,7 +60,7 @@ jobs:
         id: build
         shell: bash
         env:
-          OVERRIDE: ${{ github.event.inputs.api_base_url }}
+          OVERRIDE: ${{ github.event.inputs.api_base_url || (github.ref_type == 'branch' && github.event_name == 'push' && 'http://10.0.2.2:8766') || '' }}
           PROD_URL: ${{ vars.API_BASE_URL }}
         run: |
           version=$(awk '/^version:/ { print $2; exit }' frontend/mobile_app/pubspec.yaml)
