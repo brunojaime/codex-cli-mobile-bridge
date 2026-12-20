@@ -22,7 +22,13 @@ from backend.app.application.services.voice_delegation_service import (
     ROLE_LABELS,
     delegated_push_text,
     delegation_meta_for_session,
+    result_id_for_session,
+    spoken_excerpt,
 )
+from backend.app.application.services.voice_mode_service import car_job_role
+
+# Android Auto reads car messages aloud: a little longer than a phone preview.
+CAR_MESSAGE_LIMIT = 700
 
 NOTICE_KINDS = {
     "Necesita atención": "failed",
@@ -354,6 +360,32 @@ class PushNotificationService:
                     "role_id": role_id,
                     "role_label": label or "",
                 }
+                result_id = result_id_for_session(
+                    getattr(self.settings, "voice_mode_delegation_state_path", None),
+                    row["session_id"],
+                )
+                if result_id:
+                    extra["result_id"] = result_id
+            else:
+                car_role = car_job_role(
+                    getattr(self.settings, "voice_mode_state_path", None),
+                    row["job_id"],
+                )
+                if car_role:
+                    # Bruno answered from the car: the role's reply goes back as a
+                    # message that Android Auto reads aloud.
+                    label = ROLE_LABELS.get(car_role) or car_role.capitalize()
+                    title = label
+                    body = (
+                        spoken_excerpt(row["content"] or "", CAR_MESSAGE_LIMIT)
+                        or "Quedó listo."
+                    )
+                    status = "Respuesta"
+                    extra = {
+                        "car_message": True,
+                        "role_id": car_role,
+                        "role_label": label,
+                    }
             return {
                 "event_id": event_id,
                 "test": False,
