@@ -71,7 +71,7 @@ por defecto `semi`), elegible en la pantalla Equipo.
 - Un resultado queda pendiente hasta que se abre o archiva. Un resultado nuevo
   de la misma ejecución reemplaza al anterior sin ver.
 
-### Pendientes por rol (20/12/2026, app 1.0.0+206)
+### Pendientes por rol (20/12/2026, app 1.0.0+207)
 
 - Cada resultado guarda el rol que lanzó la ejecución (`role_id`). La lista y
   los avisos se separan por rol: `GET /voice/results?role=ingeniera` devuelve
@@ -88,7 +88,7 @@ por defecto `semi`), elegible en la pantalla Equipo.
 - App: cada rol muestra su contador en la pantalla Equipo; «Pendientes» abre
   los del rol en pantalla, con selector de rol en la hoja.
 
-### Modo leer como chat de lectura (app 1.0.0+206)
+### Modo leer como chat de lectura (app 1.0.0+207)
 
 - En «Leer» la charla ocupa casi toda la pantalla (letra 18, interlineado
   amplio, burbujas anchas, scroll con la respuesta nueva abajo, a la vista).
