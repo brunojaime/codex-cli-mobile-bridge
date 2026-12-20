@@ -1,27 +1,89 @@
-# Encargado que delega (modo voz)
+# Equipo: charlar con el rol y ejecutar sólo con la orden de Bruno (20/12/2026)
 
-Bruno le habla al Encargado (o a otro rol del modo voz). Un pedido sobre un proyecto abre (o reutiliza, 24 h) un chat «Encargo · <proyecto>» en ese proyecto con el pedido completo; el rol no trabaja ni gasta turnos mientras tanto.
+Reemplaza el modelo del 18/12 («cada pedido se delega solo en un chat del
+proyecto»). Pedido de Bruno: hablar directo con el Encargado, la Vendedora, el
+Tesorero o la Ingeniera; que el rol se meta en el proyecto, investigue y
+responda; y que sólo cuando él diga explícitamente «listo, mandalo a ejecutar»
+se lance la ejecución.
 
-- Tablero durable en `VOICE_MODE_DELEGATION_STATE_PATH` (por defecto `.data/voice_delegations.json`): proyecto, pedido, chat hijo, rol dueño (`role`), estado (trabajando, esperando_decision, terminado, fallo) y último resumen. Sobrevive a la rotación de 2 h y a reinicios.
-- Un hilo del backend refresca el tablero; al terminar el hijo se encola un aviso (`GET /voice/notices/next`, `POST /voice/notices/{id}/ack`, con `role_id`) y sale el push habitual del Bridge («Terminó lo de X»). Los avisos se entregan de a uno y los dice la voz del rol dueño (Encargado si no se sabe).
-- «Pasalo a QA» / «perfecto, ahora…» van al MISMO chat hijo. Si el hijo escribe `DECISIÓN:` el aviso es de tipo decision y la próxima respuesta de Bruno vuelve al hijo (y sigue con el rol que la pidió).
-- Ambigüedad: un seguimiento sin proyecto («dale», «pasalo a QA») con dos o más trabajos recientes y sin foco claro (no habló de ninguno en los últimos 10 minutos), o con dos o más esperando decisión, no va al último: responde «¿Cuál, PATSA o Polo Barber?» y guarda la frase (10 minutos). Si contesta con un proyecto («PATSA», «el de Polo», «el primero»), la frase original va a ese chat; otra frase cualquiera descarta la pregunta.
-- Chat nuevo: «en un chat nuevo», «aparte», «de cero», «por separado», «en otro chat» crean un hijo nuevo aunque haya uno reutilizable («aparte de…» no cuenta).
-- «¿Qué quedó pendiente?», «¿qué hay?», «¿cómo van las cosas?»: lista hablada corta de todos los trabajos de todos los roles, desde el tablero y sin despertar chats: primero lo que espera decisión (con la pregunta), después lo terminado que no escuchó (con el resumen; esos avisos ya no se repiten), después lo que está en curso y al final lo que falló. Varios del mismo proyecto se agrupan («dos en PATSA»).
-- «¿Cómo va X?» responde desde el tablero y el último texto del hijo, sin despertarlo, con cualquier rol.
-- Otros roles (Vendedora, Tesorero, Ingeniera): un pedido de trabajo sobre un proyecto (no una pregunta, cuatro palabras o más) lo delegan en un chat hijo propio («Encargo · Vendedora · …»), con el mismo tablero y el campo `role`. Cada rol reutiliza sólo sus propios chats. Las preguntas cortas y la charla siguen en el chat del rol. Brief del hijo: Vendedora y Tesorero nunca envían nada a terceros (clientes, prospectos, WhatsApp, Instagram, correo, redes) ni cobran, facturan con CAE en producción o mueven plata real sin el sí de Bruno: lo dejan como borrador y lo piden como `DECISIÓN:`. La Ingeniera delega cambios de plataforma (SDK, paquetes, fábrica) y al terminar ofrece pasarlo a los clientes con `CLIENTES:` (fan-out existente). `POST /voice/delegations` acepta `role` y `new_chat`.
-- Pedidos de plataforma/SDK del Encargado van a la Ingeniera (su voz dice el aviso).
-- `VOICE_MODE_DELEGATION_ENABLED=false` lo apaga; `VOICE_MODE_PROJECT_ALIASES` mapea nombres dichos a carpetas.
-- El hijo no publica QA/prod sin el OK de Bruno.
+## Charla
 
-## Notificación con «Escuchar» y «Leer» (app 1.0.0+194)
+- Ninguna frase se delega por reglas de texto. Todo va al agente del rol, que
+  investiga él mismo cualquier proyecto (código, docs, informes, `git log`,
+  `git status`) por su ruta. La lista «carpeta: ruta» de los proyectos va en el
+  primer turno de cada sesión; los siguientes llevan sólo el tablero y las
+  reglas de voz/lectura.
+- El rol no modifica archivos, no hace commits, no publica ni manda mensajes:
+  eso es una ejecución. Si conviene cambiar algo, lo propone y espera.
 
-- El push del Bridge en Android ya es data-only (el worker borra `notification` y manda prioridad alta) y la app arma la notificación local. El evento (`GET /notifications/events/{id}`) de un chat «Encargo · …» trae ahora `delegated: true`, `notice_kind` (finished, decision, failed) y `role_id`; los demás pushes no cambian.
-- La notificación de un trabajo delegado muestra dos acciones: **Escuchar** abre la app en el modo voz y el aviso se dice enseguida, antes de abrir el micrófono, con la voz del rol dueño; **Leer** abre el chat escrito del proyecto, sin voz.
-- La elección queda guardada en el teléfono (`delegated_notice_open_mode_v1`) hasta cambiarla. Tocar la notificación sin botón sigue la última preferencia (por defecto «texto», como antes). El modo voz tiene el interruptor «Avisos de trabajos: escucharlos / leerlos en el chat».
+## Ejecución
 
-## Verificación 18/12/2026
+- Con la orden explícita, el rol llama a `POST /voice/executions`
+  (`role`, `project`, `brief`). El `brief` es el pedido completo armado por el
+  rol (objetivo, decisiones, detalles, lo investigado, cómo se verifica); el
+  Bridge le suma la charla textual reciente de la sesión del rol.
+- Barrera determinística: si lo último que dijo Bruno en esa sesión no es una
+  orden (una pregunta como «¿qué opinás de hacer el commit?»), responde 409 y el
+  rol tiene que preguntar. Cuentan imperativos («mandalo», «hacelo», «dale»,
+  «pasalo a QA», «corregilo»), o empezar con «sí / listo / ok». El criterio de
+  cuándo lanzar es del rol (Claude); la barrera sólo frena lo evidente.
+- El chat de ejecución se llama «Encargo · …» (así lo siguen el push y los
+  botones Escuchar/Leer). Cierra con `PARA BRUNO: …` y la bandera
+  `EJECUCIÓN: TERMINADA` cuando terminó todo; `DECISIÓN: …` si necesita a
+  Bruno. Sin bandera ni decisión queda «detenido».
+- Para seguir la misma ejecución (responder su decisión, «pasalo a QA»,
+  corregir): `POST /voice/executions/{id}/message`, con la misma barrera.
+- `POST /voice/delegations` y `/voice/delegations/{id}/message` quedan como
+  alias con la misma barrera.
 
-- Pruebas: `tests/test_voice_delegation.py`, `tests/test_voice_mode.py` y `tests/test_push_notifications.py` en verde (53). Flutter: `voice_mode_controller_test`, `delegated_notice_test` (nuevo), `chat_notification_navigation_test` y el resto de pruebas de notificaciones en verde; `flutter analyze` sin issues nuevos (79, todos avisos de deprecación de Material previos). La suite completa de Flutter tiene 15 fallos previos (project_secrets_sheet y widget_test) que también fallan en la base.
-- Backend aislado (puerto 8001, Claude Sonnet 5.5, dos repos de juguete patsa y polo-barber): dos trabajos esperando decisión → «sí» → «¿Cuál, PATSA o Polo Barber?» → «PATSA» → el «sí» llegó al chat de PATSA, que hizo el commit; «en PATSA, en un chat nuevo, …» abrió otro chat aunque había uno; «¿Qué quedó pendiente?» y «¿Qué hay?» respondieron desde el tablero en el orden pedido sin repetir avisos; la Vendedora delegó en su propio chat de Polo Barber, el hijo no envió nada y pidió DECISIÓN, el aviso salió con `role_id` vendedora, «no, no lo mandes» siguió con la Vendedora (role_source notice) y volvió al mismo hijo, y «¿cómo va?» respondió desde la Vendedora.
-- No verificado en un teléfono: botones «Escuchar»/«Leer», apertura del modo voz desde la notificación, voz del rol y preferencia guardada sólo se probaron con pruebas de unidad y widget. Tampoco se probó el push real.
+## Pin y compactación
+
+- El tablero (`VOICE_MODE_DELEGATION_STATE_PATH`) guarda cada ejecución como
+  pin. Un hilo del backend mira cada 5 s los chats de ejecución, también con la
+  app cerrada; el primer final de cada respuesta crea un **resultado** (una sola
+  vez por mensaje).
+- Tras lanzar (o seguir) una ejecución, la sesión del rol se compacta en
+  segundo plano cuando queda libre: resumen con Sonnet (las ejecuciones en una
+  línea, lo demás vigente) y la charla sigue en una sesión nueva con ese
+  resumen y el tablero. Si Bruno sigue hablando mientras se calcula, se
+  reintenta en la próxima vuelta sin perder nada.
+
+## Resultados y modos de aviso
+
+Modo en `GET/PUT /voice/settings` (`notice_mode`: `auto`, `semi`, `manual`;
+por defecto `semi`), elegible en la pantalla Equipo.
+
+- **Automático:** `GET /voice/notices/next` lo entrega con `mode: auto`; la app
+  lo abre enseguida (`POST /voice/results/{id}/open`, `via: auto`) y el rol que
+  lanzó la ejecución lo cuenta y analiza («Me llegó lo de PATSA…»), aunque
+  estuvieran hablando de otra cosa. Lo que Bruno diga después sigue con ese rol.
+- **Semiautomático:** el aviso es «Me llegó la respuesta de PATSA. ¿Querés que
+  la veamos?». Un «sí» dentro de 3 minutos, antes de hablar de otra cosa, lo
+  abre con el rol dueño; «no» responde «queda en pendientes» sin gastar un
+  turno; cualquier otra frase sigue la charla normal y el resultado queda
+  pendiente.
+- **Manual:** no se anuncia nada; sólo la lista.
+- **Pendientes:** `GET /voice/results` (sin ver primero; `?all=true` incluye los
+  vistos). En la app, botón «Pendientes» con contador: cada resultado se
+  expande (qué se mandó, qué respondió), se le puede escribir qué hacer
+  («revisalo, pensalo corto») y «Verlo con <rol>» lo abre en la sesión del rol
+  dueño. «Archivar» → `POST /voice/results/{id}/seen`.
+- Un resultado queda pendiente hasta que se abre o archiva. Un resultado nuevo
+  de la misma ejecución reemplaza al anterior sin ver.
+
+## Verificación 20/12/2026
+
+- Pruebas: `tests/test_voice_delegation.py` (reescrito), `tests/test_voice_mode.py`,
+  `tests/test_push_notifications.py`: 53 en verde. Flutter
+  `voice_mode_controller_test` 25 en verde (automático, semiautomático, manual,
+  lista con expandir/escribir/abrir).
+- Bridge aislado (puerto 8001, Claude Sonnet 5.5, repos de juguete PATSA y Polo
+  Barber): el Encargado investigó el login de PATSA sin abrir chats; con «Listo,
+  mandalo a ejecutar» lanzó la ejecución con el pedido completo; la sesión se
+  compactó; el chat de ejecución cerró con la bandera; semiautomático «no» dejó
+  el resultado pendiente; abierto desde la lista con una indicación, el
+  Encargado lo revisó con criterio propio; «sumale el viewport, dale, mandalo»
+  fue al mismo chat de ejecución; en automático, el resultado lo contó el
+  Encargado mientras se hablaba con el Tesorero; el Tesorero lanzó precios de
+  Polo y el «sí, veamos» se lo abrió a él. La barrera frenó con 409 un intento
+  de lanzar después de una pregunta.

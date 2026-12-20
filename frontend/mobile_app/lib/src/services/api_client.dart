@@ -2559,6 +2559,61 @@ class ApiClient {
         '$baseUrl/voice/notices/${Uri.encodeComponent(noticeId)}/ack'));
   }
 
+  /// Pending execution results (unseen first); empty on older Bridges.
+  Future<List<VoiceResult>> listVoiceResults() async {
+    final response = await _client.get(Uri.parse('$baseUrl/voice/results'));
+    if (response.statusCode == 404) return const <VoiceResult>[];
+    if (response.statusCode != 200) {
+      throw Exception('Failed to fetch voice results: ${response.statusCode}');
+    }
+    final payload = jsonDecode(response.body) as Map<String, dynamic>;
+    return ((payload['items'] as List<dynamic>?) ?? const <dynamic>[])
+        .map((item) => VoiceResult.fromJson(item as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<VoiceNoticeMode?> getVoiceNoticeMode() async {
+    final response = await _client.get(Uri.parse('$baseUrl/voice/settings'));
+    if (response.statusCode != 200) return null;
+    final payload = jsonDecode(response.body) as Map<String, dynamic>;
+    return voiceNoticeModeFrom(payload['notice_mode'] as String?);
+  }
+
+  Future<void> setVoiceNoticeMode(VoiceNoticeMode mode) async {
+    final response = await _client.put(
+      Uri.parse('$baseUrl/voice/settings'),
+      headers: const <String, String>{'Content-Type': 'application/json'},
+      body: jsonEncode(<String, String>{'notice_mode': mode.name}),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('Failed to set notice mode: ${response.statusCode}');
+    }
+  }
+
+  /// The role that launched the execution looks at its result with Bruno.
+  Future<VoiceTurn> openVoiceResult(String resultId,
+      {String? text, String? via, String? output}) async {
+    final response = await _client.post(
+      Uri.parse(
+          '$baseUrl/voice/results/${Uri.encodeComponent(resultId)}/open'),
+      headers: const <String, String>{'Content-Type': 'application/json'},
+      body: jsonEncode(<String, String>{
+        if (text != null && text.trim().isNotEmpty) 'text': text.trim(),
+        if (via != null) 'via': via,
+        if (output != null) 'output': output,
+      }),
+    );
+    if (response.statusCode != 202) {
+      throw VoiceTurnException(response.statusCode, response.body);
+    }
+    return VoiceTurn.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<void> markVoiceResultSeen(String resultId) async {
+    await _client.post(Uri.parse(
+        '$baseUrl/voice/results/${Uri.encodeComponent(resultId)}/seen'));
+  }
+
   Future<Map<String, dynamic>> getVoiceJob(String jobId) async {
     final response = await _client.get(
       Uri.parse('$baseUrl/voice/jobs/${Uri.encodeComponent(jobId)}'),

@@ -72,6 +72,23 @@ class ApiVoiceBackend implements VoiceBackend {
   Future<void> ackNotice(String noticeId) => _api.ackVoiceNotice(noticeId);
 
   @override
+  Future<List<VoiceResult>> results() => _api.listVoiceResults();
+
+  @override
+  Future<VoiceNoticeMode?> noticeMode() => _api.getVoiceNoticeMode();
+
+  @override
+  Future<void> setNoticeMode(VoiceNoticeMode mode) => _api.setVoiceNoticeMode(mode);
+
+  @override
+  Future<VoiceTurn> openResult(String resultId,
+          {String? text, String? via, String? output}) =>
+      _api.openVoiceResult(resultId, text: text, via: via, output: output);
+
+  @override
+  Future<void> markResultSeen(String resultId) => _api.markVoiceResultSeen(resultId);
+
+  @override
   Future<List<int>> speech(String text, {required String voice}) async {
     final clip = await _api.synthesizeSpeech(text, voice: voice, rate: '+20%');
     return clip.audioBytes;

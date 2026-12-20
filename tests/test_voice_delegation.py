@@ -11,11 +11,10 @@ from backend.app.application.services.voice_delegation_service import (
     ProjectDirectory,
     Project,
     delegated_push_text,
-    is_follow_up,
-    is_overview_question,
-    is_status_question,
-    wants_new_chat,
+    is_done,
+    is_explicit_order,
     marker_line,
+    offer_answer,
     project_display_name,
 )
 from backend.app.application.services.voice_mode_service import VoiceModeService
@@ -153,20 +152,396 @@ def _spoken(voice: VoiceModeService, turn) -> str:
     return view["response"]
 
 
+
 # -- helpers ----------------------------------------------------------------
+
+def _launch(voice, bridge, project: str, brief: str, *, role: str = "Encargado", order: str = "listo, mandalo a ejecutar") -> str:
+    """Bruno charla, da la orden y el rol lanza (como haría con curl)."""
+    turn = voice.submit_text(f"{role}, {order}")
+    bridge.finish(turn.session_id, "Lo lanzo.")
+    out = voice.launch_execution(role_id=turn.role.id, project=project, brief=brief)
+    return out["session_id"]
+
+
+def _child_exec(bridge, session_id: str) -> str:
+    return next(x["exec"] for x in bridge.submitted if x["session_id"] == session_id)
+
 
 def test_text_helpers() -> None:
     assert project_display_name("patsa") == "PATSA"
     assert project_display_name("polo-barber") == "Polo Barber"
-    assert project_display_name("rd-gestion-hse") == "RD Gestion HSE"
     assert marker_line("Hecho.\n**PARA BRUNO:** Quedó en dev.", "PARA BRUNO:") == "Quedó en dev."
     assert marker_line("DECISION: ¿azul o verde?", "DECISIÓN:") == "¿azul o verde?"
-    assert is_status_question("¿Cómo va PATSA?")
-    assert is_status_question("en qué anda lo de Polo")
-    assert not is_status_question("modificá el login de PATSA")
-    assert is_follow_up("perfecto, pasalo a QA")
-    assert is_follow_up("dale")
-    assert not is_follow_up("qué tenemos mañana")
+    assert is_done("Listo.\nPARA BRUNO: hecho\nEJECUCIÓN: TERMINADA")
+    assert is_done("**EJECUCION:** terminada.")
+    assert not is_done("Me frené porque falta la clave.")
+    for order in (
+        "listo, mandalo a ejecutar", "dale, hacelo", "sí", "ejecutalo", "pasalo a QA",
+        "ok, lanzalo", "listo, mandá a ejecutar", "Sumale el viewport en esa misma ejecución, dale, mandalo.",
+        "Fondo azul y texto blanco, y agregale lang es. Lo demás no. Listo, mandalo a ejecutar.",
+        "sí, ¿por qué no?", "corregilo y seguí", "dale, la azul, mandásela",
+    ):
+        assert is_explicit_order(order), order
+    for chat in (
+        "¿cómo viene el login de PATSA?", "qué te parece el diseño", "contame qué encontraste",
+        "¿qué opinás de hacer el commit de Polo?", "Bien. Que diga Bienvenido. ¿Cambiarías algo más?",
+        "no lo hagas todavía", "no lo mandes", "¿lo mandamos?", "hay que ejecutar eso en algún momento",
+    ):
+        assert not is_explicit_order(chat), chat
+    assert offer_answer("sí") == "yes" and offer_answer("dale, veamos") == "yes"
+    assert offer_answer("no, después") == "no" and offer_answer("ahora no") == "no"
+    assert offer_answer("che, ¿cómo va la facturación de A Las Brasas este mes?") is None
+
+
+def test_push_wording_for_execution_chats() -> None:
+    assert delegated_push_text("Voz · Encargado", "patsa", "x", "completed") is None
+    done = delegated_push_text("Encargo · cambiar", "patsa", "PARA BRUNO: Quedó en dev.\nEJECUCIÓN: TERMINADA", "completed")
+    assert done == ("Terminó lo de PATSA", "Quedó en dev.", "Trabajo finalizado")
+    stopped = delegated_push_text("Encargo · cambiar", "patsa", "Falta la clave de Play.", "completed")
+    assert stopped[0] == "Lo de PATSA se detuvo"
+    decision = delegated_push_text("Encargo · cambiar", "patsa", "DECISIÓN: ¿azul o verde?", "completed")
+    assert decision == ("PATSA necesita tu decisión", "¿azul o verde?", "Necesita tu decisión")
+    failed = delegated_push_text("Encargo · cambiar", "patsa", "error", "failed")
+    assert failed[2] == "Necesita atención"
+
+
+# -- charlar sin delegar ------------------------------------------------------
+
+def test_talking_about_a_project_never_opens_another_chat(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    turn = voice.submit_text("Encargado, modificá el título del login en PATSA para que diga Bienvenido")
+    # Es un turno normal del Encargado: investiga y responde él, nada se delega.
+    assert turn.role.id == "encargado" and turn.delegation_action is None
+    assert len(bridge.sessions) == 1
+    session = bridge.sessions[turn.session_id]
+    assert session.title == "Voz · Encargado" and session.workspace_path == "/ws/nienfos-platform"
+    first = bridge.submitted[-1]["exec"]
+    assert "investigalo vos mismo" in first
+    assert "patsa: /ws/patsa" in first and "polo-barber: /ws/polo-barber" in first
+    assert "work-patsa-guia" not in first  # clones de trabajo no son proyectos
+    assert "/voice/executions" in first and "orden explícita" in first
+    assert first.endswith("Bruno dice: modificá el título del login en PATSA para que diga Bienvenido")
+    assert delegation.board() == []
+    # El segundo turno de la misma sesión no repite el manual, sí el tablero.
+    bridge.finish(turn.session_id, "Miré el login: el título está en el layout. ¿Lo mando a ejecutar?")
+    clock[0] += timedelta(minutes=1)
+    again = voice.submit_text("¿y qué color tiene el botón?")
+    assert again.session_id == turn.session_id and again.role_source == "continued"
+    second = bridge.submitted[-1]["exec"]
+    assert "investigalo vos mismo" not in second
+    assert "ejecutás sólo con su orden explícita" in second and "No hay ejecuciones lanzadas." in second
+    assert len(bridge.sessions) == 1
+
+
+def test_launch_needs_brunos_explicit_order(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    turn = voice.submit_text("Encargado, ¿cómo viene el login de PATSA?")
+    bridge.finish(turn.session_id, "Revisé: falta el título.")
+    try:
+        voice.launch_execution(role_id="encargado", project="patsa", brief="Cambiar el título del login")
+    except PermissionError as exc:
+        assert "orden" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("must refuse without an order")
+    assert delegation.board() == []
+    clock[0] += timedelta(minutes=1)
+    voice.submit_text("listo, mandalo a ejecutar")
+    out = voice.launch_execution(role_id="encargado", project="patsa", brief="Cambiar el título del login a Bienvenido")
+    assert out["action"] == "launched" and out["speech"].startswith("Lancé la ejecución en PATSA")
+
+
+def test_execution_gets_the_whole_context_and_the_pin_waits(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    t1 = voice.submit_text("Encargado, en PATSA quiero que el login diga Bienvenido")
+    bridge.finish(t1.session_id, "Encontré el título en el layout del login. ¿En azul?")
+    clock[0] += timedelta(minutes=1)
+    t2 = voice.submit_text("sí, en azul, y mandalo a ejecutar")
+    out = voice.launch_execution(
+        role_id="encargado", project="patsa",
+        brief="Cambiar el título del login de PATSA a «Bienvenido» en azul; verificar en dev.",
+    )
+    child = bridge.sessions[out["session_id"]]
+    assert child.workspace_path == "/ws/patsa" and child.title.startswith("Encargo · Cambiar el título")
+    sent = _child_exec(bridge, child.id)
+    assert "orden explícita de ejecutarlo" in sent
+    assert "Cambiar el título del login de PATSA a «Bienvenido» en azul" in sent
+    # La charla textual viaja sola.
+    assert "Bruno: en PATSA quiero que el login diga Bienvenido" in sent
+    assert "Agente: Encontré el título en el layout del login. ¿En azul?" in sent
+    assert "EJECUCIÓN: TERMINADA" in sent and "DECISIÓN:" in sent
+    board = delegation.board()
+    assert board[0]["status"] == "trabajando" and board[0]["role"] == "encargado"
+    # El pin espera: mientras el hijo trabaja no hay resultado.
+    assert delegation.refresh() == [] and delegation.results() == []
+    # La charla sigue con el Encargado, que ve el pin en su tablero.
+    bridge.finish(t2.session_id, "Listo, lo lancé.")
+    clock[0] += timedelta(minutes=1)
+    voice.submit_text("¿qué más tenemos hoy?")
+    assert "Tus ejecuciones en curso" in bridge.submitted[-1]["exec"]
+    assert f"id {board[0]['id']} · PATSA · ejecutando" in bridge.submitted[-1]["exec"]
+
+
+def test_session_is_compacted_in_background_after_launching(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    prompts: list[tuple[str, str]] = []
+
+    def summary(system: str, prompt: str, timeout: float) -> str:
+        prompts.append((system, prompt))
+        return "Se lanzó el título de PATSA y espera resultado. Queda abierto: precios de Polo."
+
+    bridge = FakeBridge(WORKSPACES)
+    delegation = DelegationService(
+        message_service=bridge, state_path=str(tmp_path / "d.json"),
+        platform_workspace="/ws/nienfos-platform", now=lambda: clock[0],
+    )
+    voice = VoiceModeService(
+        message_service=bridge, transcribe=lambda p, **_: "", state_path=str(tmp_path / "v.json"),
+        role_workspaces={"encargado": "/ws/nienfos-platform"}, now=lambda: clock[0],
+        delegation=delegation, summary_model=summary,
+    )
+    t1 = voice.submit_text("Encargado, hablemos de los precios de Polo y del login de PATSA")
+    bridge.finish(t1.session_id, "Dale. El login de PATSA tiene el título viejo.")
+    clock[0] += timedelta(minutes=1)
+    t2 = voice.submit_text("listo, mandá a ejecutar lo de PATSA")
+    voice.launch_execution(role_id="encargado", project="patsa", brief="Cambiar el título del login de PATSA")
+    # Todavía está respondiendo: no se compacta a mitad del turno.
+    assert voice.compact_pending_sessions() == []
+    bridge.finish(t2.session_id, "Lancé la ejecución en PATSA.")
+    assert voice.compact_pending_sessions() == ["encargado"]
+    assert "Recién se lanzaron ejecuciones" in prompts[-1][0]
+    assert "PATSA" in prompts[-1][1] and "Cambiar el título del login de PATSA" in prompts[-1][1]
+    clock[0] += timedelta(minutes=1)
+    t3 = voice.submit_text("¿y los precios de Polo?")
+    assert t3.session_id != t1.session_id and t3.role.id == "encargado"
+    fresh = bridge.submitted[-1]["exec"]
+    assert "Se lanzó el título de PATSA y espera resultado" in fresh
+    assert "investigalo vos mismo" in fresh  # sesión nueva: el manual vuelve
+    assert "Tus ejecuciones en curso" in fresh
+    assert voice.compact_pending_sessions() == []
+
+
+def test_compaction_waits_if_bruno_keeps_talking(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    holder: dict = {}
+
+    def summary(system: str, prompt: str, timeout: float) -> str:
+        # Bruno habla mientras el resumen se calcula.
+        if not holder.get("talked"):
+            holder["talked"] = True
+            turn = holder["voice"].submit_text("y otra cosa más")
+            holder["bridge"].finish(turn.session_id, "Te escucho.")
+        return "resumen"
+
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    voice._summary_model = summary
+    holder.update(voice=voice, bridge=bridge)
+    _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA")
+    session_before = voice._load_state()["sessions"]["encargado"]
+    assert voice.compact_pending_sessions() == []  # la charla siguió: no se pierde
+    assert voice._load_state()["sessions"]["encargado"] == session_before
+    assert voice.compact_pending_sessions() == ["encargado"]
+
+
+# -- resultados y modos ----------------------------------------------------------
+
+def test_child_flag_decides_finished_stopped_decision_failed(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    a = _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA")
+    b = _launch(voice, bridge, "polo-barber", "Agregar el horario de verano en Polo")
+    c = _launch(voice, bridge, "sureste", "Subir las fotos nuevas de Sureste")
+    d = _launch(voice, bridge, "rd-gestion-hse", "Revisar el informe de RD")
+    bridge.finish(a, "Hecho.\nPARA BRUNO: Quedó en dev.\nEJECUCIÓN: TERMINADA")
+    bridge.finish(b, "Probé el horario pero falta la clave del calendario.")
+    bridge.finish(c, "Tengo dos fotos de portada.\nDECISIÓN: ¿la roja o la azul?")
+    bridge.finish(d, "se cortó", status="failed")
+    created = delegation.refresh()
+    kinds = {r["project_name"]: (r["kind"], r["done"]) for r in created}
+    assert kinds == {
+        "PATSA": ("finished", True),
+        "Polo Barber": ("stopped", False),
+        "Sureste": ("decision", False),
+        "RD Gestion HSE": ("failed", False),
+    }
+    statuses = {d["project_name"]: d["status"] for d in delegation.board()}
+    assert statuses == {
+        "PATSA": "terminado", "Polo Barber": "detenido",
+        "Sureste": "esperando_decision", "RD Gestion HSE": "fallo",
+    }
+    done = {d["project_name"]: d["done"] for d in delegation.board()}
+    assert done["PATSA"] is True and done["Polo Barber"] is False
+    pending = delegation.results()
+    assert len(pending) == 4 and all(not r["seen_at"] for r in pending)
+    assert "falta la clave del calendario" in next(r for r in pending if r["project_name"] == "Polo Barber")["content"]
+    assert delegation.refresh() == []  # el pin se dispara una sola vez
+
+
+def test_semi_mode_asks_and_yes_opens_it_with_the_owner_role(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    assert delegation.notice_mode() == "semi"
+    child = _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA", role="Tesorero")
+    tesorero_session = voice._load_state()["sessions"]["tesorero"]
+    clock[0] += timedelta(minutes=1)
+    talk = voice.submit_text("Vendedora, ¿qué prospectos respondieron?")
+    bridge.finish(talk.session_id, "Dos.")
+    bridge.finish(child, "Cambié el título.\nPARA BRUNO: Quedó en dev, falta QA.\nEJECUCIÓN: TERMINADA")
+    delegation.refresh()
+    notice = delegation.next_notice()
+    assert notice["mode"] == "semi" and notice["role_id"] == "tesorero"
+    assert notice["speech"] == "Me llegó la respuesta de PATSA. ¿Querés que la veamos?"
+    clock[0] += timedelta(seconds=30)
+    assert delegation.ack_notice(notice["id"])
+    assert delegation.next_notice() is None  # no se repite la pregunta
+    clock[0] += timedelta(seconds=10)
+    turn = voice.submit_text("sí, dale")
+    # Lo abre el Tesorero, que lanzó la ejecución, en su propia sesión.
+    assert turn.role.id == "tesorero" and turn.role_source == "result"
+    assert turn.session_id == tesorero_session
+    sent = bridge.submitted[-1]["exec"]
+    assert "y dijo que sí" in sent and "Me llegó lo de PATSA" in sent
+    assert "Cambié el título." in sent and "EJECUCIÓN: TERMINADA" in sent
+    assert delegation.results() == []
+    assert delegation.results(include_seen=True)[0]["seen_at"]
+    # Lo próximo que diga sigue con el Tesorero.
+    bridge.finish(turn.session_id, "Me llegó lo de PATSA: quedó en dev.")
+    clock[0] += timedelta(minutes=1)
+    follow = voice.submit_text("perfecto, ¿y qué falta?")
+    assert follow.role.id == "tesorero"
+
+
+def test_semi_mode_no_keeps_it_pending(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    child = _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA")
+    bridge.finish(child, "Listo.\nEJECUCIÓN: TERMINADA")
+    delegation.refresh()
+    clock[0] += timedelta(minutes=1)
+    notice = delegation.next_notice()
+    delegation.ack_notice(notice["id"])
+    count = len(bridge.submitted)
+    turn = voice.submit_text("no, después")
+    assert turn.delegation_action == "offer_declined"
+    assert voice.job_view(turn.job_id)["spoken_text"] == "Dale, lo de PATSA queda en pendientes."
+    assert len(bridge.submitted) == count  # ningún agente gastó un turno
+    pending = delegation.results()
+    assert [r["project_name"] for r in pending] == ["PATSA"] and pending[0]["announced_at"]
+    # Un «sí» más tarde ya no abre nada: la pregunta se cerró.
+    clock[0] += timedelta(seconds=20)
+    later = voice.submit_text("sí")
+    assert later.role_source != "result"
+    # Sigue en pendientes hasta abrirlo desde la lista.
+    opened = voice.open_result(pending[0]["id"], text="mirá esto y pensalo en corto")
+    assert opened.role_source == "result" and opened.message == "mirá esto y pensalo en corto"
+    assert "Bruno abrió desde la lista de pendientes" in bridge.submitted[-1]["exec"]
+    assert bridge.submitted[-1]["exec"].endswith("Bruno dice: mirá esto y pensalo en corto")
+    assert delegation.results() == []
+
+
+def test_semi_mode_other_topic_leaves_it_pending_and_talks_normally(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    child = _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA")
+    bridge.finish(child, "Listo.\nEJECUCIÓN: TERMINADA")
+    delegation.refresh()
+    clock[0] += timedelta(minutes=1)
+    delegation.ack_notice(delegation.next_notice()["id"])
+    turn = voice.submit_text("Tesorero, ¿cuánto nos debe A Las Brasas este mes?")
+    assert turn.role.id == "tesorero" and turn.role_source == "named"
+    assert delegation.pending_offer(timedelta(minutes=5)) is None
+    assert len(delegation.results()) == 1
+
+
+def test_auto_mode_opens_right_away_whatever_the_topic(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    delegation.set_notice_mode("auto")
+    child = _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA")
+    bridge.finish(child, "Listo.\nPARA BRUNO: Quedó el título en dev.\nEJECUCIÓN: TERMINADA")
+    delegation.refresh()
+    notice = delegation.next_notice()
+    assert notice["mode"] == "auto" and notice["speech"] == "Terminó lo de PATSA. Quedó el título en dev."
+    delegation.ack_notice(notice["id"])
+    assert delegation.pending_offer(timedelta(minutes=5)) is None  # no pregunta
+    turn = voice.open_result(notice["id"], via="auto")
+    assert turn.role.id == "encargado"
+    assert "aunque estuvieran hablando de otra cosa" in bridge.submitted[-1]["exec"]
+    assert delegation.results() == []
+
+
+def test_manual_mode_only_lists(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    delegation.set_notice_mode("manual")
+    child = _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA")
+    bridge.finish(child, "Listo.\nEJECUCIÓN: TERMINADA")
+    delegation.refresh()
+    assert delegation.next_notice() is None
+    items = delegation.results()
+    assert len(items) == 1 and items[0]["done"] is True
+    archived = delegation.mark_result_seen(items[0]["id"])
+    assert archived["seen_at"] and delegation.results() == []
+    try:
+        delegation.set_notice_mode("loco")
+    except ValueError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError
+
+
+def test_follow_up_goes_to_the_same_execution_chat_with_an_order(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    child = _launch(voice, bridge, "sureste", "Subir la portada de Sureste")
+    bridge.finish(child, "DECISIÓN: ¿la roja o la azul?")
+    delegation.refresh()
+    result = delegation.results()[0]
+    turn = voice.open_result(result["id"], via="manual")
+    bridge.finish(turn.session_id, "Pregunta si la roja o la azul.")
+    clock[0] += timedelta(minutes=1)
+    voice.submit_text("¿cuál te parece mejor?")
+    bridge.finish(voice._load_state()["sessions"]["encargado"], "La azul.")
+    try:
+        voice.message_execution(result["delegation_id"], "La azul.")
+    except PermissionError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("an opinion is not an order")
+    clock[0] += timedelta(minutes=1)
+    voice.submit_text("dale, la azul, mandásela")
+    out = voice.message_execution(result["delegation_id"], "Bruno elige la azul.")
+    assert out["session_id"] == child and out["action"] == "forwarded"
+    assert bridge.submitted[-1]["session_id"] == child
+    assert delegation.board()[0]["status"] == "trabajando"
+    bridge.finish(child, "Subí la azul.\nEJECUCIÓN: TERMINADA")
+    assert [r["kind"] for r in delegation.refresh()] == ["finished"]
+
+
+def test_board_survives_a_restart(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    voice, delegation, bridge = _setup(tmp_path, clock)
+    child = _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA")
+    again = DelegationService(
+        message_service=bridge, state_path=str(tmp_path / "delegations.json"),
+        platform_workspace="/ws/nienfos-platform", now=lambda: clock[0],
+    )
+    bridge.finish(child, "Listo.\nEJECUCIÓN: TERMINADA")
+    assert [r["kind"] for r in again.refresh()] == ["finished"]
+
+
+def test_old_notices_count_as_seen(tmp_path: Path) -> None:
+    import json as _json
+
+    path = tmp_path / "delegations.json"
+    path.write_text(_json.dumps({"delegations": [], "notices": [
+        {"id": "a", "delegation_id": "x", "speech": "viejo", "created_at": "2026-12-18T10:00:00+00:00", "delivered_at": "2026-12-18T10:01:00+00:00"},
+        {"id": "b", "delegation_id": "y", "speech": "sin decir", "created_at": "2026-12-18T11:00:00+00:00", "delivered_at": None},
+    ]}))
+    delegation = DelegationService(message_service=FakeBridge(WORKSPACES), state_path=str(path))
+    assert [r["id"] for r in delegation.results()] == ["b"]
 
 
 def test_project_directory_matches_spoken_names() -> None:
@@ -183,468 +558,6 @@ def test_project_directory_matches_spoken_names() -> None:
     assert all(not p.name.startswith("work-") for p in directory.projects)
 
 
-# -- flujo completo ----------------------------------------------------------
-
-def test_delegates_waits_notifies_and_follows_up_in_the_same_chat(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-
-    # 1. Pedido: el Encargado no trabaja, abre un chat en PATSA.
-    turn = voice.submit_text("Encargado, modificá el título del login en PATSA para que diga Bienvenido")
-    assert turn.role.id == "encargado" and turn.delegation_action == "delegated"
-    child = bridge.sessions[turn.session_id]
-    assert child.workspace_path == "/ws/patsa"
-    assert child.title.startswith("Encargo · modificá el título")
-    assert len(bridge.submitted) == 1  # sólo el hijo; ningún turno del Encargado
-    sent = bridge.submitted[0]
-    assert sent["message"].startswith("modificá el título del login en PATSA")
-    assert "producción sólo con el OK explícito de Bruno" in sent["exec"]
-    assert "DECISIÓN:" in sent["exec"] and "PARA BRUNO:" in sent["exec"]
-    assert "chat de PATSA" in _spoken(voice, turn)
-
-    # 2. «¿Cómo va?» desde el tablero, sin despertar al hijo.
-    bridge.jobs[sent["job"]].activities = [{"kind": "commentary", "title": "Cambié el título, corro las pruebas."}]
-    clock[0] += timedelta(minutes=3)
-    status = voice.submit_text("¿Cómo va PATSA?")
-    assert status.delegation_action == "status"
-    assert "sigue trabajando" in _spoken(voice, status)
-    assert "corro las pruebas" in _spoken(voice, status)
-    assert len(bridge.submitted) == 1 and bridge.steered == []
-
-    # 3. Termina el hijo: aviso con resumen hablado, de a uno.
-    assert delegation.next_notice() is None
-    bridge.finish(turn.session_id, "Listo, cambié el título y publiqué en dev.\nPARA BRUNO: El login ya dice Bienvenido en dev.")
-    created = delegation.refresh()
-    assert [n["kind"] for n in created] == ["finished"]
-    notice = delegation.next_notice()
-    assert notice["speech"] == "Terminó lo de PATSA. El login ya dice Bienvenido en dev."
-    assert delegation.refresh() == []  # no se repite
-    assert delegation.ack_notice(notice["id"]) is True
-    assert delegation.next_notice() is None
-    board = delegation.board()
-    assert board[0]["status"] == "terminado" and board[0]["summary"].startswith("El login")
-
-    # 4. «Perfecto, pasalo a QA» va al MISMO chat hijo.
-    clock[0] += timedelta(minutes=5)
-    follow = voice.submit_text("Perfecto, pasalo a QA")
-    assert follow.delegation_action == "forwarded"
-    assert follow.session_id == turn.session_id
-    assert bridge.submitted[-1]["session_id"] == turn.session_id
-    assert bridge.submitted[-1]["message"] == "Perfecto, pasalo a QA"
-    assert "Bruno responde por voz" in bridge.submitted[-1]["exec"]
-    assert delegation.board()[0]["status"] == "trabajando"
-
-
-def test_board_survives_restart_and_voice_rotation(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, _, bridge = _setup(tmp_path, clock)
-    turn = voice.submit_text("Encargado, en Polo agregá el turno de los sábados")
-    clock[0] += timedelta(hours=3)
-    voice.rotate_idle_sessions()
-    again = DelegationService(
-        message_service=bridge,
-        state_path=str(tmp_path / "delegations.json"),
-        now=lambda: clock[0],
-    )
-    items = again.board()
-    assert items[0]["project"] == "polo-barber" and items[0]["session_id"] == turn.session_id
-
-
-def test_child_decision_reaches_bruno_and_the_answer_goes_back(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    turn = voice.submit_text("Encargado, en PATSA cambiá el color del botón de guardar")
-    bridge.finish(turn.session_id, "Hay dos tonos posibles.\nDECISIÓN: ¿uso el azul de la marca o el verde?")
-    notice = delegation.next_notice()
-    assert notice["kind"] == "decision"
-    assert notice["speech"] == "PATSA necesita que decidas: ¿uso el azul de la marca o el verde?"
-    delegation.ack_notice(notice["id"])
-    assert delegation.board()[0]["status"] == "esperando_decision"
-
-    clock[0] += timedelta(minutes=1)
-    answer = voice.submit_text("el azul de la marca")
-    assert answer.delegation_action == "forwarded"
-    assert bridge.submitted[-1]["session_id"] == turn.session_id
-    assert bridge.submitted[-1]["message"] == "el azul de la marca"
-
-
-def test_parallel_jobs_notify_one_at_a_time_without_mixing(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    patsa = voice.submit_text("Encargado, en PATSA agregá la exportación a Excel")
-    clock[0] += timedelta(seconds=30)
-    polo = voice.submit_text("Encargado, en Polo Barber sacá el banner de navidad")
-    assert patsa.session_id != polo.session_id
-    assert bridge.sessions[polo.session_id].workspace_path == "/ws/polo-barber"
-
-    clock[0] += timedelta(minutes=1)
-    overview = voice.submit_text("¿cómo van los trabajos?")
-    assert "PATSA" in _spoken(voice, overview) and "Polo Barber" in _spoken(voice, overview)
-
-    bridge.finish(polo.session_id, "PARA BRUNO: Saqué el banner en dev.")
-    clock[0] += timedelta(seconds=5)
-    bridge.finish(patsa.session_id, "PARA BRUNO: Ya exporta a Excel en dev.")
-    first = delegation.next_notice()
-    assert first["pending"] == 2
-    assert first["speech"] == "Terminó lo de Polo Barber. Saqué el banner en dev."
-    delegation.ack_notice(first["id"])
-    second = delegation.next_notice()
-    assert second["speech"] == "Terminó lo de PATSA. Ya exporta a Excel en dev."
-    delegation.ack_notice(second["id"])
-
-    # «Pasalo a QA» sin nombre va al último que escuchó (PATSA); con nombre, a ése.
-    voice.submit_text("pasalo a QA")
-    assert bridge.submitted[-1]["session_id"] == patsa.session_id
-    voice.submit_text("lo de Polo Barber pasalo a QA también")
-    assert bridge.submitted[-1]["session_id"] == polo.session_id
-
-
-def test_new_request_on_a_busy_project_reuses_its_chat(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, _, bridge = _setup(tmp_path, clock)
-    first = voice.submit_text("Encargado, en PATSA agregá la exportación a Excel")
-    second = voice.submit_text("en PATSA también agregá la exportación a PDF")
-    assert second.session_id == first.session_id
-    assert bridge.steered and bridge.steered[-1][1].startswith("en PATSA también")
-    assert len([s for s in bridge.sessions.values() if s.workspace_path == "/ws/patsa"]) == 1
-
-
-def test_project_named_goes_to_the_encargado_even_with_money_words(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, _, bridge = _setup(tmp_path, clock)
-    turn = voice.submit_text("modificá la pantalla de cobros de PATSA")
-    assert turn.role.id == "encargado" and turn.role_source == "project"
-    assert turn.delegation_action == "delegated"
-    named = voice.submit_text("Tesorero, cuánto nos debe PATSA")
-    assert named.role.id == "tesorero" and named.delegation_action is None
-
-
-def test_platform_work_goes_to_the_ingeniera_then_to_the_clients(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    turn = voice.submit_text("Encargado, en el SDK de pagos agregá el cobro con QR de MODO")
-    assert turn.delegation_action == "delegated"
-    child = bridge.sessions[turn.session_id]
-    assert child.workspace_path == "/ws/nienfos-platform"
-    assert child.title.startswith("Encargo · Ingeniera · ")
-    assert "CLIENTES:" in bridge.submitted[-1]["exec"]
-    assert "Ingeniera" in _spoken(voice, turn)
-
-    bridge.finish(turn.session_id, "Publiqué payments dev.5.\nCLIENTES: patsa, polo-barber\nPARA BRUNO: El SDK ya cobra con QR.")
-    notice = delegation.next_notice()
-    assert notice["speech"] == "Terminó lo de la Ingeniera. El SDK ya cobra con QR. ¿Lo paso a PATSA, Polo Barber?"
-    delegation.ack_notice(notice["id"])
-
-    fan = voice.submit_text("sí, pasalo a los clientes")
-    assert fan.delegation_action == "fanout"
-    children = [s for s in bridge.sessions.values() if s.workspace_path in {"/ws/patsa", "/ws/polo-barber"}]
-    assert len(children) == 2
-    assert all("cambio de plataforma" in bridge.submitted[-1]["message"] for _ in children)
-
-
-def test_other_sentences_go_to_the_encargado_agent_with_the_board(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, _, bridge = _setup(tmp_path, clock)
-    voice.submit_text("Encargado, en PATSA agregá la exportación a Excel")
-    clock[0] += timedelta(hours=3)
-    turn = voice.submit_text("Encargado, qué tenemos para mañana")
-    assert turn.delegation_action is None
-    exec_message = bridge.submitted[-1]["exec"]
-    assert "http://127.0.0.1:8001/voice/delegations" in exec_message
-    assert "PATSA (trabajando)" in exec_message
-
-
-def test_failed_child_is_reported(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    turn = voice.submit_text("Encargado, en PATSA corré las pruebas")
-    bridge.finish(turn.session_id, "Se cortó la sesión del agente.", status="failed")
-    notice = delegation.next_notice()
-    assert notice["kind"] == "failed" and notice["speech"].startswith("Lo de PATSA falló")
-
-
-def test_push_wording_for_delegated_chats() -> None:
-    title, body, status = delegated_push_text(
-        "Encargo · modificá el login", "patsa", "Listo.\nPARA BRUNO: Quedó en dev.", "completed"
-    )
-    assert (title, body) == ("Terminó lo de PATSA", "Quedó en dev.")
-    title, body, status = delegated_push_text(
-        "Encargo · color", "polo-barber", "DECISIÓN: ¿azul o verde?", "completed"
-    )
-    assert title == "Polo Barber necesita tu decisión" and body == "¿azul o verde?"
-    assert delegated_push_text("Chat normal", "patsa", "hola", "completed") is None
-
-
-# -- ambigüedad, chat nuevo, resumen y otros roles -----------------------------
-
-def test_intent_helpers_for_new_chat_and_overview() -> None:
-    assert wants_new_chat("en PATSA, en un chat nuevo, armá el reporte")
-    assert wants_new_chat("en Polo hacelo aparte")
-    assert wants_new_chat("arrancá de cero lo de PATSA")
-    assert not wants_new_chat("aparte de eso, en PATSA cambiá el botón")
-    assert not wants_new_chat("en PATSA cambiá el botón")
-    assert is_overview_question("¿Qué quedó pendiente?")
-    assert is_overview_question("che, ¿qué hay?")
-    assert is_overview_question("¿Cómo van las cosas?")
-    assert not is_overview_question("qué hay que hacer en PATSA mañana")
-    assert not is_overview_question("Tesorero, cobrá los pendientes de PATSA")
-
-
-def _two_finished(voice, delegation, bridge, clock):
-    patsa = voice.submit_text("Encargado, en PATSA agregá la exportación a Excel")
-    clock[0] += timedelta(seconds=30)
-    polo = voice.submit_text("Encargado, en Polo Barber sacá el banner de navidad")
-    bridge.finish(patsa.session_id, "PARA BRUNO: Ya exporta a Excel en dev.")
-    bridge.finish(polo.session_id, "PARA BRUNO: Saqué el banner en dev.")
-    delegation.refresh()
-    return patsa, polo
-
-
-def test_ambiguous_follow_up_asks_which_and_forwards_the_saved_sentence(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    patsa, polo = _two_finished(voice, delegation, bridge, clock)
-    # Pasaron 20 minutos sin hablar de ninguno y no escuchó los avisos.
-    clock[0] += timedelta(minutes=20)
-    sent = len(bridge.submitted)
-    ask = voice.submit_text("pasalo a QA")
-    assert ask.delegation_action == "ask"
-    spoken = _spoken(voice, ask)
-    assert spoken.startswith("¿Cuál,") and "PATSA" in spoken and "Polo Barber" in spoken
-    assert len(bridge.submitted) == sent  # nada se mandó todavía
-
-    clock[0] += timedelta(seconds=20)
-    answer = voice.submit_text("Polo Barber")
-    assert answer.delegation_action == "forwarded"
-    assert answer.session_id == polo.session_id
-    assert bridge.submitted[-1]["session_id"] == polo.session_id
-    assert bridge.submitted[-1]["message"] == "pasalo a QA"  # la frase original
-
-    # Con foco claro (acaba de hablar de Polo) ya no pregunta.
-    clock[0] += timedelta(minutes=1)
-    again = voice.submit_text("dale, y después avisame")
-    assert again.delegation_action == "forwarded" and again.session_id == polo.session_id
-
-
-def test_two_jobs_waiting_for_a_decision_always_ask(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    patsa = voice.submit_text("Encargado, en PATSA cambiá el color del botón")
-    polo = voice.submit_text("Encargado, en Polo Barber cambiá el logo")
-    bridge.finish(patsa.session_id, "DECISIÓN: ¿azul o verde?")
-    bridge.finish(polo.session_id, "DECISIÓN: ¿lo paso a QA?")
-    for _ in range(2):
-        notice = delegation.next_notice()
-        delegation.ack_notice(notice["id"])
-    ask = voice.submit_text("sí")
-    assert ask.delegation_action == "ask"
-    assert "PATSA" in _spoken(voice, ask) and "Polo Barber" in _spoken(voice, ask)
-    pick = voice.submit_text("el de PATSA")
-    assert pick.delegation_action == "forwarded" and pick.session_id == patsa.session_id
-    assert bridge.submitted[-1]["message"] == "sí"
-
-
-def test_unrelated_sentence_drops_the_pending_question(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    _two_finished(voice, delegation, bridge, clock)
-    clock[0] += timedelta(minutes=20)
-    assert voice.submit_text("pasalo a QA").delegation_action == "ask"
-    other = voice.submit_text("Encargado, qué tenemos para mañana en la agenda")
-    assert other.delegation_action is None
-    assert "clarify" not in delegation._load()
-
-
-def test_new_chat_phrase_opens_a_fresh_child_even_with_a_reusable_one(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    first = voice.submit_text("Encargado, en PATSA agregá la exportación a Excel")
-    bridge.finish(first.session_id, "PARA BRUNO: Listo.")
-    delegation.refresh()
-    clock[0] += timedelta(minutes=2)
-    second = voice.submit_text("en PATSA, en un chat nuevo, revisá los permisos de los usuarios")
-    assert second.delegation_action == "delegated"
-    assert second.session_id != first.session_id
-    assert bridge.sessions[second.session_id].workspace_path == "/ws/patsa"
-    assert "chat nuevo" in _spoken(voice, second)
-    third = voice.submit_text("en PATSA arrancá de cero el instructivo")
-    assert third.session_id not in {first.session_id, second.session_id}
-    # Sin la frase, reutiliza el último chat abierto.
-    fourth = voice.submit_text("en PATSA agregá también el PDF")
-    assert fourth.session_id == third.session_id
-
-
-def test_overview_lists_decisions_then_unheard_then_working_then_failed(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    working = voice.submit_text("Encargado, en RD agregá el reporte mensual")
-    failed = voice.submit_text("Encargado, en Polo Barber corré las pruebas")
-    done = voice.submit_text("Encargado, en PATSA agregá la exportación a Excel")
-    waiting = voice.submit_text("Vendedora, en Sureste armá la propuesta comercial nueva")
-    assert waiting.role.id == "vendedora"
-    bridge.finish(failed.session_id, "Se cortó.", status="failed")
-    bridge.finish(done.session_id, "PARA BRUNO: Ya exporta a Excel en dev.")
-    bridge.finish(waiting.session_id, "DECISIÓN: ¿la mando a los tres prospectos?")
-    delegation.refresh()
-    sent = len(bridge.submitted)
-    clock[0] += timedelta(minutes=30)
-    turn = voice.submit_text("¿Qué quedó pendiente?")
-    assert turn.delegation_action == "overview"
-    speech = _spoken(voice, turn)
-    order = [speech.index(s) for s in ("espera tu decisión", "no lo escuchaste", "En curso", "Fallaron")]
-    assert order == sorted(order), speech
-    assert "RD Gestion HSE" in speech.split("En curso")[1]
-    assert "Polo Barber" in speech.split("Fallaron")[1]
-    assert "Ya exporta a Excel" in speech and ".." not in speech
-    assert "Sureste espera tu decisión" in speech
-    assert len(bridge.submitted) == sent  # sin despertar a nadie
-    # Lo que dijo el resumen no se repite como aviso.
-    assert delegation.next_notice() is None
-    assert working.session_id in {d["session_id"] for d in delegation.board()}
-
-    voice.submit_text("en RD, en un chat nuevo, revisá los permisos")
-    again = _spoken(voice, voice.submit_text("¿cómo van las cosas?"))
-    assert "dos en RD Gestion HSE" in again
-
-
-def test_vendedora_delegates_long_work_and_asks_before_sending(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    turn = voice.submit_text("Vendedora, en PATSA prepará el mensaje de seguimiento para los prospectos de la feria")
-    assert turn.role.id == "vendedora" and turn.delegation_action == "delegated"
-    child = bridge.sessions[turn.session_id]
-    assert child.workspace_path == "/ws/patsa"
-    assert child.title.startswith("Encargo · Vendedora · ")
-    brief = bridge.submitted[-1]["exec"]
-    assert "a la Vendedora" in brief and "Nunca envíes nada a terceros" in brief and "DECISIÓN:" in brief
-    assert delegation.board()[0]["role"] == "vendedora"
-
-    bridge.finish(turn.session_id, "Dejé el borrador.\nDECISIÓN: ¿Se lo mando por WhatsApp a los tres?")
-    notice = delegation.next_notice()
-    assert notice["kind"] == "decision" and notice["role_id"] == "vendedora"
-    delegation.ack_notice(notice["id"])
-
-    # La respuesta sin nombrar a nadie sigue con la Vendedora y vuelve al hijo.
-    clock[0] += timedelta(seconds=30)
-    answer = voice.submit_text("no, esperá a mañana")
-    assert answer.role.id == "vendedora" and answer.delegation_action == "forwarded"
-    assert bridge.submitted[-1]["session_id"] == turn.session_id
-    assert "Nunca envíes nada a terceros" in bridge.submitted[-1]["exec"]
-
-    # Preguntas cortas siguen en el chat de la Vendedora.
-    question = voice.submit_text("Vendedora, ¿cuántos prospectos respondieron hoy?")
-    assert question.delegation_action is None
-    assert bridge.sessions[question.session_id].title == "Voz · Vendedora"
-
-
-def test_a_role_does_not_take_over_another_roles_open_chat(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    enc = voice.submit_text("Encargado, en Polo Barber agregá la línea al README")
-    bridge.finish(enc.session_id, "DECISIÓN: ¿lo commiteo?")
-    delegation.refresh()
-    sale = voice.submit_text("Vendedora, en Polo Barber prepará un mensaje de WhatsApp para los clientes y mandáselo")
-    assert sale.delegation_action == "delegated"
-    assert sale.session_id != enc.session_id
-    assert bridge.sessions[sale.session_id].title.startswith("Encargo · Vendedora · ")
-    roles = {d["session_id"]: d["role"] for d in delegation.board()}
-    assert roles == {enc.session_id: "encargado", sale.session_id: "vendedora"}
-    # El Encargado sigue viendo los dos y «¿cómo va?» de cualquier rol responde.
-    status = voice.submit_text("Tesorero, ¿cómo va lo de Polo Barber?")
-    assert status.delegation_action == "status"
-
-
-def test_tesorero_and_ingeniera_delegate_with_their_rules(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    money = voice.submit_text("Tesorero, en PATSA prepará las facturas de diciembre de todos los clientes")
-    assert money.delegation_action == "delegated"
-    brief = bridge.submitted[-1]["exec"]
-    assert "al Tesorero" in brief and "ni cobres, factures con CAE" in brief
-    assert delegation.board()[0]["role"] == "tesorero"
-
-    eng = voice.submit_text("Ingeniera, en el SDK de pagos agregá el reintento de webhooks")
-    assert eng.delegation_action == "delegated"
-    assert bridge.sessions[eng.session_id].title.startswith("Encargo · Ingeniera · ")
-    assert "CLIENTES:" in bridge.submitted[-1]["exec"]
-    assert delegation.board()[0]["role"] == "ingeniera"
-
-    chat = voice.submit_text("Tesorero, cuánto nos debe PATSA")
-    assert chat.delegation_action is None
-
-    # «¿Cómo va?» funciona desde cualquier rol.
-    status = voice.submit_text("Tesorero, ¿cómo va lo de PATSA?")
-    assert status.delegation_action == "status" and "PATSA" in _spoken(voice, status)
-
-
-def test_platform_jobs_of_the_encargado_speak_with_the_ingeniera(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 18, 10, tzinfo=timezone.utc)]
-    voice, delegation, bridge = _setup(tmp_path, clock)
-    turn = voice.submit_text("Encargado, en el SDK de pagos agregá el cobro con QR de MODO")
-    bridge.finish(turn.session_id, "PARA BRUNO: Listo.")
-    assert delegation.next_notice()["role_id"] == "ingeniera"
-
-
-# -- API ----------------------------------------------------------------------
-
-def test_delegation_api_against_the_app(tmp_path: Path) -> None:
-    projects = tmp_path / "projects"
-    (projects / "nienfos-platform").mkdir(parents=True)
-    (projects / "demo-encargo").mkdir()
-    settings = Settings(
-        codex_command=f"python3 {Path('tests/fixtures/fake_codex.py').resolve()}",
-        codex_use_exec=False,
-        ai_provider="codex",
-        agent_default_model=None,
-        projects_root=str(projects),
-        codex_workdir=str(projects / "nienfos-platform"),
-        chat_store_backend="memory",
-        bridge_environment="dev",
-        execution_timeout_seconds=10,
-        poll_interval_seconds=0,
-        audio_transcription_backend="disabled",
-        voice_mode_state_path=str(tmp_path / "voice.json"),
-        voice_mode_delegation_state_path=str(tmp_path / "delegations.json"),
-        voice_mode_summary_model=None,
-    )
-    client = TestClient(create_app(settings))
-    assert client.get("/capabilities").json()["features"]["voice_delegation_v1"] is True
-    assert client.get("/voice/board").json() == {"items": []}
-    assert client.get("/voice/notices/next").status_code == 204
-
-    turn = client.post(
-        "/voice/turn/text",
-        json={"text": "Encargado, en demo encargo agregá una línea al README"},
-    ).json()
-    assert turn["delegation_action"] == "delegated"
-    assert client.get(f"/voice/jobs/{turn['job_id']}").json()["status"] == "completed"
-    session = client.get(f"/sessions/{turn['session_id']}").json()
-    assert session["workspace_path"].endswith("demo-encargo")
-
-    deadline = time.time() + 10
-    notice = None
-    while time.time() < deadline:
-        response = client.get("/voice/notices/next")
-        if response.status_code == 200:
-            notice = response.json()
-            break
-        time.sleep(0.1)
-    assert notice is not None and notice["speech"].startswith("Terminó lo de Demo Encargo")
-    assert client.post(f"/voice/notices/{notice['id']}/ack").json() == {"acknowledged": True}
-
-    board = client.get("/voice/board").json()["items"]
-    assert board[0]["status"] == "terminado"
-    forwarded = client.post(
-        f"/voice/delegations/{board[0]['id']}/message", json={"text": "pasalo a QA"}
-    ).json()
-    assert forwarded["session_id"] == turn["session_id"]
-    direct = client.post(
-        "/voice/delegations", json={"project": "nada-que-ver", "request": "x"}
-    )
-    assert direct.status_code == 422
-
-
-# -- «o sea» no es SEA ---------------------------------------------------------
 
 def test_o_sea_is_not_the_sea_project() -> None:
     directory = ProjectDirectory(
@@ -657,30 +570,6 @@ def test_o_sea_is_not_the_sea_project() -> None:
     assert directory.match("el proyecto sea tiene un error").name == "sea"
     assert directory.match("o sea, en Leif quiero el conector").name == "leif"
     assert [p.name for p in directory.match_all("No se lo mandes a SEA, mandáselo a LEIF")] == ["sea", "leif"]
-
-
-def test_correction_resends_the_whole_request_to_the_right_project(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 19, 21, tzinfo=timezone.utc)]
-    bridge = FakeBridge(WORKSPACES + ["sea", "leif"])
-    delegation = DelegationService(
-        message_service=bridge,
-        state_path=str(tmp_path / "delegations.json"),
-        platform_workspace="/ws/nienfos-platform",
-        now=lambda: clock[0],
-    )
-    first = delegation.handle_turn("Quiero el conector de Claude con OAuth para el administrador de SEA")
-    assert first.action == "delegated"
-    assert "con esto: Quiero el conector de Claude" in first.speech
-    clock[0] += timedelta(seconds=30)
-    fixed = delegation.handle_turn("No se lo mandes a SEA, mandáselo al proyecto que veníamos hablando, el proyecto es LEIF.")
-    assert fixed.action == "delegated"
-    assert fixed.speech.startswith("Perdón, lo había mandado a SEA. Le pasé el pedido completo a LEIF")
-    assert bridge.sessions[fixed.session_id].workspace_path == "/ws/leif"
-    sent = bridge.submitted[-1]["message"]
-    assert sent.startswith("Quiero el conector de Claude con OAuth") and "Aclaración de Bruno" in sent
-    assert bridge.steered and "no era para este proyecto" in bridge.steered[-1][1]
-    # Sin un segundo pedido sin contexto: LEIF recibe una sola tarea.
-    assert sum(1 for m in bridge.submitted if m["session_id"] == fixed.session_id) == 1
 
 
 def test_finished_job_summary_runs_outside_the_lock(tmp_path: Path) -> None:
@@ -709,17 +598,117 @@ def test_finished_job_summary_runs_outside_the_lock(tmp_path: Path) -> None:
 
     voice, delegation, bridge = _setup(tmp_path, clock, quick_model=summary_model)
     holder["d"] = delegation
-    turn = voice.submit_text("Encargado, modificá el título del login en PATSA")
-    bridge.finish(turn.session_id, "Cambié el título del login y publiqué en dev. Corrí las pruebas.")
+    child = _launch(voice, bridge, "patsa", "Cambiar el título del login de PATSA a Bienvenido")
+    bridge.finish(child, "Cambié el título del login y publiqué en dev. Corrí las pruebas.\nEJECUCIÓN: TERMINADA")
 
     # The phone asking for notices does not settle it with a lesser summary.
     assert delegation.next_notice() is None
     created = delegation.refresh()
     assert [n["kind"] for n in created] == ["finished"]
     assert seen == [True]  # the model ran with the lock free
-    notice = delegation.next_notice()
+    notice = delegation.next_notice("auto")
     assert notice["speech"].endswith("Quedó el título nuevo en dev; falta pasarlo a QA.")
     assert delegation.refresh() == []
+
+
+
+# -- API ----------------------------------------------------------------------
+
+def test_execution_api_against_the_app(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    (projects / "nienfos-platform").mkdir(parents=True)
+    (projects / "demo-encargo").mkdir()
+    settings = Settings(
+        codex_command=f"python3 {Path('tests/fixtures/fake_codex.py').resolve()}",
+        codex_use_exec=False,
+        ai_provider="codex",
+        agent_default_model=None,
+        projects_root=str(projects),
+        codex_workdir=str(projects / "nienfos-platform"),
+        chat_store_backend="memory",
+        bridge_environment="dev",
+        execution_timeout_seconds=10,
+        poll_interval_seconds=0,
+        audio_transcription_backend="disabled",
+        voice_mode_state_path=str(tmp_path / "voice.json"),
+        voice_mode_delegation_state_path=str(tmp_path / "delegations.json"),
+        voice_mode_summary_model=None,
+    )
+    client = TestClient(create_app(settings))
+    features = client.get("/capabilities").json()["features"]
+    assert features["voice_executions_v1"] is True
+    assert client.get("/voice/board").json() == {"items": []}
+    assert client.get("/voice/settings").json() == {"notice_mode": "semi"}
+    assert client.put("/voice/settings", json={"notice_mode": "nope"}).status_code == 422
+    assert client.put("/voice/settings", json={"notice_mode": "auto"}).json() == {"notice_mode": "auto"}
+
+    def wait_job(job_id: str) -> dict:
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            view = client.get(f"/voice/jobs/{job_id}").json()
+            if view["status"] in {"completed", "failed"}:
+                return view
+            time.sleep(0.05)
+        raise AssertionError("job did not finish")
+
+    turn = client.post(
+        "/voice/turn/text",
+        json={"text": "Encargado, ¿qué tiene el README de demo encargo?"},
+    ).json()
+    assert turn["delegation_action"] is None
+    wait_job(turn["job_id"])
+    assert client.get("/voice/board").json() == {"items": []}
+    refused = client.post(
+        "/voice/executions",
+        json={"role": "encargado", "project": "demo-encargo", "brief": "Agregar una línea al README"},
+    )
+    assert refused.status_code == 409
+
+    order = client.post("/voice/turn/text", json={"text": "listo, mandalo a ejecutar"}).json()
+    wait_job(order["job_id"])
+    launched = client.post(
+        "/voice/executions",
+        json={"role": "encargado", "project": "demo-encargo", "brief": "Agregar una línea al README"},
+    )
+    assert launched.status_code == 200, launched.text
+    body = launched.json()
+    session = client.get(f"/sessions/{body['session_id']}").json()
+    assert session["workspace_path"].endswith("demo-encargo")
+    assert session["title"].startswith("Encargo · Agregar una línea")
+
+    deadline = time.time() + 15
+    notice = None
+    while time.time() < deadline:
+        response = client.get("/voice/notices/next")
+        if response.status_code == 200:
+            notice = response.json()
+            break
+        time.sleep(0.1)
+    assert notice is not None and notice["mode"] == "auto"
+    assert notice["project_name"] == "Demo Encargo"
+    assert client.post(f"/voice/notices/{notice['id']}/ack").json() == {"acknowledged": True}
+    listing = client.get("/voice/results").json()
+    assert listing["pending"] == 1 and listing["items"][0]["id"] == notice["id"]
+
+    opened = client.post(f"/voice/results/{notice['id']}/open", json={"via": "auto"})
+    assert opened.status_code == 202, opened.text
+    assert opened.json()["role_id"] == "encargado" and opened.json()["role_source"] == "result"
+    wait_job(opened.json()["job_id"])
+    assert client.get("/voice/results").json()["pending"] == 0
+    assert client.get("/voice/results?all=true").json()["items"][0]["seen_at"]
+    assert client.post("/voice/results/nope/open", json={}).status_code == 404
+    assert client.post("/voice/results/nope/seen").status_code == 404
+
+    follow = client.post(
+        f"/voice/executions/{body['execution_id']}/message", json={"text": "pasalo a QA"}
+    )
+    assert follow.status_code == 409  # lo último que dijo Bruno no es una orden
+    order = client.post("/voice/turn/text", json={"text": "dale, pasalo a QA"}).json()
+    wait_job(order["job_id"])
+    follow = client.post(
+        f"/voice/executions/{body['execution_id']}/message", json={"text": "pasalo a QA"}
+    )
+    assert follow.status_code == 200 and follow.json()["session_id"] == body["session_id"]
 
 
 def test_voice_stream_service_partials_and_final(tmp_path: Path) -> None:

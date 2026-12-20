@@ -177,6 +177,18 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     }
   }
 
+  Future<void> _showPending() async {
+    unawaited(_controller.refreshResults());
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF141A2A),
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
+      builder: (context) => PendingResultsSheet(controller: _controller),
+    );
+  }
+
   void _send() {
     final text = _text.text;
     if (text.trim().isEmpty) return;
@@ -210,6 +222,13 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                       onInput: (m) => unawaited(_setInput(m)),
                       onOutput: (m) => unawaited(_setOutput(m)),
                     ),
+                    if (c.resultsSupported)
+                      _NoticeBar(
+                        mode: c.noticeMode,
+                        pending: c.results.length,
+                        onMode: (m) => unawaited(c.setNoticeMode(m)),
+                        onPending: () => unawaited(_showPending()),
+                      ),
                     GestureDetector(
                       key: const ValueKey('voice-mode-tap-area'),
                       behavior: HitTestBehavior.opaque,
@@ -355,6 +374,263 @@ class _ModeToggles extends StatelessWidget {
             onSelectionChanged: (s) => onOutput(s.first),
           ),
         ],
+      ),
+    );
+  }
+}
+
+const Map<VoiceNoticeMode, String> _noticeModeHelp = <VoiceNoticeMode, String>{
+  VoiceNoticeMode.auto: 'Cuando termina una ejecución te la cuentan enseguida.',
+  VoiceNoticeMode.semi: 'Te preguntan si querés verla; si decís que no, queda pendiente.',
+  VoiceNoticeMode.manual: 'Sólo aparece en Pendientes; la abrís cuando quieras.',
+};
+
+/// «Avisos: Auto / Semi / Manual» and the «Pendientes» button.
+class _NoticeBar extends StatelessWidget {
+  const _NoticeBar({
+    required this.mode,
+    required this.pending,
+    required this.onMode,
+    required this.onPending,
+  });
+
+  final VoiceNoticeMode mode;
+  final int pending;
+  final ValueChanged<VoiceNoticeMode> onMode;
+  final VoidCallback onPending;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = ButtonStyle(
+      foregroundColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected) ? Colors.white : Colors.white60),
+      backgroundColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected) ? Colors.white24 : Colors.transparent),
+      side: const WidgetStatePropertyAll(BorderSide(color: Colors.white24)),
+      visualDensity: VisualDensity.compact,
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 12,
+        runSpacing: 8,
+        children: <Widget>[
+          Tooltip(
+            message: _noticeModeHelp[mode]!,
+            child: SegmentedButton<VoiceNoticeMode>(
+              key: const ValueKey('voice-notice-mode'),
+              style: style,
+              showSelectedIcon: false,
+              segments: const <ButtonSegment<VoiceNoticeMode>>[
+                ButtonSegment(value: VoiceNoticeMode.auto,
+                    icon: Icon(Icons.bolt), label: Text('Auto')),
+                ButtonSegment(value: VoiceNoticeMode.semi,
+                    icon: Icon(Icons.help_outline), label: Text('Semi')),
+                ButtonSegment(value: VoiceNoticeMode.manual,
+                    icon: Icon(Icons.list_alt), label: Text('Manual')),
+              ],
+              selected: <VoiceNoticeMode>{mode},
+              onSelectionChanged: (s) => onMode(s.first),
+            ),
+          ),
+          Badge(
+            isLabelVisible: pending > 0,
+            label: Text('$pending'),
+            child: OutlinedButton.icon(
+              key: const ValueKey('voice-pending-button'),
+              onPressed: onPending,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: pending > 0 ? Colors.white : Colors.white60,
+                side: const BorderSide(color: Colors.white24),
+                visualDensity: VisualDensity.compact,
+              ),
+              icon: const Icon(Icons.inbox_outlined, size: 18),
+              label: const Text('Pendientes'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Pending results of executions: tap one to see it and tell its role what to do.
+class PendingResultsSheet extends StatefulWidget {
+  const PendingResultsSheet({super.key, required this.controller});
+
+  final VoiceModeController controller;
+
+  @override
+  State<PendingResultsSheet> createState() => _PendingResultsSheetState();
+}
+
+class _PendingResultsSheetState extends State<PendingResultsSheet> {
+  String? _expanded;
+  final TextEditingController _text = TextEditingController();
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  Future<void> _open(VoiceResult result) async {
+    final text = _text.text;
+    _text.clear();
+    Navigator.of(context).maybePop();
+    await widget.controller.openResult(result, text: text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: widget.controller,
+      builder: (context, _) {
+        final c = widget.controller;
+        final items = c.results;
+        final height = MediaQuery.sizeOf(context).height * 0.75;
+        return Padding(
+          padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+          child: SizedBox(
+            height: height,
+            child: Column(
+              children: <Widget>[
+                const SizedBox(height: 10),
+                Container(width: 40, height: 4,
+                    decoration: BoxDecoration(color: Colors.white24,
+                        borderRadius: BorderRadius.circular(2))),
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
+                  child: Text('Pendientes',
+                      style: TextStyle(color: Colors.white, fontSize: 18,
+                          fontWeight: FontWeight.w700)),
+                ),
+                Expanded(
+                  child: items.isEmpty
+                      ? const Center(
+                          child: Text('No hay resultados pendientes',
+                              key: ValueKey('voice-pending-empty'),
+                              style: TextStyle(color: Colors.white54)))
+                      : ListView.builder(
+                          key: const ValueKey('voice-pending-list'),
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          itemCount: items.length,
+                          itemBuilder: (context, i) =>
+                              _resultTile(context, c, items[i]),
+                        ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _resultTile(BuildContext context, VoiceModeController c, VoiceResult r) {
+    final role = c.roles.where((x) => x.id == r.roleId).firstOrNull;
+    final accent = role?.color ?? const Color(0xFF4F8DFD);
+    final open = _expanded == r.id;
+    final icon = switch (r.kind) {
+      'decision' => Icons.help_outline,
+      'stopped' => Icons.pause_circle_outline,
+      'failed' => Icons.error_outline,
+      _ => Icons.check_circle_outline,
+    };
+    return Card(
+      key: ValueKey('voice-result-${r.id}'),
+      color: Colors.white10,
+      margin: const EdgeInsets.symmetric(vertical: 5),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: accent.withValues(alpha: 0.5))),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: () => setState(() => _expanded = open ? null : r.id),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(children: <Widget>[
+                Icon(icon, color: accent, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(r.projectName,
+                      style: const TextStyle(color: Colors.white, fontSize: 16,
+                          fontWeight: FontWeight.w600)),
+                ),
+                Text('${role?.name ?? ''} · ${r.statusLabel}',
+                    style: TextStyle(color: accent, fontSize: 12)),
+              ]),
+              if (r.summary.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 6),
+                Text(r.summary,
+                    maxLines: open ? null : 2,
+                    overflow: open ? null : TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white70)),
+              ],
+              if (open) ...<Widget>[
+                if (r.request.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 10),
+                  const Text('Lo que se mandó',
+                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                  Text(r.request, style: const TextStyle(color: Colors.white70)),
+                ],
+                if (r.content.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 10),
+                  const Text('Lo que respondió',
+                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    child: SingleChildScrollView(
+                      child: SelectableText(r.content,
+                          style: const TextStyle(color: Colors.white, fontSize: 14)),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                TextField(
+                  key: const ValueKey('voice-result-text'),
+                  controller: _text,
+                  minLines: 1,
+                  maxLines: 4,
+                  style: const TextStyle(color: Colors.white),
+                  decoration: InputDecoration(
+                    hintText: '¿Qué hacemos? (opcional)',
+                    hintStyle: const TextStyle(color: Colors.white38),
+                    filled: true,
+                    fillColor: Colors.white10,
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide.none),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: <Widget>[
+                    TextButton(
+                      key: const ValueKey('voice-result-archive'),
+                      onPressed: () => unawaited(c.archiveResult(r)),
+                      child: const Text('Archivar',
+                          style: TextStyle(color: Colors.white60)),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
+                      key: const ValueKey('voice-result-open'),
+                      style: FilledButton.styleFrom(backgroundColor: accent),
+                      onPressed: () => unawaited(_open(r)),
+                      icon: const Icon(Icons.forum_outlined, size: 18),
+                      label: Text('Verlo con ${role?.name ?? 'el equipo'}'),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }

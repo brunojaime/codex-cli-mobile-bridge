@@ -112,7 +112,30 @@ List<String> splitIntoSpeechChunks(String text, {int maxChars = 220}) {
   return chunks;
 }
 
-/// News the Encargado tells when a delegated project chat finishes or asks.
+/// How results of executions reach Bruno.
+enum VoiceNoticeMode {
+  /// The role tells it right away, whatever they were talking about.
+  auto,
+
+  /// The role asks «¿Querés que la veamos?»; «no» leaves it pending.
+  semi,
+
+  /// Only the pending list on screen.
+  manual,
+}
+
+VoiceNoticeMode voiceNoticeModeFrom(String? value) {
+  switch (value) {
+    case 'auto':
+      return VoiceNoticeMode.auto;
+    case 'manual':
+      return VoiceNoticeMode.manual;
+    default:
+      return VoiceNoticeMode.semi;
+  }
+}
+
+/// A result about to be announced (one at a time, worded for the mode).
 class VoiceNotice {
   const VoiceNotice({
     required this.id,
@@ -121,6 +144,7 @@ class VoiceNotice {
     this.projectName,
     this.sessionId,
     this.roleId,
+    this.mode,
   });
 
   factory VoiceNotice.fromJson(Map<String, dynamic> json) {
@@ -131,6 +155,7 @@ class VoiceNotice {
       projectName: json['project_name'] as String?,
       sessionId: json['session_id'] as String?,
       roleId: json['role_id'] as String?,
+      mode: json['mode'] == null ? null : voiceNoticeModeFrom(json['mode'] as String?),
     );
   }
 
@@ -140,6 +165,71 @@ class VoiceNotice {
   final String? projectName;
   final String? sessionId;
 
-  /// Role that owns the delegated job; its voice says the notice.
+  /// Role that launched the execution; its voice says the notice.
   final String? roleId;
+
+  /// Null on Bridges before executions (the speech is the whole news).
+  final VoiceNoticeMode? mode;
+}
+
+/// The outcome of an execution a role launched, pending until it is opened.
+class VoiceResult {
+  const VoiceResult({
+    required this.id,
+    required this.kind,
+    required this.done,
+    required this.projectName,
+    required this.roleId,
+    this.summary = '',
+    this.request = '',
+    this.content = '',
+    this.sessionId,
+    this.createdAt,
+    this.seen = false,
+  });
+
+  factory VoiceResult.fromJson(Map<String, dynamic> json) {
+    return VoiceResult(
+      id: json['id'] as String,
+      kind: json['kind'] as String? ?? 'finished',
+      done: json['done'] as bool? ?? false,
+      projectName: json['project_name'] as String? ?? '',
+      roleId: json['role_id'] as String? ?? 'encargado',
+      summary: json['summary'] as String? ?? '',
+      request: json['request'] as String? ?? '',
+      content: json['content'] as String? ?? '',
+      sessionId: json['session_id'] as String?,
+      createdAt: DateTime.tryParse(json['created_at'] as String? ?? '')?.toLocal(),
+      seen: json['seen_at'] != null,
+    );
+  }
+
+  final String id;
+
+  /// finished | stopped | decision | failed
+  final String kind;
+
+  /// The execution chat flagged the whole job as finished.
+  final bool done;
+  final String projectName;
+  final String roleId;
+  final String summary;
+  final String request;
+  final String content;
+  final String? sessionId;
+  final DateTime? createdAt;
+  final bool seen;
+
+  String get statusLabel {
+    switch (kind) {
+      case 'decision':
+        return 'Pide una decisión';
+      case 'stopped':
+        return 'Se detuvo sin terminar';
+      case 'failed':
+        return 'Falló';
+      default:
+        return done ? 'Terminado' : 'Respondió';
+    }
+  }
 }
