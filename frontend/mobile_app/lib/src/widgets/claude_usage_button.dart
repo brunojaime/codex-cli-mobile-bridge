@@ -35,12 +35,44 @@ class ClaudeUsagePoint {
   final Map<String, int> values;
 }
 
+/// Lo consumido en un día: cuánto subió cada barra semanal (puntos de %) y, si se
+/// pudo contar, los tokens de las conversaciones de esta Mac (sin lecturas de caché).
+class ClaudeUsageDay {
+  const ClaudeUsageDay(
+      {required this.date, required this.consumed, this.tokens});
+
+  final DateTime date;
+  final Map<String, int> consumed;
+  final int? tokens;
+
+  static ClaudeUsageDay? fromJson(Map<dynamic, dynamic> json) {
+    final date = DateTime.tryParse((json['fecha'] ?? '').toString());
+    if (date == null) return null;
+    final consumed = <String, int>{};
+    final raw = json['consumo'];
+    if (raw is Map) {
+      raw.forEach((k, v) {
+        if (v is num) consumed[k.toString()] = v.round();
+      });
+    }
+    final tokens = json['tokens'];
+    return ClaudeUsageDay(
+      date: DateTime(date.year, date.month, date.day),
+      consumed: consumed,
+      tokens: tokens is Map && tokens['total'] is num
+          ? (tokens['total'] as num).round()
+          : null,
+    );
+  }
+}
+
 class ClaudeUsageStatus {
   const ClaudeUsageStatus({
     required this.bars,
     required this.updatedAt,
     required this.lastAttemptAt,
     required this.history,
+    this.days = const <ClaudeUsageDay>[],
     this.error,
   });
 
@@ -48,6 +80,7 @@ class ClaudeUsageStatus {
   final DateTime? updatedAt;
   final DateTime? lastAttemptAt;
   final List<ClaudeUsagePoint> history;
+  final List<ClaudeUsageDay> days;
   final String? error;
 
   /// La barra que manda: la más llena.
@@ -76,6 +109,11 @@ class ClaudeUsageStatus {
       lastAttemptAt:
           DateTime.tryParse((json['ultimo_intento'] ?? '').toString()),
       history: history,
+      days: (json['dias'] as List<dynamic>? ?? const [])
+          .whereType<Map>()
+          .map(ClaudeUsageDay.fromJson)
+          .whereType<ClaudeUsageDay>()
+          .toList(),
       error: json['error']?.toString(),
     );
   }
@@ -341,7 +379,7 @@ class ClaudeUsageSheet extends StatelessWidget {
     final ref = now ?? DateTime.now();
     final updated = status.updatedAt;
     return SafeArea(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -385,7 +423,8 @@ class ClaudeUsageSheet extends StatelessWidget {
                   'La última lectura falló'
                   '${status.lastAttemptAt != null ? ' (${formatUsageMoment(status.lastAttemptAt!, now: ref)})' : ''}'
                   '. Muestro el último dato bueno.',
-                  style: const TextStyle(fontSize: 12.5, color: AppPalette.amber),
+                  style:
+                      const TextStyle(fontSize: 12.5, color: AppPalette.amber),
                 ),
               ),
             ],
@@ -394,41 +433,19 @@ class ClaudeUsageSheet extends StatelessWidget {
               _UsageBarTile(bar: bar, now: ref),
               const SizedBox(height: 16),
             ],
-            if (status.history.length >= 2) ...[
-              const Text('Últimos 7 días',
-                  style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: AppPalette.textMuted)),
-              const SizedBox(height: 8),
-              SizedBox(
-                height: 90,
-                width: double.infinity,
-                child: CustomPaint(
-                  painter: _HistoryPainter(
-                    history: status.history,
-                    keys: status.bars.map((b) => b.key).toList(),
-                  ),
-                ),
+            if (status.days.isNotEmpty && status.top != null) ...[
+              const SizedBox(height: 4),
+              ClaudeUsageWeekChart(
+                days: status.days,
+                seriesKey: status.top!.key,
+                now: ref,
               ),
-              const SizedBox(height: 6),
-              Wrap(spacing: 14, children: <Widget>[
-                for (var i = 0; i < status.bars.length; i++)
-                  Row(mainAxisSize: MainAxisSize.min, children: <Widget>[
-                    Container(
-                        width: 10,
-                        height: 3,
-                        color: _seriesColors[i % _seriesColors.length]),
-                    const SizedBox(width: 5),
-                    Text(status.bars[i].name,
-                        style: const TextStyle(
-                            fontSize: 11.5, color: AppPalette.textMuted)),
-                  ]),
-              ]),
             ],
             const SizedBox(height: 12),
             const Text(
-              'Se lee de /usage en la Mac cada 5 minutos, sin usar el modelo.',
+              'Se lee de /usage en la Mac cada 5 minutos, sin usar el modelo. '
+              'El consumo de cada día es cuánto subió el % de la semana ese día; '
+              'los tokens son los de esta Mac, sin contar lecturas de caché.',
               style: TextStyle(fontSize: 11.5, color: AppPalette.textFaint),
             ),
           ],
@@ -489,52 +506,271 @@ class _UsageBarTile extends StatelessWidget {
   }
 }
 
-const _seriesColors = <Color>[AppPalette.accent, AppPalette.amber, AppPalette.accentDev];
+String formatTokens(int n) {
+  String one(double v) =>
+      (v >= 100 ? v.round().toString() : v.toStringAsFixed(1))
+          .replaceAll('.', ',')
+          .replaceAll(RegExp(r',0$'), '');
+  if (n >= 1000000) return '${one(n / 1000000)} M';
+  if (n >= 1000) return '${(n / 1000).round()} k';
+  return '$n';
+}
 
-class _HistoryPainter extends CustomPainter {
-  _HistoryPainter({required this.history, required this.keys});
+const _months = <String>[
+  'ene',
+  'feb',
+  'mar',
+  'abr',
+  'may',
+  'jun',
+  'jul',
+  'ago',
+  'sep',
+  'oct',
+  'nov',
+  'dic'
+];
 
-  final List<ClaudeUsagePoint> history;
-  final List<String> keys;
+DateTime _mondayOf(DateTime d) {
+  final day = DateTime(d.year, d.month, d.day);
+  return day.subtract(Duration(days: day.weekday - 1));
+}
 
-  @override
-  void paint(Canvas canvas, Size size) {
-    final grid = Paint()
-      ..color = AppPalette.border
-      ..strokeWidth = 1;
-    for (final f in const [0.0, 0.5, 1.0]) {
-      final y = size.height * (1 - f);
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), grid);
-    }
-    final first = history.first.at.millisecondsSinceEpoch;
-    final last = history.last.at.millisecondsSinceEpoch;
-    final span = math.max(1, last - first);
-    for (var i = 0; i < keys.length; i++) {
-      final path = Path();
-      var started = false;
-      for (final p in history) {
-        final v = p.values[keys[i]];
-        if (v == null) continue;
-        final x = size.width * (p.at.millisecondsSinceEpoch - first) / span;
-        final y = size.height * (1 - v.clamp(0, 100) / 100);
-        if (started) {
-          path.lineTo(x, y);
-        } else {
-          path.moveTo(x, y);
-          started = true;
-        }
-      }
-      canvas.drawPath(
-          path,
-          Paint()
-            ..color = _seriesColors[i % _seriesColors.length]
-            ..strokeWidth = 2
-            ..style = PaintingStyle.stroke
-            ..strokeJoin = StrokeJoin.round);
-    }
+/// «15 al 21 dic» o «29 dic al 4 ene».
+String formatWeekRange(DateTime monday) {
+  final sunday = DateTime(monday.year, monday.month, monday.day + 6);
+  if (monday.month == sunday.month) {
+    return '${monday.day} al ${sunday.day} ${_months[sunday.month - 1]}';
   }
+  return '${monday.day} ${_months[monday.month - 1]} al ${sunday.day} ${_months[sunday.month - 1]}';
+}
+
+/// Gráfico de barras de lunes a domingo con lo consumido cada día. Arranca en la
+/// semana actual; las flechas pasan a semanas anteriores (hasta la primera con datos).
+class ClaudeUsageWeekChart extends StatefulWidget {
+  const ClaudeUsageWeekChart({
+    super.key,
+    required this.days,
+    required this.seriesKey,
+    this.now,
+  });
+
+  final List<ClaudeUsageDay> days;
+  final String seriesKey;
+  final DateTime? now;
 
   @override
-  bool shouldRepaint(covariant _HistoryPainter old) =>
-      old.history != history || old.keys != keys;
+  State<ClaudeUsageWeekChart> createState() => _ClaudeUsageWeekChartState();
+}
+
+class _ClaudeUsageWeekChartState extends State<ClaudeUsageWeekChart> {
+  int _weeksBack = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final now = (widget.now ?? DateTime.now()).toLocal();
+    final today = DateTime(now.year, now.month, now.day);
+    final byDate = <DateTime, ClaudeUsageDay>{
+      for (final d in widget.days) d.date: d,
+    };
+    final first = widget.days
+        .map((d) => d.date)
+        .fold<DateTime?>(null, (a, b) => a == null || b.isBefore(a) ? b : a);
+    final thisMonday = _mondayOf(today);
+    final maxBack = first == null
+        ? 0
+        : (thisMonday.difference(_mondayOf(first)).inDays / 7).round();
+    final weeksBack = _weeksBack.clamp(0, maxBack);
+    final monday = DateTime(
+        thisMonday.year, thisMonday.month, thisMonday.day - 7 * weeksBack);
+    final week = <DateTime>[
+      for (var i = 0; i < 7; i++)
+        DateTime(monday.year, monday.month, monday.day + i)
+    ];
+    final values = <int?>[
+      for (final d in week) byDate[d]?.consumed[widget.seriesKey]
+    ];
+    final tokens = <int?>[for (final d in week) byDate[d]?.tokens];
+    final scale = math.max(
+        5, values.whereType<int>().fold<int>(0, (a, b) => math.max(a, b)));
+    final totalPct = values.whereType<int>().fold<int>(0, (a, b) => a + b);
+    final totalTokens = tokens.whereType<int>().fold<int>(0, (a, b) => a + b);
+    final hasPct = values.any((v) => v != null);
+    final title = weeksBack == 0
+        ? 'Esta semana'
+        : weeksBack == 1
+            ? 'Semana pasada'
+            : 'Hace $weeksBack semanas';
+
+    Widget arrow(IconData icon, String key, int? goTo, String tip) =>
+        IconButton(
+          key: ValueKey(key),
+          tooltip: tip,
+          visualDensity: VisualDensity.compact,
+          onPressed:
+              goTo == null ? null : () => setState(() => _weeksBack = goTo),
+          icon: Icon(icon),
+        );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        const Text('Consumo por día',
+            style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: AppPalette.textMuted)),
+        Row(
+          children: <Widget>[
+            arrow(Icons.chevron_left, 'usage-week-prev',
+                weeksBack < maxBack ? weeksBack + 1 : null, 'Semana anterior'),
+            Expanded(
+              child: Column(
+                children: <Widget>[
+                  Text(title,
+                      key: const ValueKey('usage-week-title'),
+                      style: const TextStyle(
+                          fontSize: 14.5, fontWeight: FontWeight.w700)),
+                  Text(formatWeekRange(monday),
+                      style: const TextStyle(
+                          fontSize: 12, color: AppPalette.textMuted)),
+                ],
+              ),
+            ),
+            arrow(Icons.chevron_right, 'usage-week-next',
+                weeksBack > 0 ? weeksBack - 1 : null, 'Semana siguiente'),
+          ],
+        ),
+        const SizedBox(height: 8),
+        SizedBox(
+          height: 170,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: <Widget>[
+              for (var i = 0; i < 7; i++)
+                Expanded(
+                  child: _DayBar(
+                    key: ValueKey(
+                        'usage-day-${week[i].year}-${_two(week[i].month)}-${_two(week[i].day)}'),
+                    label: _weekdays[i],
+                    dayNumber: week[i].day,
+                    value: values[i],
+                    tokens: tokens[i],
+                    scale: scale,
+                    isToday: week[i] == today,
+                    isFuture: week[i].isAfter(today),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        Text(
+          [
+            if (hasPct) 'En la semana: $totalPct%',
+            if (totalTokens > 0) '${formatTokens(totalTokens)} tokens',
+            if (!hasPct && totalTokens == 0) 'Sin datos esta semana',
+          ].join(' · '),
+          key: const ValueKey('usage-week-total'),
+          style: const TextStyle(fontSize: 12.5, color: AppPalette.textMuted),
+        ),
+      ],
+    );
+  }
+}
+
+class _DayBar extends StatelessWidget {
+  const _DayBar({
+    super.key,
+    required this.label,
+    required this.dayNumber,
+    required this.value,
+    required this.tokens,
+    required this.scale,
+    required this.isToday,
+    required this.isFuture,
+  });
+
+  final String label;
+  final int dayNumber;
+  final int? value;
+  final int? tokens;
+  final int scale;
+  final bool isToday;
+  final bool isFuture;
+
+  @override
+  Widget build(BuildContext context) {
+    final v = value;
+    final color =
+        isToday ? AppPalette.accent : AppPalette.accent.withValues(alpha: 0.6);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: Column(
+        children: <Widget>[
+          Expanded(
+            child: LayoutBuilder(builder: (context, box) {
+              final maxBar = math.max(8.0, box.maxHeight - 24);
+              final height = isFuture || v == null || v == 0
+                  ? 3.0
+                  : math.max(6.0, maxBar * v / scale);
+              return Column(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  SizedBox(
+                    height: 20,
+                    child: FittedBox(
+                      child: Text(
+                        isFuture ? '' : (v == null ? '—' : '$v%'),
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: v == null
+                              ? AppPalette.textFaint
+                              : AppPalette.text,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Container(
+                    height: height,
+                    decoration: BoxDecoration(
+                      color: isFuture || v == null
+                          ? AppPalette.surfaceHigher
+                          : color,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                ],
+              );
+            }),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: isToday ? FontWeight.w700 : FontWeight.w500,
+              color: isToday ? AppPalette.accent : AppPalette.textMuted,
+            ),
+          ),
+          Text('$dayNumber',
+              style:
+                  const TextStyle(fontSize: 11, color: AppPalette.textFaint)),
+          SizedBox(
+            height: 15,
+            child: FittedBox(
+              child: Text(
+                tokens == null || isFuture ? '' : formatTokens(tokens!),
+                style: const TextStyle(
+                    fontSize: 10.5, color: AppPalette.textFaint),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
