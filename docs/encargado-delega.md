@@ -71,6 +71,35 @@ por defecto `semi`), elegible en la pantalla Equipo.
 - Un resultado queda pendiente hasta que se abre o archiva. Un resultado nuevo
   de la misma ejecución reemplaza al anterior sin ver.
 
+### Pendientes por rol (20/12/2026, app 1.0.0+206)
+
+- Cada resultado guarda el rol que lanzó la ejecución (`role_id`). La lista y
+  los avisos se separan por rol: `GET /voice/results?role=ingeniera` devuelve
+  sólo los de ese rol (sin `role`, todos, como antes; rol desconocido → 422).
+  La respuesta trae siempre `pending_by_role` con el contador de cada rol.
+- `GET /voice/notices/next?role=…` (opcional) filtra igual. El aviso dice de
+  quién viene: «Te habla la Ingeniera. Me llegó la respuesta de…», con
+  `role_label`, `pending` (del rol) y `pending_all`. La notificación del
+  teléfono lleva el rol en el título («Ingeniera · Terminó lo de PATSA»).
+- Abrir un resultado sigue la charla con su rol. Charlar o actuar desde otro
+  rol no marca vistos los pendientes ajenos: si otro rol le manda algo a una
+  ejecución (`/voice/executions/{id}/message` con `role`), el resultado sin ver
+  del dueño queda en su lista.
+- App: cada rol muestra su contador en la pantalla Equipo; «Pendientes» abre
+  los del rol en pantalla, con selector de rol en la hoja.
+
+### Modo leer como chat de lectura (app 1.0.0+206)
+
+- En «Leer» la charla ocupa casi toda la pantalla (letra 18, interlineado
+  amplio, burbujas anchas, scroll con la respuesta nueva abajo, a la vista).
+- Roles, Voz/Texto, Escuchar/Leer, Auto/Semi/Manual y Pendientes van en un
+  panel colapsable. Plegado muestra una línea con lo vigente
+  («Texto · Leer · Semi · 3 pendientes · 1 de otros») y un acceso directo a
+  Pendientes; al tocarla se despliega todo. Arranca plegado y recuerda la
+  última elección (`voice_team_read_panel_collapsed_v1`).
+- Con voz en modo leer, micrófono y salir pasan a una barra fina abajo.
+- En «Escuchar» la pantalla queda como antes.
+
 ## Verificación 20/12/2026
 
 - Pruebas: `tests/test_voice_delegation.py` (reescrito), `tests/test_voice_mode.py`,

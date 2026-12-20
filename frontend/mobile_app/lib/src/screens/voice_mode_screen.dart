@@ -37,7 +37,8 @@ class SharedPrefsVoiceInputModeStore implements VoiceInputModeStore {
   Future<void> write(VoiceInputMode mode) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_key, mode == VoiceInputMode.text ? 'text' : 'voice');
+      await prefs.setString(
+          _key, mode == VoiceInputMode.text ? 'text' : 'voice');
     } catch (_) {}
   }
 }
@@ -51,6 +52,45 @@ class MemoryVoiceInputModeStore implements VoiceInputModeStore {
   Future<void> write(VoiceInputMode value) async => mode = value;
 }
 
+/// Remembers whether the controls panel is folded while reading.
+abstract class VoiceControlsPanelStore {
+  /// True (folded) unless Bruno opened it last time.
+  Future<bool> readCollapsed();
+  Future<void> writeCollapsed(bool collapsed);
+}
+
+class SharedPrefsVoiceControlsPanelStore implements VoiceControlsPanelStore {
+  const SharedPrefsVoiceControlsPanelStore();
+  static const _key = 'voice_team_read_panel_collapsed_v1';
+
+  @override
+  Future<bool> readCollapsed() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(_key) ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  @override
+  Future<void> writeCollapsed(bool collapsed) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_key, collapsed);
+    } catch (_) {}
+  }
+}
+
+class MemoryVoiceControlsPanelStore implements VoiceControlsPanelStore {
+  MemoryVoiceControlsPanelStore([this.collapsed = true]);
+  bool collapsed;
+  @override
+  Future<bool> readCollapsed() async => collapsed;
+  @override
+  Future<void> writeCollapsed(bool value) async => collapsed = value;
+}
+
 /// Equipo: una sola pantalla para hablar o escribir con todos los roles y
 /// escuchar o leer lo que responden. Sin elegir chats: responde el rol.
 class VoiceModeScreen extends StatefulWidget {
@@ -60,6 +100,7 @@ class VoiceModeScreen extends StatefulWidget {
     this.keepScreenOn = true,
     this.noticePreference,
     this.inputModeStore = const SharedPrefsVoiceInputModeStore(),
+    this.panelStore = const SharedPrefsVoiceControlsPanelStore(),
     this.bluetoothProbe = AndroidAudioFocusController.bluetoothAudioConnected,
     this.bluetoothEvery = const Duration(seconds: 4),
     this.forceListen = false,
@@ -71,6 +112,9 @@ class VoiceModeScreen extends StatefulWidget {
   /// «Escuchar» / «Leer»: also how notices about delegated work open.
   final DelegatedNoticePreference? noticePreference;
   final VoiceInputModeStore inputModeStore;
+
+  /// Folded / open controls while reading (starts folded).
+  final VoiceControlsPanelStore panelStore;
 
   /// When the car (any Bluetooth audio) connects: voice and listen.
   final Future<bool> Function() bluetoothProbe;
@@ -91,6 +135,9 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
   Timer? _bluetoothTimer;
   bool _bluetooth = false;
 
+  /// Reading: the controls fold into one line so the text gets the screen.
+  bool _collapsed = true;
+
   @override
   void initState() {
     super.initState();
@@ -100,12 +147,17 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
       duration: const Duration(milliseconds: 1600),
     )..repeat();
     if (widget.keepScreenOn) {
-      unawaited(AndroidAudioFocusController.setKeepScreenOn(true).catchError((_) {}));
+      unawaited(
+          AndroidAudioFocusController.setKeepScreenOn(true).catchError((_) {}));
     }
     unawaited(_open());
   }
 
   Future<void> _open() async {
+    // The panel preference never holds the screen back.
+    unawaited(widget.panelStore.readCollapsed().then((value) {
+      if (mounted && value != _collapsed) setState(() => _collapsed = value);
+    }).catchError((_) {}));
     try {
       final input = await widget.inputModeStore.read();
       await _controller.setInputMode(input);
@@ -149,7 +201,8 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
   void dispose() {
     _bluetoothTimer?.cancel();
     if (widget.keepScreenOn) {
-      unawaited(AndroidAudioFocusController.setKeepScreenOn(false).catchError((_) {}));
+      unawaited(AndroidAudioFocusController.setKeepScreenOn(false)
+          .catchError((_) {}));
     }
     _text.dispose();
     _pulse.dispose();
@@ -177,6 +230,31 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     }
   }
 
+  void _togglePanel() {
+    setState(() => _collapsed = !_collapsed);
+    unawaited(widget.panelStore.writeCollapsed(_collapsed));
+  }
+
+  /// «Texto · Leer · Semi · 3 pendientes»: what is on, in one line.
+  String _summary(VoiceModeController c) {
+    final parts = <String>[
+      c.typing ? 'Texto' : 'Voz',
+      c.reading ? 'Leer' : 'Escuchar',
+    ];
+    if (c.resultsSupported) {
+      parts.add(switch (c.noticeMode) {
+        VoiceNoticeMode.auto => 'Auto',
+        VoiceNoticeMode.semi => 'Semi',
+        VoiceNoticeMode.manual => 'Manual',
+      });
+      final mine = c.resultsFor(c.currentRoleId).length;
+      final others = c.results.length - mine;
+      parts.add(mine == 1 ? '1 pendiente' : '$mine pendientes');
+      if (others > 0) parts.add('$others de otros');
+    }
+    return parts.join(' · ');
+  }
+
   Future<void> _showPending() async {
     unawaited(_controller.refreshResults());
     await showModalBottomSheet<void>(
@@ -185,7 +263,8 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
       backgroundColor: const Color(0xFF141A2A),
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
-      builder: (context) => PendingResultsSheet(controller: _controller),
+      builder: (context) => PendingResultsSheet(
+          controller: _controller, initialRoleId: _controller.currentRoleId),
     );
   }
 
@@ -195,6 +274,24 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     _text.clear();
     unawaited(_controller.sendText(text));
   }
+
+  /// Roles (with their pending count), talk/type, listen/read, notices.
+  List<Widget> _controls(VoiceModeController c) => <Widget>[
+        _RoleChips(controller: c),
+        _ModeToggles(
+          input: c.inputMode,
+          output: c.outputMode,
+          onInput: (m) => unawaited(_setInput(m)),
+          onOutput: (m) => unawaited(_setOutput(m)),
+        ),
+        if (c.resultsSupported)
+          _NoticeBar(
+            mode: c.noticeMode,
+            pending: c.resultsFor(c.currentRoleId).length,
+            onMode: (m) => unawaited(c.setNoticeMode(m)),
+            onPending: () => unawaited(_showPending()),
+          ),
+      ];
 
   @override
   Widget build(BuildContext context) {
@@ -214,76 +311,97 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                 label: 'Equipo',
                 child: Column(
                   children: <Widget>[
-                    const SizedBox(height: 12),
-                    _RoleChips(controller: c),
-                    _ModeToggles(
-                      input: c.inputMode,
-                      output: c.outputMode,
-                      onInput: (m) => unawaited(_setInput(m)),
-                      onOutput: (m) => unawaited(_setOutput(m)),
-                    ),
-                    if (c.resultsSupported)
-                      _NoticeBar(
-                        mode: c.noticeMode,
-                        pending: c.results.length,
-                        onMode: (m) => unawaited(c.setNoticeMode(m)),
+                    SizedBox(height: c.reading ? 4 : 12),
+                    if (c.reading)
+                      _ControlsPanel(
+                        collapsed: _collapsed,
+                        summary: _summary(c),
+                        color: color,
+                        pending: c.resultsSupported
+                            ? c.resultsFor(c.currentRoleId).length
+                            : 0,
                         onPending: () => unawaited(_showPending()),
+                        onToggle: _togglePanel,
+                        children: _controls(c),
+                      )
+                    else
+                      ..._controls(c),
+                    if (c.reading)
+                      _ReadingStatus(
+                        roleName: role?.name ?? '',
+                        color: color,
+                        status: _phaseLabel(c),
+                        heard: c.liveHeard,
+                        onTap: () => unawaited(c.tap()),
+                      )
+                    else
+                      GestureDetector(
+                        key: const ValueKey('voice-mode-tap-area'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => unawaited(c.tap()),
+                        child: Column(
+                          children: <Widget>[
+                            const SizedBox(height: 8),
+                            Text(
+                              role?.name ?? '',
+                              key: const ValueKey('voice-mode-role-name'),
+                              style: TextStyle(
+                                color: color,
+                                fontSize: c.typing ? 20 : 26,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.5,
+                              ),
+                            ),
+                            if (!c.typing) ...<Widget>[
+                              const SizedBox(height: 18),
+                              _Orb(
+                                color: color,
+                                phase: c.phase,
+                                level: c.inputLevel,
+                                t: _pulse.value,
+                                size: 130,
+                              ),
+                              const SizedBox(height: 18),
+                            ] else
+                              const SizedBox(height: 6),
+                            Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 32),
+                              child: Text(
+                                _phaseLabel(c),
+                                key: const ValueKey('voice-mode-status'),
+                                textAlign: TextAlign.center,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    color: Colors.white70, fontSize: 16),
+                              ),
+                            ),
+                            if (c.liveHeard != null)
+                              _Caption(
+                                key: const ValueKey('voice-mode-heard'),
+                                label: 'Vos',
+                                text: c.liveHeard!,
+                              ),
+                          ],
+                        ),
                       ),
-                    GestureDetector(
-                      key: const ValueKey('voice-mode-tap-area'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => unawaited(c.tap()),
-                      child: Column(
-                        children: <Widget>[
-                          const SizedBox(height: 8),
-                          Text(
-                            role?.name ?? '',
-                            key: const ValueKey('voice-mode-role-name'),
-                            style: TextStyle(
-                              color: color,
-                              fontSize: c.typing ? 20 : 26,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 0.5,
-                            ),
-                          ),
-                          if (!c.typing) ...<Widget>[
-                            const SizedBox(height: 18),
-                            _Orb(
-                              color: color,
-                              phase: c.phase,
-                              level: c.inputLevel,
-                              t: _pulse.value,
-                              size: 130,
-                            ),
-                            const SizedBox(height: 18),
-                          ] else
-                            const SizedBox(height: 6),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 32),
-                            child: Text(
-                              _phaseLabel(c),
-                              key: const ValueKey('voice-mode-status'),
-                              textAlign: TextAlign.center,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                  color: Colors.white70, fontSize: 16),
-                            ),
-                          ),
-                          if (c.liveHeard != null)
-                            _Caption(
-                              key: const ValueKey('voice-mode-heard'),
-                              label: 'Vos',
-                              text: c.liveHeard!,
-                            ),
-                        ],
-                      ),
+                    SizedBox(height: c.reading ? 2 : 8),
+                    Expanded(
+                      child: _Conversation(
+                          lines: c.lines, roles: c.roles, reading: c.reading),
                     ),
-                    const SizedBox(height: 8),
-                    Expanded(child: _Conversation(lines: c.lines, roles: c.roles)),
                     if (c.typing)
-                      _Composer(controller: _text, onSend: _send,
+                      _Composer(
+                          controller: _text,
+                          onSend: _send,
                           onClose: () => Navigator.of(context).maybePop())
+                    else if (c.reading)
+                      _CompactVoiceBar(
+                        muted: c.muted,
+                        onMute: () => unawaited(c.toggleMute()),
+                        onClose: () => Navigator.of(context).maybePop(),
+                      )
                     else
                       Padding(
                         padding: const EdgeInsets.only(bottom: 16, top: 8),
@@ -334,9 +452,13 @@ class _ModeToggles extends StatelessWidget {
   Widget build(BuildContext context) {
     final style = ButtonStyle(
       foregroundColor: WidgetStateProperty.resolveWith((states) =>
-          states.contains(WidgetState.selected) ? Colors.white : Colors.white60),
+          states.contains(WidgetState.selected)
+              ? Colors.white
+              : Colors.white60),
       backgroundColor: WidgetStateProperty.resolveWith((states) =>
-          states.contains(WidgetState.selected) ? Colors.white24 : Colors.transparent),
+          states.contains(WidgetState.selected)
+              ? Colors.white24
+              : Colors.transparent),
       side: const WidgetStatePropertyAll(BorderSide(color: Colors.white24)),
       visualDensity: VisualDensity.compact,
     );
@@ -352,10 +474,14 @@ class _ModeToggles extends StatelessWidget {
             style: style,
             showSelectedIcon: false,
             segments: const <ButtonSegment<VoiceInputMode>>[
-              ButtonSegment(value: VoiceInputMode.voice,
-                  icon: Icon(Icons.mic), label: Text('Voz')),
-              ButtonSegment(value: VoiceInputMode.text,
-                  icon: Icon(Icons.keyboard), label: Text('Texto')),
+              ButtonSegment(
+                  value: VoiceInputMode.voice,
+                  icon: Icon(Icons.mic),
+                  label: Text('Voz')),
+              ButtonSegment(
+                  value: VoiceInputMode.text,
+                  icon: Icon(Icons.keyboard),
+                  label: Text('Texto')),
             ],
             selected: <VoiceInputMode>{input},
             onSelectionChanged: (s) => onInput(s.first),
@@ -365,10 +491,14 @@ class _ModeToggles extends StatelessWidget {
             style: style,
             showSelectedIcon: false,
             segments: const <ButtonSegment<VoiceOutputMode>>[
-              ButtonSegment(value: VoiceOutputMode.listen,
-                  icon: Icon(Icons.volume_up), label: Text('Escuchar')),
-              ButtonSegment(value: VoiceOutputMode.read,
-                  icon: Icon(Icons.chrome_reader_mode), label: Text('Leer')),
+              ButtonSegment(
+                  value: VoiceOutputMode.listen,
+                  icon: Icon(Icons.volume_up),
+                  label: Text('Escuchar')),
+              ButtonSegment(
+                  value: VoiceOutputMode.read,
+                  icon: Icon(Icons.chrome_reader_mode),
+                  label: Text('Leer')),
             ],
             selected: <VoiceOutputMode>{output},
             onSelectionChanged: (s) => onOutput(s.first),
@@ -381,8 +511,10 @@ class _ModeToggles extends StatelessWidget {
 
 const Map<VoiceNoticeMode, String> _noticeModeHelp = <VoiceNoticeMode, String>{
   VoiceNoticeMode.auto: 'Cuando termina una ejecución te la cuentan enseguida.',
-  VoiceNoticeMode.semi: 'Te preguntan si querés verla; si decís que no, queda pendiente.',
-  VoiceNoticeMode.manual: 'Sólo aparece en Pendientes; la abrís cuando quieras.',
+  VoiceNoticeMode.semi:
+      'Te preguntan si querés verla; si decís que no, queda pendiente.',
+  VoiceNoticeMode.manual:
+      'Sólo aparece en Pendientes; la abrís cuando quieras.',
 };
 
 /// «Avisos: Auto / Semi / Manual» and the «Pendientes» button.
@@ -403,9 +535,13 @@ class _NoticeBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final style = ButtonStyle(
       foregroundColor: WidgetStateProperty.resolveWith((states) =>
-          states.contains(WidgetState.selected) ? Colors.white : Colors.white60),
+          states.contains(WidgetState.selected)
+              ? Colors.white
+              : Colors.white60),
       backgroundColor: WidgetStateProperty.resolveWith((states) =>
-          states.contains(WidgetState.selected) ? Colors.white24 : Colors.transparent),
+          states.contains(WidgetState.selected)
+              ? Colors.white24
+              : Colors.transparent),
       side: const WidgetStatePropertyAll(BorderSide(color: Colors.white24)),
       visualDensity: VisualDensity.compact,
     );
@@ -424,12 +560,18 @@ class _NoticeBar extends StatelessWidget {
               style: style,
               showSelectedIcon: false,
               segments: const <ButtonSegment<VoiceNoticeMode>>[
-                ButtonSegment(value: VoiceNoticeMode.auto,
-                    icon: Icon(Icons.bolt), label: Text('Auto')),
-                ButtonSegment(value: VoiceNoticeMode.semi,
-                    icon: Icon(Icons.help_outline), label: Text('Semi')),
-                ButtonSegment(value: VoiceNoticeMode.manual,
-                    icon: Icon(Icons.list_alt), label: Text('Manual')),
+                ButtonSegment(
+                    value: VoiceNoticeMode.auto,
+                    icon: Icon(Icons.bolt),
+                    label: Text('Auto')),
+                ButtonSegment(
+                    value: VoiceNoticeMode.semi,
+                    icon: Icon(Icons.help_outline),
+                    label: Text('Semi')),
+                ButtonSegment(
+                    value: VoiceNoticeMode.manual,
+                    icon: Icon(Icons.list_alt),
+                    label: Text('Manual')),
               ],
               selected: <VoiceNoticeMode>{mode},
               onSelectionChanged: (s) => onMode(s.first),
@@ -458,9 +600,13 @@ class _NoticeBar extends StatelessWidget {
 
 /// Pending results of executions: tap one to see it and tell its role what to do.
 class PendingResultsSheet extends StatefulWidget {
-  const PendingResultsSheet({super.key, required this.controller});
+  const PendingResultsSheet(
+      {super.key, required this.controller, this.initialRoleId});
 
   final VoiceModeController controller;
+
+  /// The role whose pending results show first (the one on screen).
+  final String? initialRoleId;
 
   @override
   State<PendingResultsSheet> createState() => _PendingResultsSheetState();
@@ -468,7 +614,19 @@ class PendingResultsSheet extends StatefulWidget {
 
 class _PendingResultsSheetState extends State<PendingResultsSheet> {
   String? _expanded;
+  String? _roleId;
   final TextEditingController _text = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    final c = widget.controller;
+    _roleId = widget.initialRoleId ?? c.currentRoleId;
+    // Nothing for this role but something for another: show that one.
+    if (c.resultsFor(_roleId).isEmpty && c.results.isNotEmpty) {
+      _roleId = c.results.first.roleId;
+    }
+  }
 
   @override
   void dispose() {
@@ -489,33 +647,78 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
       animation: widget.controller,
       builder: (context, _) {
         final c = widget.controller;
-        final items = c.results;
+        final items = c.resultsFor(_roleId);
+        final counts = c.pendingByRole;
+        final roleName =
+            c.roles.where((r) => r.id == _roleId).firstOrNull?.name ?? '';
         final height = MediaQuery.sizeOf(context).height * 0.75;
         return Padding(
-          padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+          padding:
+              EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
           child: SizedBox(
             height: height,
             child: Column(
               children: <Widget>[
                 const SizedBox(height: 10),
-                Container(width: 40, height: 4,
-                    decoration: BoxDecoration(color: Colors.white24,
+                Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                        color: Colors.white24,
                         borderRadius: BorderRadius.circular(2))),
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
-                  child: Text('Pendientes',
-                      style: TextStyle(color: Colors.white, fontSize: 18,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                  child: Text(
+                      roleName.isEmpty
+                          ? 'Pendientes'
+                          : 'Pendientes · $roleName',
+                      key: const ValueKey('voice-pending-title'),
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
                           fontWeight: FontWeight.w700)),
                 ),
+                if (c.roles.isNotEmpty)
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Row(
+                      children: <Widget>[
+                        for (final role in c.roles)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            child: ChoiceChip(
+                              key: ValueKey('voice-pending-role-${role.id}'),
+                              label:
+                                  Text('${role.name} ${counts[role.id] ?? 0}'),
+                              selected: _roleId == role.id,
+                              selectedColor: role.color.withValues(alpha: 0.35),
+                              backgroundColor: Colors.white10,
+                              labelStyle: const TextStyle(color: Colors.white),
+                              side: BorderSide(
+                                  color: role.color.withValues(alpha: 0.6)),
+                              onSelected: (_) => setState(() {
+                                _roleId = role.id;
+                                _expanded = null;
+                              }),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
                 Expanded(
                   child: items.isEmpty
-                      ? const Center(
-                          child: Text('No hay resultados pendientes',
-                              key: ValueKey('voice-pending-empty'),
-                              style: TextStyle(color: Colors.white54)))
+                      ? Center(
+                          child: Text(
+                              roleName.isEmpty
+                                  ? 'No hay resultados pendientes'
+                                  : 'Sin pendientes de $roleName',
+                              key: const ValueKey('voice-pending-empty'),
+                              style: const TextStyle(color: Colors.white54)))
                       : ListView.builder(
                           key: const ValueKey('voice-pending-list'),
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 6),
                           itemCount: items.length,
                           itemBuilder: (context, i) =>
                               _resultTile(context, c, items[i]),
@@ -529,7 +732,8 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
     );
   }
 
-  Widget _resultTile(BuildContext context, VoiceModeController c, VoiceResult r) {
+  Widget _resultTile(
+      BuildContext context, VoiceModeController c, VoiceResult r) {
     final role = c.roles.where((x) => x.id == r.roleId).firstOrNull;
     final accent = role?.color ?? const Color(0xFF4F8DFD);
     final open = _expanded == r.id;
@@ -543,7 +747,8 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
       key: ValueKey('voice-result-${r.id}'),
       color: Colors.white10,
       margin: const EdgeInsets.symmetric(vertical: 5),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14),
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
           side: BorderSide(color: accent.withValues(alpha: 0.5))),
       child: InkWell(
         borderRadius: BorderRadius.circular(14),
@@ -558,7 +763,9 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(r.projectName,
-                      style: const TextStyle(color: Colors.white, fontSize: 16,
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
                           fontWeight: FontWeight.w600)),
                 ),
                 Text('${role?.name ?? ''} · ${r.statusLabel}',
@@ -576,7 +783,8 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                   const SizedBox(height: 10),
                   const Text('Lo que se mandó',
                       style: TextStyle(color: Colors.white54, fontSize: 12)),
-                  Text(r.request, style: const TextStyle(color: Colors.white70)),
+                  Text(r.request,
+                      style: const TextStyle(color: Colors.white70)),
                 ],
                 if (r.content.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 10),
@@ -586,7 +794,8 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                     constraints: const BoxConstraints(maxHeight: 220),
                     child: SingleChildScrollView(
                       child: SelectableText(r.content,
-                          style: const TextStyle(color: Colors.white, fontSize: 14)),
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 14)),
                     ),
                   ),
                 ],
@@ -636,58 +845,283 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
   }
 }
 
+/// Reading: every control folds into one line with what is on now
+/// («Texto · Leer · Semi · 3 pendientes»); tapping it opens them all.
+class _ControlsPanel extends StatelessWidget {
+  const _ControlsPanel({
+    required this.collapsed,
+    required this.summary,
+    required this.color,
+    required this.pending,
+    required this.onPending,
+    required this.onToggle,
+    required this.children,
+  });
+
+  final bool collapsed;
+  final String summary;
+  final Color color;
+  final int pending;
+  final VoidCallback onPending;
+  final VoidCallback onToggle;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      child: AnimatedSize(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+        alignment: Alignment.topCenter,
+        child: Container(
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.06),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.white12),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Semantics(
+                button: true,
+                expanded: !collapsed,
+                label: collapsed ? 'Mostrar opciones' : 'Ocultar opciones',
+                child: InkWell(
+                  key: const ValueKey('voice-controls-toggle'),
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: onToggle,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 44),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+                      child: Row(
+                        children: <Widget>[
+                          Icon(Icons.tune, size: 18, color: color),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              summary,
+                              key: const ValueKey('voice-controls-summary'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white70, fontSize: 14),
+                            ),
+                          ),
+                          if (collapsed && pending > 0)
+                            IconButton(
+                              key: const ValueKey('voice-controls-pending'),
+                              tooltip: 'Pendientes',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: onPending,
+                              icon: Badge(
+                                label: Text('$pending'),
+                                child: const Icon(Icons.inbox_outlined,
+                                    color: Colors.white70, size: 22),
+                              ),
+                            ),
+                          Icon(
+                              collapsed ? Icons.expand_more : Icons.expand_less,
+                              color: Colors.white60),
+                          const SizedBox(width: 6),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (!collapsed)
+                Padding(
+                  key: const ValueKey('voice-controls-expanded'),
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Column(
+                      mainAxisSize: MainAxisSize.min, children: children),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Reading: who answers and what is going on, in one short line.
+class _ReadingStatus extends StatelessWidget {
+  const _ReadingStatus({
+    required this.roleName,
+    required this.color,
+    required this.status,
+    required this.heard,
+    required this.onTap,
+  });
+
+  final String roleName;
+  final Color color;
+  final String status;
+  final String? heard;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      key: const ValueKey('voice-mode-tap-area'),
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Text(roleName,
+                    key: const ValueKey('voice-mode-role-name'),
+                    style: TextStyle(
+                        color: color,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(status,
+                      key: const ValueKey('voice-mode-status'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style:
+                          const TextStyle(color: Colors.white54, fontSize: 14)),
+                ),
+              ],
+            ),
+            if (heard != null)
+              Text('Vos: $heard',
+                  key: const ValueKey('voice-mode-heard'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white38, fontSize: 14)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Reading while talking: microphone and exit in a thin bar.
+class _CompactVoiceBar extends StatelessWidget {
+  const _CompactVoiceBar({
+    required this.muted,
+    required this.onMute,
+    required this.onClose,
+  });
+
+  final bool muted;
+  final VoidCallback onMute;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+      child: Row(
+        children: <Widget>[
+          FilledButton.tonalIcon(
+            key: const ValueKey('voice-mode-mute'),
+            onPressed: onMute,
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.white12,
+              foregroundColor: Colors.white,
+              minimumSize: const Size(0, 48),
+            ),
+            icon: Icon(muted ? Icons.mic_off : Icons.mic),
+            label: Text(muted ? 'Activar' : 'Silenciar'),
+          ),
+          const Spacer(),
+          IconButton(
+            key: const ValueKey('voice-mode-close'),
+            onPressed: onClose,
+            iconSize: 28,
+            icon: const Icon(Icons.close,
+                color: Colors.white70, semanticLabel: 'Salir'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// The written conversation, newest at the bottom.
 class _Conversation extends StatelessWidget {
-  const _Conversation({required this.lines, required this.roles});
+  const _Conversation(
+      {required this.lines, required this.roles, this.reading = false});
 
   final List<VoiceLine> lines;
   final List<VoiceRole> roles;
 
+  /// Reading: bigger type and wider bubbles, like a reading chat.
+  final bool reading;
+
   @override
   Widget build(BuildContext context) {
-    if (lines.isEmpty) return const SizedBox.shrink();
+    if (lines.isEmpty) {
+      if (!reading) return const SizedBox.shrink();
+      return const Center(
+        child: Text('Acá vas a leer la charla con el equipo',
+            style: TextStyle(color: Colors.white38, fontSize: 16)),
+      );
+    }
     final items = lines.reversed.toList();
-    return ListView.builder(
-      key: const ValueKey('voice-conversation'),
-      reverse: true,
-      padding: const EdgeInsets.symmetric(horizontal: 14),
-      itemCount: items.length,
-      itemBuilder: (context, i) {
-        final line = items[i];
-        final role = roles.where((r) => r.id == line.roleId).firstOrNull;
-        final mine = line.fromBruno;
-        final accent = role?.color ?? const Color(0xFF4F8DFD);
-        return Align(
-          alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
-          child: Container(
-            margin: const EdgeInsets.symmetric(vertical: 4),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            constraints: BoxConstraints(
-                maxWidth: MediaQuery.sizeOf(context).width * 0.82),
-            decoration: BoxDecoration(
-              color: mine ? Colors.white12 : accent.withValues(alpha: 0.16),
-              borderRadius: BorderRadius.circular(14),
+    final width = MediaQuery.sizeOf(context).width;
+    return Scrollbar(
+      child: ListView.builder(
+        key: const ValueKey('voice-conversation'),
+        reverse: true,
+        padding:
+            EdgeInsets.symmetric(horizontal: reading ? 10 : 14, vertical: 4),
+        itemCount: items.length,
+        itemBuilder: (context, i) {
+          final line = items[i];
+          final role = roles.where((r) => r.id == line.roleId).firstOrNull;
+          final mine = line.fromBruno;
+          final accent = role?.color ?? const Color(0xFF4F8DFD);
+          return Align(
+            alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+            child: Container(
+              margin: EdgeInsets.symmetric(vertical: reading ? 6 : 4),
+              padding: reading
+                  ? const EdgeInsets.symmetric(horizontal: 14, vertical: 10)
+                  : const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              constraints:
+                  BoxConstraints(maxWidth: width * (reading ? 0.94 : 0.82)),
+              decoration: BoxDecoration(
+                color: mine ? Colors.white12 : accent.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  if (!mine)
+                    Text(line.speaker,
+                        style: TextStyle(
+                            color: accent,
+                            fontSize: reading ? 13 : 12,
+                            fontWeight: FontWeight.w700)),
+                  SelectableText(line.text,
+                      style: reading
+                          ? const TextStyle(
+                              color: Colors.white, fontSize: 18, height: 1.45)
+                          : const TextStyle(color: Colors.white, fontSize: 15)),
+                ],
+              ),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                if (!mine)
-                  Text(line.speaker,
-                      style: TextStyle(
-                          color: accent, fontSize: 12, fontWeight: FontWeight.w700)),
-                SelectableText(line.text,
-                    style: const TextStyle(color: Colors.white, fontSize: 15)),
-              ],
-            ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }
 
 class _Composer extends StatelessWidget {
-  const _Composer({required this.controller, required this.onSend, required this.onClose});
+  const _Composer(
+      {required this.controller, required this.onSend, required this.onClose});
 
   final TextEditingController controller;
   final VoidCallback onSend;
@@ -702,7 +1136,8 @@ class _Composer extends StatelessWidget {
           IconButton(
             key: const ValueKey('voice-mode-close'),
             onPressed: onClose,
-            icon: const Icon(Icons.close, color: Colors.white70, semanticLabel: 'Salir'),
+            icon: const Icon(Icons.close,
+                color: Colors.white70, semanticLabel: 'Salir'),
           ),
           Expanded(
             child: TextField(
@@ -729,7 +1164,8 @@ class _Composer extends StatelessWidget {
           IconButton(
             key: const ValueKey('voice-text-send'),
             onPressed: onSend,
-            icon: const Icon(Icons.send, color: Colors.white, semanticLabel: 'Mandar'),
+            icon: const Icon(Icons.send,
+                color: Colors.white, semanticLabel: 'Mandar'),
           ),
         ],
       ),
@@ -746,6 +1182,7 @@ class _RoleChips extends StatelessWidget {
   Widget build(BuildContext context) {
     final roles = controller.roles;
     if (roles.isEmpty) return const SizedBox(height: 40);
+    final counts = controller.pendingByRole;
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -756,7 +1193,32 @@ class _RoleChips extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 4),
               child: ChoiceChip(
                 key: ValueKey('voice-role-${role.id}'),
-                label: Text(role.name),
+                tooltip: (counts[role.id] ?? 0) > 0
+                    ? '${role.name}: ${counts[role.id]} pendientes'
+                    : null,
+                label: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(role.name),
+                    if ((counts[role.id] ?? 0) > 0) ...<Widget>[
+                      const SizedBox(width: 6),
+                      Container(
+                        key: ValueKey('voice-role-count-${role.id}'),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: role.color,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text('${counts[role.id]}',
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700)),
+                      ),
+                    ],
+                  ],
+                ),
                 selected: controller.selectedRoleId == role.id,
                 selectedColor: role.color.withValues(alpha: 0.35),
                 backgroundColor: Colors.white10,
@@ -845,7 +1307,8 @@ class _Caption extends StatelessWidget {
         TextSpan(children: <InlineSpan>[
           TextSpan(
             text: '$label: ',
-            style: const TextStyle(color: Colors.white54, fontWeight: FontWeight.w600),
+            style: const TextStyle(
+                color: Colors.white54, fontWeight: FontWeight.w600),
           ),
           TextSpan(text: text, style: const TextStyle(color: Colors.white38)),
         ]),
@@ -882,7 +1345,8 @@ class _BigButton extends StatelessWidget {
             onTap: onTap,
             child: Padding(
               padding: const EdgeInsets.all(22),
-              child: Icon(icon, color: Colors.white, size: 34, semanticLabel: label),
+              child: Icon(icon,
+                  color: Colors.white, size: 34, semanticLabel: label),
             ),
           ),
         ),

@@ -632,6 +632,125 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
   });
 
+  testWidgets('each role sees only its pending results, with a count per role', (tester) async {
+    final backend = FakeBackend()
+      ..mode = VoiceNoticeMode.manual
+      ..pendingResults = <VoiceResult>[
+        patsaResult,
+        const VoiceResult(id: 'r2', kind: 'decision', done: false, projectName: 'Polo', roleId: 'encargado'),
+        const VoiceResult(id: 'r3', kind: 'finished', done: true, projectName: 'Sureste', roleId: 'tesorero'),
+      ];
+    late VoiceModeController controller;
+    await tester.pumpWidget(MaterialApp(
+      home: VoiceModeScreen(
+        keepScreenOn: false,
+        inputModeStore: MemoryVoiceInputModeStore(),
+        panelStore: MemoryVoiceControlsPanelStore(),
+        bluetoothProbe: () async => false,
+        controllerFactory: () => controller = _controller(backend, FakeMic(), FakeSpeaker()),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(controller.pendingByRole, <String, int>{'encargado': 1, 'tesorero': 2});
+    expect(controller.resultsFor('tesorero').map((r) => r.id), <String>['r1', 'r3']);
+    // Contador en cada rol.
+    expect(find.descendant(of: find.byKey(const ValueKey('voice-role-count-tesorero')),
+        matching: find.text('2')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const ValueKey('voice-role-count-encargado')),
+        matching: find.text('1')), findsOneWidget);
+    // Pendientes abre los del rol en pantalla (Encargado): sólo Polo.
+    await tester.tap(find.byKey(const ValueKey('voice-pending-button')));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(find.text('Pendientes · Encargado'), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-result-r2')), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-result-r1')), findsNothing);
+    // Cambiar al Tesorero muestra los suyos.
+    await tester.tap(find.byKey(const ValueKey('voice-pending-role-tesorero')));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('voice-result-r1')), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-result-r3')), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-result-r2')), findsNothing);
+    // Archivar uno del Tesorero no toca el del Encargado.
+    await tester.tap(find.text('Sureste'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.byKey(const ValueKey('voice-result-archive')));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(backend.seenResults, <String>['r3']);
+    expect(controller.pendingByRole, <String, int>{'encargado': 1, 'tesorero': 1});
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  testWidgets('reading: the text gets the screen and the controls fold into one line', (tester) async {
+    final preference = MemoryDelegatedNoticePreference(DelegatedNoticeMode.text);
+    final panel = MemoryVoiceControlsPanelStore();
+    final backend = FakeBackend()
+      ..mode = VoiceNoticeMode.semi
+      ..pendingResults = <VoiceResult>[
+        const VoiceResult(id: 'r2', kind: 'finished', done: true, projectName: 'Polo', roleId: 'encargado'),
+        patsaResult,
+      ];
+    await tester.pumpWidget(MaterialApp(
+      home: VoiceModeScreen(
+        keepScreenOn: false,
+        noticePreference: preference,
+        inputModeStore: MemoryVoiceInputModeStore(VoiceInputMode.text),
+        panelStore: panel,
+        bluetoothProbe: () async => false,
+        controllerFactory: () => _controller(backend, FakeMic(), FakeSpeaker()),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    // Plegado: una línea con lo vigente, sin botones de modo.
+    expect(find.text('Texto · Leer · Semi · 1 pendiente · 1 de otros'), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-input-mode')), findsNothing);
+    expect(find.byKey(const ValueKey('voice-notice-mode')), findsNothing);
+    expect(find.byKey(const ValueKey('voice-controls-pending')), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-text-input')), findsOneWidget);
+    // Abrir el panel muestra todo y se recuerda.
+    await tester.tap(find.byKey(const ValueKey('voice-controls-toggle')));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(find.byKey(const ValueKey('voice-input-mode')), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-output-mode')), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-notice-mode')), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-role-tesorero')), findsOneWidget);
+    expect(panel.collapsed, isFalse);
+    // Escuchar vuelve a la pantalla de siempre, sin panel.
+    await tester.tap(find.text('Escuchar'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('voice-controls-toggle')), findsNothing);
+    expect(find.byKey(const ValueKey('voice-input-mode')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  testWidgets('reading by voice: thin bar instead of the big buttons', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      home: VoiceModeScreen(
+        keepScreenOn: false,
+        noticePreference: MemoryDelegatedNoticePreference(DelegatedNoticeMode.text),
+        inputModeStore: MemoryVoiceInputModeStore(),
+        panelStore: MemoryVoiceControlsPanelStore(false),
+        bluetoothProbe: () async => false,
+        controllerFactory: () => _controller(FakeBackend(), FakeMic(), FakeSpeaker()),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    // Preferencia recordada: abierto.
+    expect(find.byKey(const ValueKey('voice-input-mode')), findsOneWidget);
+    expect(find.text('Silenciar'), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-mode-status')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('voice-mode-mute')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Activar'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
   test('reports missing microphone permission', () async {
     final mic = FakeMic()..granted = false;
     final controller = _controller(FakeBackend(), mic, FakeSpeaker());
