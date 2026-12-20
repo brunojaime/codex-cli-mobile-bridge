@@ -3899,6 +3899,25 @@ class VoiceDelegationRequest(BaseModel):
 
 class VoiceDelegationMessageRequest(BaseModel):
     text: str
+    role: str | None = None
+
+
+class VoiceExecutionRequest(BaseModel):
+    role: str | None = None
+    project: str
+    brief: str
+
+
+class VoiceResultOpenRequest(BaseModel):
+    # Lo que Bruno escribe o dice sobre el resultado (vacío: «contame»).
+    text: str | None = None
+    # auto | semi | manual: cómo llegó a abrirlo.
+    via: str | None = None
+    output: str | None = None
+
+
+class VoiceSettingsRequest(BaseModel):
+    notice_mode: str
 
 
 class VoiceDelegationReplyResponse(BaseModel):
