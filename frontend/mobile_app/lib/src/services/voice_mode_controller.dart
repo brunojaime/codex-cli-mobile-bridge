@@ -231,7 +231,9 @@ class VoiceModeController extends ChangeNotifier {
     this.bargeIn = false,
     this.inputMode = VoiceInputMode.voice,
     this.outputMode = VoiceOutputMode.listen,
-  })  : _backend = backend,
+    bool startMuted = false,
+  })  : muted = startMuted,
+        _backend = backend,
         _microphone = microphone,
         _speaker = speaker,
         _cue = cue;
@@ -267,7 +269,9 @@ class VoiceModeController extends ChangeNotifier {
   String? lastReply;
   String? statusText;
   double inputLevel = 0; // 0..1 for the orb animation
-  bool muted = false;
+  /// Mic off: nothing is recorded until Bruno taps «Activar». Equipo opens
+  /// muted from its button (he often only wants to look); car/notice open live.
+  bool muted;
   VoiceInputMode inputMode;
   VoiceOutputMode outputMode;
 
@@ -520,6 +524,28 @@ class VoiceModeController extends ChangeNotifier {
     if (reading) lastReply = clean;
   }
 
+  /// Silence the mic without sending what was being said (e.g. role change).
+  Future<void> mute() async {
+    if (muted) return;
+    muted = true;
+    await _stopListening(discard: true);
+    if (!_speaking) {
+      phase = VoicePhase.paused;
+      statusText = _pausedText();
+    }
+    _notify();
+  }
+
+  /// Open the mic (car mode): same as tapping «Activar».
+  Future<void> unmute() async {
+    if (!muted) return;
+    if (phase == VoicePhase.starting) {
+      muted = false; // start() opens the mic once the roles are loaded.
+      return;
+    }
+    await toggleMute();
+  }
+
   Future<void> toggleMute() async {
     muted = !muted;
     if (muted) {
@@ -548,8 +574,9 @@ class VoiceModeController extends ChangeNotifier {
       return;
     }
     if (typing) return;
+    // Muted: only «Activar» opens the mic (a tap may be just to look).
+    if (muted) return;
     if (phase == VoicePhase.paused || phase == VoicePhase.error) {
-      muted = false;
       await _listen();
     }
   }
@@ -820,7 +847,7 @@ class VoiceModeController extends ChangeNotifier {
   }
 
   String _pausedText() => _pending.isEmpty
-      ? 'Micrófono apagado'
+      ? 'Micrófono apagado · tocá Activar para hablar'
       : 'Micrófono apagado · ${_thinkingText()}';
 
   String _thinkingText() {

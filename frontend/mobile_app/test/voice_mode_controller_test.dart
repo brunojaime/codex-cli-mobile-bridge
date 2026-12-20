@@ -236,12 +236,15 @@ class SlowSpeaker implements VoiceSpeaker {
 }
 
 VoiceModeController _controller(FakeBackend b, FakeMic m, VoiceSpeaker s,
-    {bool bargeIn = false, VoiceCue cue = const SilentVoiceCue()}) {
+    {bool bargeIn = false,
+    VoiceCue cue = const SilentVoiceCue(),
+    bool startMuted = false}) {
   return VoiceModeController(
     backend: b,
     microphone: m,
     speaker: s,
     bargeIn: bargeIn,
+    startMuted: startMuted,
     cue: cue,
     streamEvery: const Duration(milliseconds: 20),
     vad: const VoiceVadSettings(
@@ -751,6 +754,79 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
   });
 
+  test('opened from the Equipo button the mic stays off until «Activar»', () async {
+    final backend = FakeBackend();
+    final mic = FakeMic()..levels.addAll(<double>[-20, -20, -20, -20, -70, -70, -70, -70, -70, -70, -70]);
+    final controller = _controller(backend, mic, FakeSpeaker(), startMuted: true);
+    await controller.start();
+    expect(controller.muted, isTrue);
+    expect(controller.phase, VoicePhase.paused);
+    expect(controller.statusText, contains('Micrófono apagado'));
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(mic.starts, 0, reason: 'nothing recorded while muted');
+    expect(backend.turns, 0);
+
+    // Tapping the screen to look does not open the mic.
+    await controller.tap();
+    expect(mic.starts, 0);
+    // Changing role keeps it silent.
+    controller.selectRole('tesorero');
+    await controller.mute();
+    expect(mic.starts, 0);
+
+    // «Activar»: listens at once and sends what Bruno says.
+    await controller.toggleMute();
+    expect(controller.muted, isFalse);
+    expect(controller.phase, VoicePhase.listening);
+    expect(mic.starts, 1);
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(backend.turns, 1);
+    controller.dispose();
+  });
+
+  test('role change mutes a live mic without sending half a phrase', () async {
+    final backend = FakeBackend();
+    final mic = FakeMic();
+    final controller = _controller(backend, mic, FakeSpeaker());
+    await controller.start();
+    expect(controller.phase, VoicePhase.listening);
+    controller.selectRole('tesorero');
+    await controller.mute();
+    expect(controller.muted, isTrue);
+    expect(controller.phase, VoicePhase.paused);
+    expect(mic.cancels, 1);
+    expect(backend.turns, 0);
+    controller.dispose();
+  });
+
+  test('car mode before start opens the mic once roles are loaded', () async {
+    final mic = FakeMic();
+    final controller = _controller(FakeBackend(), mic, FakeSpeaker(), startMuted: true);
+    await controller.unmute();
+    expect(mic.starts, 0, reason: 'not before start()');
+    await controller.start();
+    expect(controller.muted, isFalse);
+    expect(controller.phase, VoicePhase.listening);
+    expect(mic.starts, 1);
+    controller.dispose();
+  });
+
+  test('muted with barge-in: a reply plays without opening the mic', () async {
+    final backend = FakeBackend();
+    final mic = FakeMic();
+    final speaker = FakeSpeaker();
+    final controller =
+        _controller(backend, mic, speaker, bargeIn: true, startMuted: true);
+    await controller.start();
+    await controller.sendText('Encargado, cómo va Polo');
+    backend.jobs['job1'] = const VoiceJobState(status: 'completed', response: 'Va bien. Falta QA.');
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(speaker.plays, greaterThan(0));
+    expect(mic.starts, 0);
+    expect(controller.phase, VoicePhase.paused);
+    controller.dispose();
+  });
+
   test('reports missing microphone permission', () async {
     final mic = FakeMic()..granted = false;
     final controller = _controller(FakeBackend(), mic, FakeSpeaker());
@@ -779,6 +855,53 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('voice-mode-mute')));
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.textContaining('Micrófono apagado'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  testWidgets('Equipo opens muted: «Activar» starts listening, a role chip mutes again', (tester) async {
+    final backend = FakeBackend();
+    final mic = FakeMic();
+    await tester.pumpWidget(MaterialApp(
+      home: VoiceModeScreen(
+        keepScreenOn: false,
+        inputModeStore: MemoryVoiceInputModeStore(),
+        bluetoothProbe: () async => false,
+        controllerFactory: () =>
+            _controller(backend, mic, FakeSpeaker(), startMuted: true),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Activar'), findsOneWidget);
+    expect(find.text('Te escucho'), findsNothing);
+    expect(find.textContaining('Micrófono apagado'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('voice-mode-tap-area')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(mic.starts, 0);
+    await tester.tap(find.byKey(const ValueKey('voice-mode-mute')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Te escucho'), findsOneWidget);
+    expect(mic.starts, 1);
+    await tester.tap(find.byKey(const ValueKey('voice-role-tesorero')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Activar'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  testWidgets('in the car (Bluetooth) Equipo opens listening', (tester) async {
+    final backend = FakeBackend();
+    await tester.pumpWidget(MaterialApp(
+      home: VoiceModeScreen(
+        keepScreenOn: false,
+        inputModeStore: MemoryVoiceInputModeStore(),
+        bluetoothProbe: () async => true,
+        controllerFactory: () =>
+            _controller(backend, FakeMic(), FakeSpeaker(), startMuted: true),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Te escucho'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 50));
   });
