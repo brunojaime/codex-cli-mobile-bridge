@@ -409,3 +409,16 @@ def test_read_output_uses_screen_rules(tmp_path: Path) -> None:
     clock[0] += timedelta(minutes=1)
     service.submit_text("y A Las Brasas")
     assert "se va a escuchar en voz alta" in messages.submitted[-1]["exec"]
+
+
+def test_text_from_the_car_is_remembered_so_the_reply_returns_as_a_car_message(tmp_path: Path) -> None:
+    from backend.app.application.services.voice_mode_service import car_job_role
+
+    clock = [datetime(2026, 12, 20, 10, tzinfo=timezone.utc)]
+    service, _ = _service(tmp_path, clock)
+    car = service.submit_text("¿cómo va Play?", forced_role_id="ingeniera", origin="car")
+    phone = service.submit_text("y lo otro", forced_role_id="ingeniera")
+    state_path = str(tmp_path / "voice.json")
+    assert car_job_role(state_path, car.job_id) == "ingeniera"
+    assert car_job_role(state_path, phone.job_id) is None
+    assert car_job_role(None, car.job_id) is None

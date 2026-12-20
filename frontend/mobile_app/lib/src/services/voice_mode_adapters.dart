@@ -103,8 +103,12 @@ class ApiVoiceBackend implements VoiceBackend {
 /// Bruno talks and, if streaming fails, the same audio is sent as a WAV file.
 /// On web the plain WAV file recorder is used.
 class RecordVoiceMicrophone implements VoiceMicrophone {
-  RecordVoiceMicrophone({AudioRecorder? recorder})
+  RecordVoiceMicrophone({AudioRecorder? recorder, this.callMode = false})
       : _recorder = recorder ?? AudioRecorder();
+
+  /// Android Auto call: the microphone is the call's (car's) one, always the
+  /// echo-cancelled voice source; the permission was checked before calling.
+  final bool callMode;
 
   static const int sampleRate = 16000;
   static const int _bytesPerSecond = sampleRate * 2;
@@ -121,11 +125,12 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
   bool get livePcm => _streaming;
 
   @override
-  Future<bool> hasPermission() => _recorder.hasPermission();
+  Future<bool> hasPermission() async =>
+      callMode || await _recorder.hasPermission();
 
   @override
   Future<void> start({bool overPlayback = false}) async {
-    if (!overPlayback) {
+    if (!overPlayback && !callMode) {
       // Taking focus while our own reply plays would pause or duck it.
       await AndroidAudioFocusController.requestTransientRecordingFocus();
     }
@@ -140,7 +145,7 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
       androidConfig: AndroidRecordConfig(
         // Echo-cancelled source: the reply playing on the speaker is
         // subtracted, so Bruno can talk over it.
-        audioSource: overPlayback
+        audioSource: overPlayback || callMode
             ? AndroidAudioSource.voiceCommunication
             : AndroidAudioSource.defaultSource,
       ),
@@ -290,8 +295,23 @@ Uint8List receivedChimeWav({int sampleRate = 22050}) {
 }
 
 /// Plays the «recibido» chime from a local file with a low-latency player.
+/// Audio of an Android Auto call: the call stream (car speakers), not media.
+final AudioContext callAudioContext = AudioContext(
+  android: const AudioContextAndroid(
+    isSpeakerphoneOn: false,
+    stayAwake: true,
+    contentType: AndroidContentType.speech,
+    usageType: AndroidUsageType.voiceCommunication,
+    audioFocus: AndroidAudioFocus.none,
+    audioMode: AndroidAudioMode.inCommunication,
+  ),
+);
+
 class ChimeVoiceCue implements VoiceCue {
-  ChimeVoiceCue({AudioPlayer? player}) : _player = player ?? AudioPlayer();
+  ChimeVoiceCue({AudioPlayer? player, bool callAudio = false})
+      : _player = player ?? AudioPlayer() {
+    if (callAudio) unawaited(_player.setAudioContext(callAudioContext));
+  }
 
   final AudioPlayer _player;
   Future<String>? _path;
@@ -321,7 +341,10 @@ class ChimeVoiceCue implements VoiceCue {
 }
 
 class AudioPlayerVoiceSpeaker implements VoiceSpeaker {
-  AudioPlayerVoiceSpeaker({AudioPlayer? player}) : _player = player ?? AudioPlayer();
+  AudioPlayerVoiceSpeaker({AudioPlayer? player, bool callAudio = false})
+      : _player = player ?? AudioPlayer() {
+    if (callAudio) unawaited(_player.setAudioContext(callAudioContext));
+  }
 
   final AudioPlayer _player;
   Completer<void>? _done;

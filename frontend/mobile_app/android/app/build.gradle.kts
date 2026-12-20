@@ -36,7 +36,8 @@ android {
 
     defaultConfig {
         applicationId = "com.example.codex_mobile_frontend"
-        minSdk = flutter.minSdkVersion
+        // Core-Telecom and the Car App Library (Android Auto) need 24+.
+        minSdk = maxOf(flutter.minSdkVersion, 24)
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -48,6 +49,13 @@ android {
         create("prod") {
             dimension = "environment"
             resValue("string", "app_name", "Codex Mobile Bridge")
+        }
+        // Google Play (internal testing, Android Auto): Play rejects com.example
+        // ids and self-updating APKs, so this build has its own id and no updater.
+        create("play") {
+            dimension = "environment"
+            applicationId = "com.nienfos.bridge"
+            resValue("string", "app_name", "Nienfos Bridge")
         }
         create("dev") {
             dimension = "environment"
@@ -92,4 +100,9 @@ flutter {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    // Android Auto: templated car screen and the conversation as a call.
+    implementation("androidx.car.app:app:1.7.0")
+    implementation("androidx.core:core-telecom:1.0.1")
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }

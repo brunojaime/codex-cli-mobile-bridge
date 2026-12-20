@@ -3,12 +3,14 @@ import 'dart:typed_data';
 
 import 'package:codex_mobile_frontend/src/models/voice_mode.dart';
 import 'package:codex_mobile_frontend/src/screens/voice_mode_screen.dart';
+import 'package:codex_mobile_frontend/src/services/car_call.dart';
 import 'package:codex_mobile_frontend/src/services/delegated_notice_preference.dart';
 import 'package:codex_mobile_frontend/src/services/voice_mode_adapters.dart'
     show pcm16LevelDb, receivedChimeWav, wavFromPcm16;
 import 'package:codex_mobile_frontend/src/services/voice_mode_controller.dart';
 import 'package:cross_file/cross_file.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _roles = <VoiceRole>[
@@ -238,8 +240,10 @@ class SlowSpeaker implements VoiceSpeaker {
 VoiceModeController _controller(FakeBackend b, FakeMic m, VoiceSpeaker s,
     {bool bargeIn = false,
     VoiceCue cue = const SilentVoiceCue(),
-    bool startMuted = false}) {
+    bool startMuted = false,
+    String? initialRoleId}) {
   return VoiceModeController(
+    initialRoleId: initialRoleId,
     backend: b,
     microphone: m,
     speaker: s,
@@ -825,6 +829,149 @@ void main() {
     expect(mic.starts, 0);
     expect(controller.phase, VoicePhase.paused);
     controller.dispose();
+  });
+
+  test('a call with a role starts on that role (Android Auto)', () async {
+    final backend = FakeBackend();
+    final controller = _controller(backend, FakeMic(), FakeSpeaker(), initialRoleId: 'tesorero');
+    await controller.start();
+    expect(controller.currentRoleId, 'tesorero');
+    expect(controller.activeRole?.name, 'Tesorero');
+    controller.dispose();
+  });
+
+  test('an unknown initial role keeps the default one', () async {
+    final controller = _controller(FakeBackend(), FakeMic(), FakeSpeaker(), initialRoleId: 'nadie');
+    await controller.start();
+    expect(controller.currentRoleId, 'encargado');
+    controller.dispose();
+  });
+
+  testWidgets('«Llamada» continues the conversation as a call and closes the screen', (tester) async {
+    final calls = <(String, String?)>[];
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(
+        builder: (context) => TextButton(
+          onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
+            builder: (_) => VoiceModeScreen(
+              keepScreenOn: false,
+              inputModeStore: MemoryVoiceInputModeStore(),
+              bluetoothProbe: () async => false,
+              onStartCall: (role, label) async {
+                calls.add((role, label));
+                return true;
+              },
+              controllerFactory: () => _controller(FakeBackend(), FakeMic(), FakeSpeaker()),
+            ),
+          )),
+          child: const Text('abrir'),
+        ),
+      ),
+    ));
+    await tester.tap(find.text('abrir'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byKey(const ValueKey('voice-mode-call')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('voice-mode-call')));
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(calls, [('encargado', 'Encargado')]);
+    expect(find.byKey(const ValueKey('voice-mode-call')), findsNothing);
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  testWidgets('without call support there is no «Llamada» button', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      home: VoiceModeScreen(
+        keepScreenOn: false,
+        inputModeStore: MemoryVoiceInputModeStore(),
+        bluetoothProbe: () async => false,
+        controllerFactory: () => _controller(FakeBackend(), FakeMic(), FakeSpeaker()),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('voice-mode-call')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  group('car call session', () {
+    const channel = MethodChannel('test/car_call');
+    late List<MethodCall> toNative;
+    late Map<String, dynamic>? args;
+
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      toNative = <MethodCall>[];
+      args = {'bridge': 'http://mac:8000', 'role_id': 'tesorero', 'role_label': 'Tesorero'};
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        toNative.add(call);
+        if (call.method == 'callArgs') return args;
+        return null;
+      });
+    });
+
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    Future<void> fromNative(String method, [Object? arguments]) async {
+      final data = const StandardMethodCodec().encodeMethodCall(MethodCall(method, arguments));
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(channel.name, data, (_) {});
+    }
+
+    test('talks with the called role, reports status and stops on hang up', () async {
+      final backend = FakeBackend();
+      final mic = FakeMic();
+      String? usedBridge;
+      final session = CarCallSession(
+        channel: channel,
+        controllerFactory: (bridge, role) {
+          usedBridge = bridge;
+          return _controller(backend, mic, FakeSpeaker(), bargeIn: true, initialRoleId: role);
+        },
+      );
+      await session.run();
+      expect(usedBridge, 'http://mac:8000');
+      expect(session.controller!.currentRoleId, 'tesorero');
+      expect(session.controller!.phase, VoicePhase.listening);
+      expect(toNative.where((c) => c.method == 'status').map((c) => c.arguments), contains('Te escucho'));
+
+      await fromNative('mute', true);
+      expect(session.controller!.muted, isTrue);
+      await fromNative('switchRole', {'role_id': 'encargado'});
+      expect(session.controller!.currentRoleId, 'encargado');
+
+      await fromNative('hangup');
+      expect(session.controller, isNull);
+      expect(mic.cancels + mic.stops, greaterThanOrEqualTo(0));
+    });
+
+    test('without a Bridge the call ends saying why', () async {
+      args = {'role_id': 'tesorero'};
+      final session = CarCallSession(
+        channel: channel,
+        controllerFactory: (_, __) => fail('no controller without a Bridge'),
+      );
+      await session.run();
+      final failed = toNative.singleWhere((c) => c.method == 'failed');
+      expect(failed.arguments, contains('Bridge'));
+    });
+
+    test('an unreachable Bridge ends the call with the reason', () async {
+      final mic = FakeMic()..granted = false;
+      final session = CarCallSession(
+        channel: channel,
+        controllerFactory: (_, role) => _controller(FakeBackend(), mic, FakeSpeaker(), initialRoleId: role),
+      );
+      await session.run();
+      expect(toNative.singleWhere((c) => c.method == 'failed').arguments, contains('micrófono'));
+      await fromNative('hangup');
+    });
   });
 
   test('reports missing microphone permission', () async {

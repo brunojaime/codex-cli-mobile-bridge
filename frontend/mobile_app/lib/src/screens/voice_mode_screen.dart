@@ -104,6 +104,7 @@ class VoiceModeScreen extends StatefulWidget {
     this.bluetoothProbe = AndroidAudioFocusController.bluetoothAudioConnected,
     this.bluetoothEvery = const Duration(seconds: 4),
     this.forceListen = false,
+    this.onStartCall,
   });
 
   final VoiceModeController Function() controllerFactory;
@@ -122,6 +123,9 @@ class VoiceModeScreen extends StatefulWidget {
 
   /// Opened from «Escuchar» on a notification.
   final bool forceListen;
+
+  /// Android: continue the conversation as a call (Android Auto, Bluetooth).
+  final Future<bool> Function(String roleId, String? roleLabel)? onStartCall;
 
   @override
   State<VoiceModeScreen> createState() => _VoiceModeScreenState();
@@ -295,6 +299,22 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
           ),
       ];
 
+  /// The conversation continues as a call (car audio): this screen closes so
+  /// only the call listens.
+  Future<void> _startCall(VoiceModeController c) async {
+    final roleId = c.currentRoleId;
+    final start = widget.onStartCall;
+    if (roleId == null || start == null) return;
+    final ok = await start(roleId, c.activeRole?.name);
+    if (!mounted) return;
+    if (ok) {
+      await Navigator.of(context).maybePop();
+    } else {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text('No pude iniciar la llamada.')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnnotatedRegion<SystemUiOverlayStyle>(
@@ -420,6 +440,14 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                               label: c.muted ? 'Activar' : 'Silenciar',
                               onTap: () => unawaited(c.toggleMute()),
                             ),
+                            if (widget.onStartCall != null &&
+                                c.currentRoleId != null)
+                              _BigButton(
+                                key: const ValueKey('voice-mode-call'),
+                                icon: Icons.phone_in_talk,
+                                label: 'Llamada',
+                                onTap: () => unawaited(_startCall(c)),
+                              ),
                             _BigButton(
                               key: const ValueKey('voice-mode-close'),
                               icon: Icons.close,

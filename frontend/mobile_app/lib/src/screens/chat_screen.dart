@@ -43,6 +43,7 @@ import '../models/session_file.dart';
 import '../models/slash_command.dart';
 import '../models/workspace.dart';
 import '../services/voice_mode_adapters.dart';
+import '../services/car_call.dart';
 import '../services/voice_mode_controller.dart';
 import 'voice_mode_screen.dart';
 import '../services/delegated_notice_preference.dart';
@@ -5644,6 +5645,10 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
         fullscreenDialog: true,
         builder: (_) => VoiceModeScreen(
           forceListen: announceNotices,
+          onStartCall: CarCall.supported
+              ? (roleId, roleLabel) =>
+                  CarCall.start(roleId: roleId, roleLabel: roleLabel)
+              : null,
           noticePreference: _delegatedNavigation?.noticePreference ??
               const SharedPrefsDelegatedNoticePreference(),
           controllerFactory: () => VoiceModeController(
@@ -5682,7 +5687,11 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
       try {
         final roles =
             await api.listVoiceRoles().timeout(const Duration(seconds: 3));
-        if (roles.isNotEmpty) return api;
+        if (roles.isNotEmpty) {
+          // Android Auto calls and the car screen use this same Bridge.
+          unawaited(CarCall.rememberBridge(url));
+          return api;
+        }
       } catch (_) {
         // This Bridge has no voice mode (or is offline): try the next one.
       }

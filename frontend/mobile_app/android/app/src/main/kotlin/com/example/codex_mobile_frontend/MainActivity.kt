@@ -16,6 +16,26 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        CarCallActivity.publishShortcuts(this)
+
+        // Android Auto: the conversation with a role as a phone call.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "codex_mobile_frontend/car_call",
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startCall" -> {
+                    CarBridge.startCall(
+                        this,
+                        call.argument<String>("role_id"),
+                        call.argument<String>("role_label"),
+                    )
+                    result.success(true)
+                }
+                "activeCallRole" -> result.success(CarCallService.activeRoleId)
+                else -> result.notImplemented()
+            }
+        }
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,

@@ -23,6 +23,7 @@ class ChatCompletedNotification {
     this.summary,
     this.target,
     this.payload,
+    this.car,
   });
 
   final int id;
@@ -32,6 +33,28 @@ class ChatCompletedNotification {
   final String? summary;
   final ChatNotificationTarget? target;
   final String? payload;
+
+  /// Set when the notice is a message from a role (execution result or a reply
+  /// asked from the car): it is shown as a conversation Android Auto reads.
+  final CarMessageInfo? car;
+}
+
+class CarMessageInfo {
+  const CarMessageInfo({
+    required this.roleId,
+    required this.roleLabel,
+    required this.text,
+    this.resultId,
+    this.listenRead = false,
+  });
+
+  final String roleId;
+  final String roleLabel;
+  final String text;
+  final String? resultId;
+
+  /// Execution results keep the phone's «Escuchar» / «Leer» buttons.
+  final bool listenRead;
 }
 
 class NoopChatNotificationService implements ChatNotificationService {

@@ -8361,6 +8361,7 @@ async def post_voice_turn_text(
             payload.text,
             forced_role_id=payload.role_id,
             output=payload.output,
+            origin=payload.origin,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -8473,6 +8474,7 @@ async def open_voice_result(
                 text=payload.text,
                 via=payload.via or "manual",
                 output=payload.output,
+                origin=payload.origin,
             )
         )
     except KeyError as exc:

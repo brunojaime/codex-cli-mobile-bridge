@@ -13,6 +13,7 @@ import 'package:http/http.dart' as http;
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import 'car_messages.dart';
 import 'chat_notification_service.dart';
 import 'delegated_notice_preference.dart';
 import 'proposal_notification.dart';
@@ -218,6 +219,12 @@ class _LocalChatNotificationService
   }
 
   void _handlePayload(String? payload, [String? actionId]) {
+    // A role conversation carries its chat target (tap, «Escuchar», «Leer»).
+    if (carRoleFromPayload(payload) != null) {
+      if (actionId == carReplyActionId || actionId == carMarkReadActionId) return;
+      payload = carTargetFromPayload(payload);
+      if (payload == null) return;
+    }
     try {
       final data = jsonDecode(payload ?? '') as Map<String, dynamic>;
       if (data['type'] == 'bridge_push') {
@@ -298,7 +305,9 @@ class _LocalChatNotificationService
 
     await _plugin.initialize(initializationSettings,
         onDidReceiveNotificationResponse: (response) =>
-            _handlePayload(response.payload, response.actionId));
+            _handlePayload(response.payload, response.actionId),
+        onDidReceiveBackgroundNotificationResponse:
+            carNotificationBackgroundResponse);
     final launchDetails = await _plugin.getNotificationAppLaunchDetails();
     if (launchDetails?.didNotificationLaunchApp == true) {
       _handlePayload(launchDetails?.notificationResponse?.payload,
@@ -307,6 +316,15 @@ class _LocalChatNotificationService
 
     final androidImplementation = _plugin.resolvePlatformSpecificImplementation<
         AndroidFlutterLocalNotificationsPlugin>();
+    await androidImplementation?.createNotificationChannel(
+      const AndroidNotificationChannel(
+        carChannelId,
+        carChannelName,
+        description:
+            'Resultados y respuestas de los roles, también en Android Auto.',
+        importance: Importance.high,
+      ),
+    );
     for (final spec in _channelSpecs.values) {
       await androidImplementation?.createNotificationChannel(
         AndroidNotificationChannel(
@@ -366,6 +384,22 @@ class _LocalChatNotificationService
     if (visible() ||
         _readVersions[chatKey] != chatVersion ||
         _readVersions[projectKey] != projectVersion) {
+      return;
+    }
+    final car = notification.car;
+    if (car != null && Platform.isAndroid && target != null) {
+      // Message from a role: a conversation that Android Auto reads aloud and
+      // answers by voice (the phone keeps «Escuchar» / «Leer» for results).
+      final conversation = await const CarConversationStore().receive(
+        server: target.server,
+        roleId: car.roleId,
+        roleLabel: car.roleLabel,
+        text: car.text,
+        resultId: car.resultId,
+      );
+      await showCarConversation(_plugin, conversation,
+          extraActions: car.listenRead ? delegatedNoticeActions : const [],
+          target: target.payload);
       return;
     }
     final channel = _resolveChannelSpec(notification.channel);

@@ -492,6 +492,20 @@ def delegation_meta_for_session(state_path: str | None, session_id: str | None) 
     return None
 
 
+def result_id_for_session(state_path: str | None, session_id: str | None) -> str | None:
+    """Newest unseen result of the execution behind a child chat (for the push)."""
+    if not state_path or not session_id:
+        return None
+    try:
+        data = json.loads(Path(state_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for notice in reversed(data.get("notices") or []):
+        if notice.get("session_id") == session_id and not notice.get("seen_at"):
+            return notice.get("id")
+    return None
+
+
 @dataclass(slots=True)
 class LaunchResult:
     action: str  # launched | forwarded

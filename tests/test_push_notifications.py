@@ -172,7 +172,7 @@ def test_backend_serves_notifications_only_when_opted_in(tmp_path):
     assert "/api/v1/notifications/config" in mounted
 
 
-def _delegated_event(tmp_path, *, title, content, status="completed", role=None, origin_role=None):
+def _delegated_event(tmp_path, *, title, content, status="completed", role=None, origin_role=None, notices=None, car_jobs=None):
     import json
 
     from backend.app.domain.entities.chat_message import (
@@ -193,7 +193,10 @@ def _delegated_event(tmp_path, *, title, content, status="completed", role=None,
         projects_root=str(tmp_path),
         pipeline_quality_enabled=False,
         voice_mode_delegation_state_path=str(state),
+        voice_mode_state_path=str(tmp_path / "voice.json"),
     )
+    if car_jobs is not None:
+        (tmp_path / "voice.json").write_text(json.dumps({"car_jobs": car_jobs}))
     service = PushNotificationService(settings)
     with service.connect():
         pass  # triggers before the message
@@ -208,10 +211,11 @@ def _delegated_event(tmp_path, *, title, content, status="completed", role=None,
             author_type=ChatMessageAuthorType.ASSISTANT,
             content=content,
             status=ChatMessageStatus(status),
+            job_id="j1",
         )
     )
     if role is not None:
-        state.write_text(json.dumps({"delegations": [{"id": "d1", "session_id": "child", "role": role, "project_name": "PATSA"}]}))
+        state.write_text(json.dumps({"delegations": [{"id": "d1", "session_id": "child", "role": role, "project_name": "PATSA"}], "notices": notices or []}))
     current = device(service)
     now = int(time.time() * 1000)
     with service.connect() as db:
@@ -292,3 +296,40 @@ def test_old_execution_chats_get_clean_title_and_origin(tmp_path):
     }
     cards = {c["id"]: c["origin_role"] for c in repo.list_session_cards(limit=10)}
     assert cards == {"a": "ingeniera", "b": "encargado", "c": None}
+
+
+def test_delegated_event_names_the_pending_result_for_car_replies(tmp_path):
+    event = _delegated_event(
+        tmp_path,
+        title="Encargo · Ingeniera · Android Auto",
+        content="PARA BRUNO: Quedó en prueba interna.",
+        role="ingeniera",
+        notices=[
+            {"id": "old", "session_id": "child", "seen_at": "2026-12-20T10:00:00"},
+            {"id": "r2", "session_id": "child"},
+            {"id": "other", "session_id": "otro"},
+        ],
+    )
+    assert event["result_id"] == "r2"
+
+
+def test_reply_asked_from_the_car_comes_back_as_a_message_from_the_role(tmp_path):
+    event = _delegated_event(
+        tmp_path,
+        title="Voz · Ingeniera",
+        content="**Sí**, ya quedó en prueba interna. Te llega el enlace por correo.",
+        car_jobs=[{"job_id": "j1", "role_id": "ingeniera"}],
+    )
+    assert event["car_message"] is True
+    assert event["role_id"] == "ingeniera"
+    assert event["title"] == "Ingeniera"
+    assert event["body"] == "Sí, ya quedó en prueba interna. Te llega el enlace por correo."
+    assert "delegated" not in event
+
+
+def test_ordinary_reply_is_not_a_car_message(tmp_path):
+    event = _delegated_event(
+        tmp_path, title="Voz · Ingeniera", content="hola",
+        car_jobs=[{"job_id": "otro", "role_id": "ingeniera"}],
+    )
+    assert "car_message" not in event
