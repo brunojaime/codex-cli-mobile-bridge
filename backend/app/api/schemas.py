@@ -3864,6 +3864,9 @@ class VoiceTextTurnRequest(BaseModel):
     # «read»: Bruno lee la respuesta en pantalla (puede ser un poco más larga);
     # «listen» o nada: se lee en voz alta.
     output: str | None = None
+    # «car»: Bruno respondió un mensaje desde Android Auto; la respuesta del rol
+    # vuelve como mensaje que el auto lee en voz alta.
+    origin: str | None = None
 
 
 class VoiceJobResponse(BaseModel):
@@ -3921,6 +3924,7 @@ class VoiceResultOpenRequest(BaseModel):
     # auto | semi | manual: cómo llegó a abrirlo.
     via: str | None = None
     output: str | None = None
+    origin: str | None = None
 
 
 class VoiceSettingsRequest(BaseModel):

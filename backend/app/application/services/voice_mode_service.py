@@ -316,6 +316,33 @@ class VoiceTurn:
     delegation_id: str | None = None
 
 
+
+# -- Android Auto: respuestas pedidas desde el auto -----------------------------------
+CAR_ORIGIN = "car"
+CAR_JOBS_KEPT = 50
+
+
+def remember_car_job(state: dict, job_id: str, role_id: str) -> None:
+    """Bruno answered from the car: the reply goes back as a message from the role."""
+    jobs = [j for j in state.get("car_jobs") or [] if j.get("job_id") != job_id]
+    jobs.append({"job_id": job_id, "role_id": role_id})
+    state["car_jobs"] = jobs[-CAR_JOBS_KEPT:]
+
+
+def car_job_role(state_path: str | None, job_id: str | None) -> str | None:
+    """Role whose reply to [job_id] was asked from the car, if any (for the push)."""
+    if not state_path or not job_id:
+        return None
+    try:
+        state = json.loads(Path(state_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for record in reversed(state.get("car_jobs") or []):
+        if record.get("job_id") == job_id:
+            return record.get("role_id")
+    return None
+
+
 class VoiceModeService:
     def __init__(
         self,
@@ -614,6 +641,7 @@ class VoiceModeService:
         *,
         forced_role_id: str | None = None,
         output: str | None = None,
+        origin: str | None = None,
     ) -> VoiceTurn:
         transcript = (transcript or "").strip()
         if not transcript:
@@ -636,6 +664,8 @@ class VoiceModeService:
                 execution_message=f"{prompt}\n\nBruno dice: {message}",
             )
             self._touch(state, role)
+            if origin == CAR_ORIGIN:
+                remember_car_job(state, job.id, role.id)
             self._save_state(state)
         return VoiceTurn(
             role=role,
@@ -719,6 +749,7 @@ class VoiceModeService:
         via: str = "manual",
         output: str | None = None,
         transcript: str | None = None,
+        origin: str | None = None,
     ) -> VoiceTurn:
         """The role that launched the execution looks at its result with Bruno."""
         if self._delegation is None:
@@ -755,6 +786,8 @@ class VoiceModeService:
                 execution_message=f"{prompt}\n\n{rules}\n\n{block}{asked}",
             )
             self._touch(state, role)
+            if origin == CAR_ORIGIN:
+                remember_car_job(state, job.id, role.id)
             self._save_state(state)
         self._delegation.mark_result_seen(result_id)
         return VoiceTurn(
