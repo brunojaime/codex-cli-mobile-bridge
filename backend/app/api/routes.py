@@ -8374,11 +8374,16 @@ async def get_voice_board(
 
 @router.get("/voice/notices/next")
 async def get_next_voice_notice(
+    role: str | None = None,
     container: AppContainer = Depends(get_container),
 ):
-    """Next execution result to announce, worded for the notice mode."""
+    """Next execution result to announce, worded for the notice mode.
+
+    Optional [role]: only results of executions launched by that role.
+    """
     delegation = _voice_delegation(container)
-    notice = await run_in_threadpool(delegation.next_notice)
+    role = role if role in VOICE_DELEGATION_ROLES else None
+    notice = await run_in_threadpool(lambda: delegation.next_notice(role_id=role))
     if notice is None:
         return Response(status_code=204)
     return notice
@@ -8419,15 +8424,27 @@ async def put_voice_settings(
 @router.get("/voice/results")
 async def list_voice_results(
     all: bool = False,
+    role: str | None = None,
     container: AppContainer = Depends(get_container),
 ) -> dict:
-    """Execution results: unseen first (the «pendientes» list)."""
+    """Execution results: unseen first (the «pendientes» list).
+
+    Optional [role]: only that role's results. `pending_by_role` always counts
+    the unseen results of every role.
+    """
     delegation = _voice_delegation(container)
-    items = await run_in_threadpool(lambda: delegation.results(include_seen=all))
+    if role is not None and role not in VOICE_DELEGATION_ROLES:
+        raise HTTPException(status_code=422, detail="Rol desconocido.")
+    items = await run_in_threadpool(
+        lambda: delegation.results(include_seen=all, role_id=role)
+    )
+    by_role = await run_in_threadpool(delegation.pending_by_role)
     mode = await run_in_threadpool(delegation.notice_mode)
     return {
         "notice_mode": mode,
+        "role": role,
         "pending": sum(1 for item in items if not item["seen_at"]),
+        "pending_by_role": by_role,
         "items": items,
     }
 

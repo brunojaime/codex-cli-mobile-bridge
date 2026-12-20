@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from backend.app.application.services.voice_delegation_service import (
     DEFAULT_ROLE,
+    ROLE_LABELS,
     delegated_push_text,
     delegation_meta_for_session,
 )
@@ -330,10 +331,16 @@ class PushNotificationService:
                     getattr(self.settings, "voice_mode_delegation_state_path", None),
                     row["session_id"],
                 ) or {}
+                role_id = meta.get("role_id") or DEFAULT_ROLE
+                label = ROLE_LABELS.get(role_id)
+                if label:
+                    # De qué rol viene el resultado: «Ingeniera · Terminó lo de PATSA».
+                    title = f"{label} · {title}"
                 extra = {
                     "delegated": True,
                     "notice_kind": NOTICE_KINDS.get(status, "finished"),
-                    "role_id": meta.get("role_id") or DEFAULT_ROLE,
+                    "role_id": role_id,
+                    "role_label": label or "",
                 }
             return {
                 "event_id": event_id,
