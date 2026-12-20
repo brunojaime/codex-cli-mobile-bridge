@@ -292,7 +292,14 @@ class PushNotificationService:
                     "body": "Este teléfono ya puede recibir avisos de tus proyectos.",
                 }
             row = db.execute(
-                "SELECT m.*,s.title,s.workspace_name,s.workspace_path FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.id=? AND s.archived_at IS NULL",
+                "SELECT m.*,s.title,s.workspace_name,s.workspace_path,"
+                # Bridges con la base todavía sin migrar no tienen origin_role.
+                + (
+                    "s.origin_role"
+                    if any(c[1] == "origin_role" for c in db.execute("PRAGMA table_info(sessions)"))
+                    else "NULL AS origin_role"
+                )
+                + " FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.id=? AND s.archived_at IS NULL",
                 (event["message_id"],),
             ).fetchone()
             if not row:
@@ -321,7 +328,11 @@ class PushNotificationService:
             title = row["workspace_name"]
             body = f"{row['title']} · {status}\n{preview or 'Tocá para leer la respuesta.'}"
             delegated = delegated_push_text(
-                row["title"], row["workspace_name"], row["content"], row["status"]
+                row["title"],
+                row["workspace_name"],
+                row["content"],
+                row["status"],
+                row["origin_role"],
             )
             extra = {}
             if delegated is not None:
@@ -331,7 +342,7 @@ class PushNotificationService:
                     getattr(self.settings, "voice_mode_delegation_state_path", None),
                     row["session_id"],
                 ) or {}
-                role_id = meta.get("role_id") or DEFAULT_ROLE
+                role_id = meta.get("role_id") or row["origin_role"] or DEFAULT_ROLE
                 label = ROLE_LABELS.get(role_id)
                 if label:
                     # De qué rol viene el resultado: «Ingeniera · Terminó lo de PATSA».

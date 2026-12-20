@@ -32,7 +32,15 @@ from pathlib import Path
 from typing import Callable, Iterable
 from uuid import uuid4
 
-CHILD_TITLE_PREFIX = "Encargo · "
+from backend.app.domain.execution_origin import (
+    LEGACY_EXECUTION_PREFIX,
+    clean_request_title,
+    is_origin_role,
+)
+
+# Prefijo de los chats de ejecución viejos: los nuevos llevan el rol en
+# ``origin_role`` y un título real; el prefijo sólo se reconoce por compatibilidad.
+CHILD_TITLE_PREFIX = LEGACY_EXECUTION_PREFIX
 DECISION_MARKER = "DECISIÓN:"
 SPOKEN_MARKER = "PARA BRUNO:"
 CLIENTS_MARKER = "CLIENTES:"
@@ -93,7 +101,6 @@ ROLE_LABELS = {
     "tesorero": "Tesorero",
     "ingeniera": "Ingeniera",
 }
-ROLE_TITLES = {"vendedora": "Vendedora · ", "tesorero": "Tesorero · ", "ingeniera": "Ingeniera · "}
 
 EXECUTION_BRIEF = (
     "Ejecución pedida por Bruno, que lo charló con {role_name} de Nienfos y le "
@@ -154,6 +161,14 @@ SUMMARY_SYSTEM = (
 
 QuickModel = Callable[[str, str, float], str | None]
 SUMMARY_TIMEOUT_SECONDS = 45.0
+
+TITLE_SYSTEM = (
+    "Ponés títulos a chats de trabajo. Devolvé sólo un título de 3 a 6 palabras "
+    "en castellano que diga qué hay que hacer (por ejemplo «Arreglar login de "
+    "Polo» o «Títulos reales en chats del Bridge»). Sin comillas, sin punto "
+    "final, sin «Pedido», sin «Bruno», sin nombres de roles. Máximo 48 caracteres."
+)
+TITLE_TIMEOUT_SECONDS = 30.0
 
 
 # -- texto -------------------------------------------------------------------
@@ -224,11 +239,34 @@ def short_request(text: str, limit: int = 48) -> str:
     return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
 
 
+def is_execution_chat(session_title: str | None, origin_role: str | None = None) -> bool:
+    """Chat abierto por una ejecución del equipo (metadato o prefijo viejo)."""
+    return is_origin_role(origin_role) or (session_title or "").startswith(CHILD_TITLE_PREFIX)
+
+
+def model_title(text: str | None) -> str | None:
+    """Normaliza la respuesta del modelo de títulos; None si no sirve."""
+    line = next((l.strip() for l in (text or "").splitlines() if l.strip()), "")
+    line = line.strip("«»\"'`*# .").strip("«»\"'`*# ")
+    if line.lower().startswith("título:"):
+        line = line.split(":", 1)[1].strip()
+    if not line or len(line) > 60 or len(line.split()) > 10:
+        return None
+    lowered = normalize(line)
+    if "bruno" in lowered or lowered.startswith(("pedido", "encargo")):
+        return None
+    return line[0].upper() + line[1:]
+
+
 def delegated_push_text(
-    session_title: str | None, workspace_name: str, content: str | None, status: str
+    session_title: str | None,
+    workspace_name: str,
+    content: str | None,
+    status: str,
+    origin_role: str | None = None,
 ) -> tuple[str, str, str] | None:
     """Push wording for an execution chat: «Terminó lo de PATSA»."""
-    if not (session_title or "").startswith(CHILD_TITLE_PREFIX):
+    if not is_execution_chat(session_title, origin_role):
         return None
     name = project_display_name(workspace_name)
     question = marker_line(content or "", DECISION_MARKER)
@@ -671,9 +709,13 @@ class DelegationService:
         )
         with self._lock:
             data = self._synced()
+            # Título real y corto de lo pedido; el rol va como metadato y la
+            # lista de chats lo muestra chiquito («vía Ingeniera»).
+            title = clean_request_title(brief)
             session = self._messages.create_session(
-                title=CHILD_TITLE_PREFIX + ROLE_TITLES.get(role, "") + short_request(brief),
+                title=title,
                 workspace_path=project.path,
+                origin_role=role,
             )
             job = self._messages.submit_message(
                 brief, session_id=session.id, execution_message=execution
@@ -700,12 +742,42 @@ class DelegationService:
             }
             data["delegations"].append(record)
             self._save(data)
+        self._refine_title_later(session.id, title, brief)
         return LaunchResult(
             "launched",
             f"Lancé la ejecución en {project.display}. Te aviso cuando termine.",
             session.id,
             record["id"],
         )
+
+    def _refine_title_later(self, session_id: str, fallback: str, brief: str) -> None:
+        """Pide al modelo liviano un título corto; si falla queda el limpio."""
+        if self._quick_model is None or not hasattr(self._messages, "rename_session"):
+            return
+        thread = threading.Thread(
+            target=self._refine_title,
+            args=(session_id, fallback, brief),
+            name=f"execution-title-{session_id[:8]}",
+            daemon=True,
+        )
+        thread.start()
+
+    def _refine_title(self, session_id: str, fallback: str, brief: str) -> str | None:
+        try:
+            title = model_title(self._quick_model(TITLE_SYSTEM, brief[:4000], TITLE_TIMEOUT_SECONDS))
+        except Exception:
+            title = None
+        if not title or title == fallback:
+            return None
+        try:
+            session = self._messages.get_session(session_id)
+            # Si Bruno ya lo renombró a mano, no se toca.
+            if session is None or session.title != fallback:
+                return None
+            self._messages.rename_session(session_id=session_id, title=title)
+        except Exception:
+            return None
+        return title
 
     def forward(
         self, delegation_id: str, message: str, *, by_role: str | None = None
