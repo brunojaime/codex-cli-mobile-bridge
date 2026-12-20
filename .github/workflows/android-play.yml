@@ -75,6 +75,23 @@ jobs:
             echo "kind=$kind"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Allow the emulator host (test builds only)
+        if: steps.build.outputs.kind == 'test'
+        shell: bash
+        run: |
+          mkdir -p frontend/mobile_app/android/app/src/play/res/xml
+          cat > frontend/mobile_app/android/app/src/play/res/xml/network_security_config.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+              <base-config cleartextTrafficPermitted="false" />
+              <domain-config cleartextTrafficPermitted="true">
+                  <domain includeSubdomains="false">batata-default-string.tail0302c4.ts.net</domain>
+                  <domain includeSubdomains="false">10.0.2.2</domain>
+              </domain-config>
+          </network-security-config>
+          XML
+          sed -i 's/^          //' frontend/mobile_app/android/app/src/play/res/xml/network_security_config.xml
+
       - name: Install, analyze and test
         working-directory: frontend/mobile_app
         run: |
