@@ -431,6 +431,14 @@ class ClaudeUsageSheet extends StatelessWidget {
             const SizedBox(height: 18),
             for (final bar in status.bars) ...[
               _UsageBarTile(bar: bar, now: ref),
+              if (bar.key == status.top?.key)
+                for (final budget in [
+                  ClaudeDailyBudget.compute(status, bar, now: ref)
+                ])
+                  if (budget != null) ...[
+                    const SizedBox(height: 10),
+                    _DailyBudgetLines(budget: budget),
+                  ],
               const SizedBox(height: 16),
             ],
             if (status.days.isNotEmpty && status.top != null) ...[
@@ -771,6 +779,148 @@ class _DayBar extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Reparto de lo que queda de la semana entre los días hasta el reinicio.
+///
+/// Al empezar el día se fija la cuota de hoy: (100 − % con que arrancó el día) ÷ días
+/// que faltan, contando hoy. El día del reinicio cuenta sólo si se reinicia a las 8:00
+/// o después. Lo usado hoy se descuenta de la cuota; si hoy se usa más que la cuota,
+/// lo de más se descuenta del promedio del resto de los días.
+class ClaudeDailyBudget {
+  const ClaudeDailyBudget({
+    required this.today,
+    required this.startPercent,
+    required this.days,
+    required this.todayQuota,
+    required this.usedToday,
+    required this.restDays,
+    required this.restPerDay,
+  });
+
+  final DateTime today;
+  final int startPercent;
+  final int days;
+  final double todayQuota;
+  final int usedToday;
+  final int restDays;
+  final double? restPerDay;
+
+  double get leftToday => math.max(0, todayQuota - usedToday);
+
+  static ClaudeDailyBudget? compute(
+      ClaudeUsageStatus status, ClaudeUsageBar bar,
+      {DateTime? now}) {
+    final resets = bar.resetsAt?.toLocal();
+    if (resets == null) return null;
+    final ref = (now ?? DateTime.now()).toLocal();
+    final today = DateTime(ref.year, ref.month, ref.day);
+    final resetDay = DateTime(resets.year, resets.month, resets.day);
+    var days = resetDay.difference(today).inDays + (resets.hour >= 8 ? 1 : 0);
+    if (days < 1) days = 1;
+
+    // % con el que arrancó el día: la última foto de antes de las 00:00 (o la primera
+    // de hoy si no hay). Si la semana se reinició después de esa foto, arrancó en 0.
+    final points = status.history
+        .where((p) => p.values[bar.key] != null)
+        .toList()
+      ..sort((a, b) => a.at.compareTo(b.at));
+    ClaudeUsagePoint? before;
+    ClaudeUsagePoint? firstToday;
+    for (final p in points) {
+      final at = p.at.toLocal();
+      if (at.isBefore(today)) {
+        before = p;
+      } else {
+        firstToday ??= p;
+      }
+    }
+    final base = before ?? firstToday;
+    var start = base?.values[bar.key] ?? bar.percent;
+    final previousReset = resets.subtract(const Duration(days: 7));
+    if (base != null &&
+        base.at.toLocal().isBefore(previousReset) &&
+        !previousReset.isAfter(ref)) {
+      start = 0;
+    }
+    if (start > bar.percent) start = bar.percent;
+
+    final quota = (100 - start) / days;
+    final used = math.max(0, bar.percent - start);
+    final restDays = days - 1;
+    final restPerDay = restDays < 1
+        ? null
+        : math.max(
+            0.0, (100 - start - math.max(used.toDouble(), quota)) / restDays);
+    return ClaudeDailyBudget(
+      today: today,
+      startPercent: start,
+      days: days,
+      todayQuota: quota,
+      usedToday: used,
+      restDays: restDays,
+      restPerDay: restPerDay,
+    );
+  }
+}
+
+String formatPercent2(double v) => v.toStringAsFixed(2).replaceAll('.', ',');
+
+class _DailyBudgetLines extends StatelessWidget {
+  const _DailyBudgetLines({required this.budget});
+
+  final ClaudeDailyBudget budget;
+
+  @override
+  Widget build(BuildContext context) {
+    final b = budget;
+    final todayName = _weekdays[b.today.weekday - 1];
+    String dayName(int offset) => _weekdays[
+        DateTime(b.today.year, b.today.month, b.today.day + offset).weekday -
+            1];
+    final restLabel =
+        b.restDays == 1 ? dayName(1) : '${dayName(1)} a ${dayName(b.restDays)}';
+    const label = TextStyle(fontSize: 12.5, color: AppPalette.textMuted);
+    const value = TextStyle(
+      fontSize: 12.5,
+      color: AppPalette.text,
+      fontWeight: FontWeight.w600,
+      fontFeatures: [FontFeature.tabularFigures()],
+    );
+    return Column(
+      key: const ValueKey('usage-daily-budget'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text.rich(
+          TextSpan(children: <InlineSpan>[
+            TextSpan(text: 'Hoy ($todayName): ', style: label),
+            TextSpan(text: '${formatPercent2(b.todayQuota)}%', style: value),
+            const TextSpan(text: ' · usaste ', style: label),
+            TextSpan(
+                text: formatPercent2(b.usedToday.toDouble()), style: value),
+            const TextSpan(text: ' · te quedan ', style: label),
+            TextSpan(text: formatPercent2(b.leftToday), style: value),
+          ]),
+          key: const ValueKey('usage-budget-today'),
+        ),
+        if (b.restPerDay != null) ...[
+          const SizedBox(height: 3),
+          Text.rich(
+            TextSpan(children: <InlineSpan>[
+              TextSpan(
+                  text:
+                      '${restLabel[0].toUpperCase()}${restLabel.substring(1)}: ',
+                  style: label),
+              TextSpan(
+                  text: '${formatPercent2(b.restPerDay!)}% por día',
+                  style: value),
+            ]),
+            key: const ValueKey('usage-budget-rest'),
+          ),
+        ],
+      ],
     );
   }
 }

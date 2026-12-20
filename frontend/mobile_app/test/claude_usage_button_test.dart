@@ -168,4 +168,99 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('Esta semana'), findsOneWidget);
   });
+
+  group('reparto por día', () {
+    ClaudeUsageStatus st(int current, List<List<Object>> hist, String resets) =>
+        ClaudeUsageStatus.fromJson({
+          'barras': [
+            {
+              'clave': 'w',
+              'nombre': 'Semana',
+              'porcentaje': current,
+              'reinicia': resets
+            },
+          ],
+          'historia': [
+            for (final h in hist) {'t': h[0], 'w': h[1]},
+          ],
+        });
+    final sunday = DateTime(2026, 12, 20, 15, 0);
+    const thu2am = '2026-12-24T02:00';
+
+    test('arranca en 60: 10 por día; usé 5 → quedan 5 hoy y 10 el resto', () {
+      final s = st(
+          65,
+          [
+            ['2026-12-19T23:58', 60],
+            ['2026-12-20T10:00', 63],
+          ],
+          thu2am);
+      final b = ClaudeDailyBudget.compute(s, s.bars.first, now: sunday)!;
+      expect(b.days, 4);
+      expect(b.startPercent, 60);
+      expect(formatPercent2(b.todayQuota), '10,00');
+      expect(b.usedToday, 5);
+      expect(formatPercent2(b.leftToday), '5,00');
+      expect(formatPercent2(b.restPerDay!), '10,00');
+    });
+
+    test('me paso de la cuota: hoy queda 0 y el resto baja', () {
+      for (final c in [
+        [71, '9,67'],
+        [72, '9,33'],
+      ]) {
+        final s = st(
+            c[0] as int,
+            [
+              ['2026-12-19T23:58', 60],
+            ],
+            thu2am);
+        final b = ClaudeDailyBudget.compute(s, s.bars.first, now: sunday)!;
+        expect(b.usedToday, (c[0] as int) - 60);
+        expect(formatPercent2(b.leftToday), '0,00');
+        expect(formatPercent2(b.restPerDay!), c[1]);
+      }
+    });
+
+    test('al día siguiente se rehace con el % de medianoche', () {
+      final s = st(
+          65,
+          [
+            ['2026-12-19T23:58', 60],
+            ['2026-12-20T23:59', 65],
+          ],
+          thu2am);
+      final b = ClaudeDailyBudget.compute(s, s.bars.first,
+          now: DateTime(2026, 12, 21, 9))!;
+      expect(b.days, 3);
+      expect(formatPercent2(b.todayQuota), '11,67');
+      expect(formatPercent2(b.restPerDay!), '11,67');
+    });
+
+    test('reinicio a las 8 o después: ese día cuenta', () {
+      final s = st(
+          60,
+          [
+            ['2026-12-19T23:58', 60],
+          ],
+          '2026-12-24T09:00');
+      expect(ClaudeDailyBudget.compute(s, s.bars.first, now: sunday)!.days, 5);
+    });
+
+    testWidgets('se muestra debajo de la barra, sin colores de alerta',
+        (tester) async {
+      final s = st(
+          71,
+          [
+            ['2026-12-19T23:58', 60],
+          ],
+          thu2am);
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(body: ClaudeUsageSheet(status: s, now: sunday)),
+      ));
+      expect(find.text('Hoy (dom): 10,00% · usaste 11,00 · te quedan 0,00'),
+          findsOneWidget);
+      expect(find.text('Lun a mié: 9,67% por día'), findsOneWidget);
+    });
+  });
 }
