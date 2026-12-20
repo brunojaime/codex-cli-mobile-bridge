@@ -350,7 +350,10 @@ def test_voice_api_roles_text_turn_and_reply(tmp_path: Path) -> None:
     view = client.get(f"/voice/jobs/{body['job_id']}")
     assert view.status_code == 200
     assert view.json()["status"] == "completed"
-    assert view.json()["response"] == status["response"]
+    # /voice/jobs nunca muestra la línea [[opciones: …]] (sale aparte como botones).
+    from backend.app.application.services.voice_decision_options import strip_options
+
+    assert view.json()["response"] == strip_options(status["response"])
     assert client.get("/voice/jobs/nope").status_code == 404
 
 

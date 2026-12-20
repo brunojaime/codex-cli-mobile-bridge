@@ -391,7 +391,11 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                     SizedBox(height: c.reading ? 2 : 8),
                     Expanded(
                       child: _Conversation(
-                          lines: c.lines, roles: c.roles, reading: c.reading),
+                          lines: c.lines,
+                          roles: c.roles,
+                          reading: c.reading,
+                          onOption: (line, option) =>
+                              unawaited(c.chooseOption(line, option))),
                     ),
                     if (c.typing)
                       _Composer(
@@ -1053,10 +1057,16 @@ class _CompactVoiceBar extends StatelessWidget {
 /// The written conversation, newest at the bottom.
 class _Conversation extends StatelessWidget {
   const _Conversation(
-      {required this.lines, required this.roles, this.reading = false});
+      {required this.lines,
+      required this.roles,
+      this.reading = false,
+      this.onOption});
 
   final List<VoiceLine> lines;
   final List<VoiceRole> roles;
+
+  /// Bruno taps a quick answer under a reply that asks for a decision.
+  final void Function(VoiceLine line, String option)? onOption;
 
   /// Reading: bigger type and wider bubbles, like a reading chat.
   final bool reading;
@@ -1084,7 +1094,7 @@ class _Conversation extends StatelessWidget {
           final role = roles.where((r) => r.id == line.roleId).firstOrNull;
           final mine = line.fromBruno;
           final accent = role?.color ?? const Color(0xFF4F8DFD);
-          return Align(
+          final bubble = Align(
             alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
             child: Container(
               margin: EdgeInsets.symmetric(vertical: reading ? 6 : 4),
@@ -1115,7 +1125,90 @@ class _Conversation extends StatelessWidget {
               ),
             ),
           );
+          if (mine || line.options.isEmpty || onOption == null) return bubble;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              bubble,
+              _QuickAnswers(
+                options: line.options,
+                accent: accent,
+                maxWidth: width * (reading ? 0.94 : 0.82),
+                onTap: (option) => onOption!(line, option),
+              ),
+            ],
+          );
         },
+      ),
+    );
+  }
+}
+
+/// Big buttons with the answers the role proposed: tapping one is the same
+/// as saying it. Bruno can always ignore them and talk or type.
+class _QuickAnswers extends StatelessWidget {
+  const _QuickAnswers(
+      {required this.options,
+      required this.accent,
+      required this.maxWidth,
+      required this.onTap});
+
+  final List<String> options;
+  final Color accent;
+  final double maxWidth;
+  final ValueChanged<String> onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 2, bottom: 6),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: Wrap(
+          key: const ValueKey('voice-quick-answers'),
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[
+            for (var i = 0; i < options.length; i++)
+              Semantics(
+                button: true,
+                label: 'Responder: ${options[i]}',
+                excludeSemantics: true,
+                child: i == 0
+                    ? FilledButton(
+                        key: ValueKey('voice-quick-answer-$i'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: accent,
+                          foregroundColor: Colors.black,
+                          minimumSize: const Size(96, 52),
+                          padding: const EdgeInsets.symmetric(horizontal: 20),
+                          textStyle: const TextStyle(
+                              fontSize: 17, fontWeight: FontWeight.w700),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14)),
+                        ),
+                        onPressed: () => onTap(options[i]),
+                        child: Text(options[i]),
+                      )
+                    : OutlinedButton(
+                        key: ValueKey('voice-quick-answer-$i'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.white,
+                          side: BorderSide(
+                              color: accent.withValues(alpha: 0.8), width: 1.5),
+                          minimumSize: const Size(96, 52),
+                          padding: const EdgeInsets.symmetric(horizontal: 20),
+                          textStyle: const TextStyle(
+                              fontSize: 17, fontWeight: FontWeight.w600),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14)),
+                        ),
+                        onPressed: () => onTap(options[i]),
+                        child: Text(options[i]),
+                      ),
+              ),
+          ],
+        ),
       ),
     );
   }

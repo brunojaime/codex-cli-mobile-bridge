@@ -25,6 +25,10 @@ class VoiceLine {
   final String? jobId;
   String text;
 
+  /// Quick answers the role proposed when it asked for a decision (shown as
+  /// buttons under the reply). Emptied once Bruno answers in any way.
+  List<String> options = const <String>[];
+
   bool get fromBruno => roleId == null;
 }
 
@@ -116,6 +120,7 @@ class VoiceJobState {
     this.error,
     this.commentary = const <String>[],
     this.spokenText,
+    this.options = const <String>[],
   });
 
   final String status;
@@ -129,6 +134,10 @@ class VoiceJobState {
   /// Everything the agent said so far, growing only at the end while it
   /// writes (null on Bridges without streaming): read sentence by sentence.
   final String? spokenText;
+
+  /// Quick answers proposed by the role when it asks for a decision (only
+  /// on completed replies; empty on older Bridges).
+  final List<String> options;
 
   bool get isTerminal =>
       status == 'completed' || status == 'failed' || status == 'cancelled';
@@ -167,7 +176,10 @@ class VoiceVadSettings {
 }
 
 class _PendingReply {
-  _PendingReply(this.turn, this.sentAt);
+  _PendingReply(this.turn, this.sentAt, [this.seq = 0]);
+
+  /// Turn number when sent: buttons only if no newer turn started since.
+  final int seq;
 
   final VoiceTurn turn;
   final DateTime sentAt;
@@ -303,6 +315,7 @@ class VoiceModeController extends ChangeNotifier {
 
   /// The written conversation (newest last), in every mode.
   final List<VoiceLine> lines = <VoiceLine>[];
+  int _turnSeq = 0;
   final Map<String, VoiceLine> _replyLines = <String, VoiceLine>{};
 
   bool get reading => outputMode == VoiceOutputMode.read;
@@ -475,17 +488,41 @@ class VoiceModeController extends ChangeNotifier {
     }
   }
 
+  /// The latest reply that offers quick answers (null if none is open).
+  VoiceLine? get decisionLine =>
+      lines.where((l) => l.options.isNotEmpty).lastOrNull;
+
+  /// Bruno taps a quick answer: exactly as if he said or typed that text, to
+  /// the role that asked (the Bridge still checks it is an explicit order).
+  Future<void> chooseOption(VoiceLine line, String option) async {
+    if (_disposed || !line.options.contains(option)) return;
+    _clearOptions();
+    if (_speaking) {
+      _interrupted = true;
+      _queue.clear();
+      await _speaker.stop();
+    }
+    await sendText(option, roleId: line.roleId ?? selectedRoleId);
+  }
+
+  void _clearOptions() {
+    for (final line in lines) {
+      if (line.options.isNotEmpty) line.options = const <String>[];
+    }
+  }
+
   /// Send a typed message to the team.
-  Future<void> sendText(String raw) async {
+  Future<void> sendText(String raw, {String? roleId}) async {
     final text = raw.trim();
     if (text.isEmpty || _disposed) return;
+    _clearOptions();
     phase = VoicePhase.sending;
     statusText = 'Mandando…';
     _addLine(VoiceLine(speaker: 'Vos', text: text));
     _notify();
     try {
       final turn = await _backend.sendText(text,
-          roleId: selectedRoleId, output: _output);
+          roleId: roleId ?? selectedRoleId, output: _output);
       _accept(turn, echo: false);
     } catch (_) {
       statusText = 'No pude mandarlo, probá de nuevo';
@@ -500,10 +537,13 @@ class VoiceModeController extends ChangeNotifier {
 
   /// A turn was accepted by the Bridge: remember it and wait for the reply.
   void _accept(VoiceTurn turn, {required bool echo}) {
+    // Bruno answered (or a new turn started): the open question's buttons go.
+    _clearOptions();
+    _turnSeq++;
     lastHeard = turn.transcript;
     activeRole = _roleFor(turn);
     if (echo) _addLine(VoiceLine(speaker: 'Vos', text: turn.transcript));
-    _pending.add(_PendingReply(turn, DateTime.now()));
+    _pending.add(_PendingReply(turn, DateTime.now(), _turnSeq));
     statusText = _thinkingText();
   }
 
@@ -1012,6 +1052,16 @@ class VoiceModeController extends ChangeNotifier {
             : (state.spokenText?.trim().isNotEmpty ?? false)
                 ? state.spokenText!
                 : (state.response ?? 'Listo.'));
+    // The role asked for a decision: quick answers under its reply, unless
+    // Bruno already said something else after this question.
+    final line = _replyLines[jobId];
+    if (state.status == 'completed' &&
+        state.options.length >= 2 &&
+        line != null &&
+        pending.seq == _turnSeq) {
+      _clearOptions();
+      line.options = List<String>.unmodifiable(state.options.take(4));
+    }
     if (state.spokenText != null && state.status == 'completed') {
       _streamSentences(pending, role, state.spokenText!, flush: true);
       if (pending.streamedSentences == 0) {

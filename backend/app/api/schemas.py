@@ -3876,6 +3876,9 @@ class VoiceJobResponse(BaseModel):
     # Todo lo dicho por el agente hasta ahora (crece sólo al final): el
     # teléfono lo lee en voz alta frase por frase mientras se genera.
     spoken_text: str = ""
+    # Botones de respuesta rápida cuando el rol pidió una decisión (2 a 4,
+    # sólo con la respuesta terminada). Tocar uno = Bruno dice ese texto.
+    options: list[str] = Field(default_factory=list)
     quick_ready: bool = False
     quick_reply: str | None = None
 
