@@ -1,0 +1,129 @@
+name: Android Play (Android Auto)
+
+# Google Play build of the same app (flavor «play», id com.nienfos.bridge):
+# app bundle for internal testing plus a universal APK for emulator tests.
+# Play updates it, so the in-app APK updater is off in this build.
+on:
+  push:
+    tags:
+      - "android-play-v*"
+  workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: "Bridge URL override for a NON-publishable test build (empty = prod)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-play:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.41.6"
+          channel: stable
+          cache: true
+
+      - name: Configure upload signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_STORE_TYPE: ${{ secrets.ANDROID_STORE_TYPE }}
+        run: |
+          [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEY_ALIAS" && -n "$ANDROID_KEY_PASSWORD" && -n "$ANDROID_STORE_PASSWORD" ]] || { echo "Missing signing secrets" >&2; exit 1; }
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > frontend/mobile_app/android/upload-keystore.jks
+          {
+            printf 'storeFile=upload-keystore.jks\n'
+            printf 'storePassword=%s\n' "$ANDROID_STORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
+            [[ -z "$ANDROID_STORE_TYPE" ]] || printf 'storeType=%s\n' "$ANDROID_STORE_TYPE"
+          } > frontend/mobile_app/android/key.properties
+
+      - name: Resolve build
+        id: build
+        shell: bash
+        env:
+          OVERRIDE: ${{ github.event.inputs.api_base_url }}
+          PROD_URL: ${{ vars.API_BASE_URL }}
+        run: |
+          version=$(awk '/^version:/ { print $2; exit }' frontend/mobile_app/pubspec.yaml)
+          safe=${version//+/-build.}
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "$GITHUB_REF_NAME" != "android-play-v$safe" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match pubspec ($safe)." >&2; exit 1
+          fi
+          url="${OVERRIDE:-$PROD_URL}"
+          [[ -n "$url" ]] || { echo "Missing API base URL" >&2; exit 1; }
+          if [[ -n "$OVERRIDE" ]]; then kind=test; else kind=play; fi
+          if [[ "$kind" == test && "${GITHUB_REF_TYPE:-}" == "tag" ]]; then echo "Test URL on a tag" >&2; exit 1; fi
+          {
+            echo "url=$url"
+            echo "safe=$safe"
+            echo "kind=$kind"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install, analyze and test
+        working-directory: frontend/mobile_app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test --concurrency=2
+
+      - name: Build app bundle and APK
+        working-directory: frontend/mobile_app
+        run: |
+          url="${{ steps.build.outputs.url }}"
+          args=(
+            --dart-define=API_BASE_URL="$url"
+            --dart-define=CODEX_OBJECTIVE_TEAM_GATEWAY="${{ vars.CODEX_OBJECTIVE_TEAM_GATEWAY }}"
+            --dart-define=APP_UPDATER_ENABLED=false
+            --dart-define=CODEX_APP_UPDATER_ENABLED=false
+            --dart-define=CODEX_APP_UPDATER_BRIDGE_URL="$url"
+            --dart-define=CODEX_APP_UPDATER_AUTO_INSTALL=false
+            --dart-define=BRIDGE_APP_SOURCE_APP=codex-mobile-play
+            --dart-define=BRIDGE_APP_CHANNEL=prod
+            --dart-define=BRIDGE_UPDATER_CHANNEL=prod
+            --dart-define=BRIDGE_APP_LABEL="Nienfos Bridge"
+            --dart-define=BRIDGE_ENVIRONMENT_COLOR="#55D6BE"
+            --dart-define=CODEX_BRIDGE_DEV_MODE=false
+            --dart-define=CODEX_BRIDGE_WORKSPACE_PATH=codex-cli-mobile-bridge
+          )
+          flutter build appbundle --release --flavor play "${args[@]}"
+          flutter build apk --release --flavor play "${args[@]}"
+
+      - name: Check package and permissions
+        shell: bash
+        run: |
+          apk=frontend/mobile_app/build/app/outputs/flutter-apk/app-play-release.apk
+          aapt=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -1)
+          "$aapt" dump badging "$apk" | grep -E "^package:|uses-permission" | tee badging.txt
+          grep -q "name='com.nienfos.bridge'" badging.txt
+          ! grep -q REQUEST_INSTALL_PACKAGES badging.txt
+          "$aapt" dump xmltree "$apk" --file AndroidManifest.xml | grep -E "androidx.car.app.category|gms.car.application|foregroundServiceType" 
+
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          mkdir -p out
+          cp frontend/mobile_app/build/app/outputs/bundle/playRelease/app-play-release.aab "out/nienfos-bridge-${{ steps.build.outputs.kind }}-${{ steps.build.outputs.safe }}.aab"
+          cp frontend/mobile_app/build/app/outputs/flutter-apk/app-play-release.apk "out/nienfos-bridge-${{ steps.build.outputs.kind }}-${{ steps.build.outputs.safe }}.apk"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nienfos-bridge-${{ steps.build.outputs.kind }}-${{ steps.build.outputs.safe }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 5

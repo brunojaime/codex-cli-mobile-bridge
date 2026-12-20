@@ -7,6 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'chat_notification_service.dart';
 import 'bridge_push_endpoint.dart';
+import 'car_messages.dart';
 
 /// Flutter port of the shared native contract: consent, FCM token, secure
 /// installation credential, registration/revocation and a single listener.
@@ -273,7 +274,8 @@ class BridgePushClient {
             body: event['body'] as String,
             summary: event['summary'] as String?,
             channel: ChatNotificationChannel.generic,
-            target: target));
+            target: target,
+            car: carMessageFromEvent(event)));
       }
       final receipt =
           await _request(server, 'events/$eventId/receipt', method: 'POST');
@@ -297,4 +299,27 @@ class BridgePushClient {
       }
     }
   }
+}
+
+
+/// Role messages for Android Auto: execution results and replies that Bruno
+/// asked from the car. Other notices stay ordinary notifications.
+CarMessageInfo? carMessageFromEvent(Map<String, dynamic> event) {
+  final roleId = event['role_id'];
+  if (roleId is! String || roleId.isEmpty) return null;
+  final delegated = event['delegated'] == true;
+  if (!delegated && event['car_message'] != true) return null;
+  final label = event['role_label'] is String && (event['role_label'] as String).isNotEmpty
+      ? event['role_label'] as String
+      : roleId;
+  final title = event['title'] as String? ?? '';
+  final body = event['body'] as String? ?? '';
+  final result = event['result_id'];
+  return CarMessageInfo(
+    roleId: roleId,
+    roleLabel: label,
+    text: delegated ? carResultText(title, body, label) : body,
+    resultId: result is String && result.isNotEmpty ? result : null,
+    listenRead: delegated,
+  );
 }

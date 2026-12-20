@@ -251,6 +251,7 @@ class VoiceModeController extends ChangeNotifier {
     this.bargeIn = false,
     this.inputMode = VoiceInputMode.voice,
     this.outputMode = VoiceOutputMode.listen,
+    this.initialRoleId,
     bool startMuted = false,
   })  : muted = startMuted,
         _backend = backend,
@@ -277,6 +278,9 @@ class VoiceModeController extends ChangeNotifier {
   /// Keep listening while speaking: when Bruno starts talking the reply stops
   /// and what he says becomes the next turn (like ChatGPT voice).
   final bool bargeIn;
+
+  /// Role picked before starting (a call with «la Ingeniera» from the car).
+  final String? initialRoleId;
 
   VoicePhase phase = VoicePhase.starting;
   List<VoiceRole> roles = const <VoiceRole>[];
@@ -362,6 +366,11 @@ class VoiceModeController extends ChangeNotifier {
     try {
       roles = await _backend.roles();
       activeRole = roles.firstWhere((r) => r.isDefault, orElse: () => roles.first);
+      final initial = initialRoleId;
+      if (initial != null && roles.any((r) => r.id == initial)) {
+        selectedRoleId = initial;
+        activeRole = roles.firstWhere((r) => r.id == initial);
+      }
     } catch (_) {
       _fail('No pude conectar con el Bridge.');
       return;
