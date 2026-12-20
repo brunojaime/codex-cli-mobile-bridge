@@ -1,5 +1,6 @@
 // Botones de respuesta rápida en Equipo: cuando un rol pide una decisión
 // propone opciones; tocar una es como decirla.
+import 'package:codex_mobile_frontend/src/models/voice_mode.dart';
 import 'package:codex_mobile_frontend/src/screens/voice_mode_screen.dart';
 import 'package:codex_mobile_frontend/src/services/delegated_notice_preference.dart';
 import 'package:codex_mobile_frontend/src/services/voice_mode_controller.dart';
@@ -141,5 +142,50 @@ void main() {
     expect(find.byKey(const ValueKey('voice-quick-answers')), findsNothing);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  test('«¿Querés que la veamos?» has «Sí, veamos» / «Ahora no»', () async {
+    VoiceNotice notice(String id) => VoiceNotice(
+        id: id, kind: 'finished', roleId: 'tesorero', mode: VoiceNoticeMode.semi,
+        speech: 'Me llegó lo de PATSA. ¿Querés que la veamos?');
+    final backend = FakeBackend()
+      ..mode = VoiceNoticeMode.semi
+      ..pendingResults = <VoiceResult>[
+        const VoiceResult(id: 'r1', kind: 'finished', done: true, projectName: 'PATSA', roleId: 'tesorero'),
+      ]
+      ..notices.add(notice('r1'));
+    final controller = VoiceModeController(
+      backend: backend,
+      microphone: FakeMic(),
+      speaker: FakeSpeaker(),
+      vad: const VoiceVadSettings(
+        tick: Duration(milliseconds: 10),
+        minSpeech: Duration(milliseconds: 30),
+        endSilence: Duration(milliseconds: 50),
+        idleRestart: Duration(seconds: 30),
+        bargeMinSpeech: Duration(milliseconds: 40),
+      ),
+      pollInterval: const Duration(milliseconds: 20),
+      noticeEvery: const Duration(milliseconds: 20),
+      announceNoticesOnStart: true,
+    );
+    await controller.setInputMode(VoiceInputMode.text);
+    await controller.setOutputMode(VoiceOutputMode.read);
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final line = controller.decisionLine!;
+    expect(line.options, <String>['Sí, veamos', 'Ahora no']);
+    await controller.chooseOption(line, 'Sí, veamos');
+    expect(backend.openedResults.single, ('r1', null, 'semi'));
+    expect(controller.decisionLine, isNull);
+
+    // «Ahora no» on another offer is sent as Bruno's words.
+    backend.notices.add(notice('r2'));
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final second = controller.decisionLine!;
+    await controller.chooseOption(second, 'Ahora no');
+    expect(backend.texts.last, 'Ahora no');
+    expect(backend.openedResults.length, 1);
+    controller.dispose();
   });
 }

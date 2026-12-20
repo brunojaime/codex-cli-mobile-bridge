@@ -17,12 +17,20 @@ enum VoiceOutputMode { listen, read }
 
 /// One line of the written conversation shown on the screen.
 class VoiceLine {
-  VoiceLine({required this.speaker, required this.text, this.roleId, this.jobId});
+  VoiceLine(
+      {required this.speaker,
+      required this.text,
+      this.roleId,
+      this.jobId,
+      this.noticeId});
 
   /// «Vos» or the role name.
   final String speaker;
   final String? roleId;
   final String? jobId;
+
+  /// «¿Querés que la veamos?» about this result (semiautomático).
+  final String? noticeId;
   String text;
 
   /// Quick answers the role proposed when it asked for a decision (shown as
@@ -502,8 +510,31 @@ class VoiceModeController extends ChangeNotifier {
       _queue.clear();
       await _speaker.stop();
     }
+    final noticeId = line.noticeId;
+    if (noticeId != null && option == noticeYes) {
+      // Same as saying «sí» to the offer, also after its few minutes.
+      _addLine(VoiceLine(speaker: 'Vos', text: option));
+      phase = VoicePhase.sending;
+      statusText = 'Mandando…';
+      _notify();
+      try {
+        final turn = await _backend.openResult(noticeId,
+            via: 'semi', output: _output);
+        results = results.where((r) => r.id != noticeId).toList();
+        _accept(turn, echo: false);
+      } catch (_) {
+        statusText = 'No pude abrirlo, probá de nuevo';
+        unawaited(refreshResults());
+      }
+      await _listen();
+      return;
+    }
     await sendText(option, roleId: line.roleId ?? selectedRoleId);
   }
+
+  /// Quick answers to «¿Querés que la veamos?».
+  static const String noticeYes = 'Sí, veamos';
+  static const String noticeNo = 'Ahora no';
 
   void _clearOptions() {
     for (final line in lines) {
@@ -930,8 +961,16 @@ class VoiceModeController extends ChangeNotifier {
         _notify();
         return;
       }
-      _addLine(VoiceLine(
-          speaker: speaker.name, text: notice.speech.trim(), roleId: speaker.id));
+      final noticeLine = VoiceLine(
+          speaker: speaker.name,
+          text: notice.speech.trim(),
+          roleId: speaker.id,
+          noticeId: notice.mode == VoiceNoticeMode.semi ? notice.id : null);
+      if (notice.mode == VoiceNoticeMode.semi) {
+        _clearOptions();
+        noticeLine.options = const <String>[noticeYes, noticeNo];
+      }
+      _addLine(noticeLine);
       // The screen shows who brings it (unless Bruno picked a role himself).
       if (selectedRoleId == null) activeRole = speaker;
       _queue.add(_Utterance(speaker, notice.speech.trim(),

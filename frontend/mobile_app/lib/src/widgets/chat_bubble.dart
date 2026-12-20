@@ -1223,9 +1223,17 @@ class _AttachmentDisplaySummary {
 
 _DisplayMessageContent _displayContentForMessage(ChatMessage message) {
   if (!message.isUser) {
+    // Equipo: the role's quick-answer line ([[opciones: …]]) is not text.
+    final text = message.text.contains('[[')
+        ? message.text
+            .replaceAll(
+                RegExp(r'\[\[\s*opciones\s*:[^\[\]]*\]\]', caseSensitive: false),
+                '')
+            .trimRight()
+        : message.text;
     return _DisplayMessageContent(
-      text: message.text,
-      copyText: message.text,
+      text: text,
+      copyText: text,
     );
   }
 
