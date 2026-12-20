@@ -27,8 +27,15 @@ se lance la ejecución.
   rol tiene que preguntar. Cuentan imperativos («mandalo», «hacelo», «dale»,
   «pasalo a QA», «corregilo»), o empezar con «sí / listo / ok». El criterio de
   cuándo lanzar es del rol (Claude); la barrera sólo frena lo evidente.
-- El chat de ejecución se llama «Encargo · …» (así lo siguen el push y los
-  botones Escuchar/Leer). Cierra con `PARA BRUNO: …` y la bandera
+- El chat de ejecución lleva un título corto y real de lo pedido (primero el
+  pedido limpio de muletillas como «Pedido de Bruno (por voz):»; enseguida el
+  modelo de resúmenes lo reemplaza por 3–6 palabras, salvo que Bruno ya lo
+  haya renombrado). El rol que lo lanzó queda en `origin_role` de la sesión
+  y la lista de chats lo muestra chiquito en la línea «Inicio» («vía
+  Ingeniera»); los chats abiertos a mano no muestran nada. El push y los
+  botones Escuchar/Leer reconocen la ejecución por ese metadato. Los chats
+  viejos «Encargo · …» se migran solos al arrancar (título limpio + rol) y
+  el prefijo se sigue reconociendo por compatibilidad. Cierra con `PARA BRUNO: …` y la bandera
   `EJECUCIÓN: TERMINADA` cuando terminó todo; `DECISIÓN: …` si necesita a
   Bruno. Sin bandera ni decisión queda «detenido».
 - Para seguir la misma ejecución (responder su decisión, «pasalo a QA»,

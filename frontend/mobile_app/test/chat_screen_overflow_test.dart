@@ -449,6 +449,79 @@ void main() {
     );
   });
 
+  for (final legacy in const [false, true]) {
+    testWidgets(
+        'sidebar shows the real title and a small origin note (legacy: $legacy)',
+        (WidgetTester tester) async {
+      final session = _buildSession(
+        title: legacy
+            ? 'Encargo · Ingeniera · Pedido de Bruno (por voz): subir la app'
+            : 'Subir la app',
+        createdAt: DateTime(2026, 1, 1, 8),
+        updatedAt: DateTime(2026, 1, 1, 9),
+        messages: const <ChatMessage>[],
+      );
+      await _pumpChatScreen(
+        tester,
+        session: session,
+        apiClient: _ChatScreenOverflowApiClient(
+          session,
+          originRoleBySession: legacy
+              ? const <String, String>{}
+              : const <String, String>{'session-a': 'ingeniera'},
+        ),
+        sidebarWorkspaces: const <Workspace>[
+          Workspace(name: 'Workspace A', path: '/workspace/a'),
+        ],
+      );
+      tester.state<ScaffoldState>(find.byType(Scaffold)).openDrawer();
+      await tester.pumpAndSettle();
+      final drawer = find.byType(Drawer);
+      expect(
+        find.descendant(
+            of: drawer,
+            matching: find.text('Subir la app', skipOffstage: false)),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+            of: drawer,
+            matching: find.textContaining('vía Ingeniera', findRichText: true, skipOffstage: false)),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+            of: drawer,
+            matching: find.textContaining('Encargo', skipOffstage: false)),
+        findsNothing,
+      );
+    });
+  }
+
+  testWidgets('chats Bruno opens by hand show no origin note',
+      (WidgetTester tester) async {
+    final session = _buildSession(
+      title: 'Chat de Bruno',
+      createdAt: DateTime(2026, 1, 1, 8),
+      updatedAt: DateTime(2026, 1, 1, 9),
+      messages: const <ChatMessage>[],
+    );
+    await _pumpChatScreen(
+      tester,
+      session: session,
+      apiClient: _ChatScreenOverflowApiClient(session),
+      sidebarWorkspaces: const <Workspace>[
+        Workspace(name: 'Workspace A', path: '/workspace/a'),
+      ],
+    );
+    tester.state<ScaffoldState>(find.byType(Scaffold)).openDrawer();
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('vía ', findRichText: true, skipOffstage: false),
+      findsNothing,
+    );
+  });
+
   for (final profileId in const [
     'whatsapp_intake_planner',
     'whatsapp_intake_conversation',
@@ -1982,6 +2055,7 @@ class _ChatScreenOverflowApiClient extends ApiClient {
     this.workspaces = const <Workspace>[],
     this.onUpdateAgentConfiguration,
     this.lastMessagePreviewBySession = const <String, String?>{},
+    this.originRoleBySession = const <String, String>{},
   })  : _session = session,
         _sessions = <SessionDetail>[session, ...additionalSessions],
         super(baseUrl: 'http://localhost:8000');
@@ -1993,6 +2067,7 @@ class _ChatScreenOverflowApiClient extends ApiClient {
     AgentConfiguration configuration,
   )? onUpdateAgentConfiguration;
   final Map<String, String?> lastMessagePreviewBySession;
+  final Map<String, String> originRoleBySession;
   final List<Workspace> workspaces;
   int domainFactoryStarts = 0;
   String? domainFactorySessionId;
@@ -2024,6 +2099,7 @@ class _ChatScreenOverflowApiClient extends ApiClient {
             createdAt: session.createdAt,
             updatedAt: session.updatedAt,
             activeAgentRunId: session.activeAgentRunId,
+            originRole: originRoleBySession[session.id],
           ),
         )
         .toList(growable: false);

@@ -3128,6 +3128,7 @@ class SessionSummaryResponse(BaseModel):
     auto_max_turns: int = 0
     auto_reviewer_prompt: str | None = None
     auto_turn_index: int = 0
+    origin_role: str | None = None
     reviewer_state: ReviewerLifecycleState = ReviewerLifecycleState.OFF
     conversation_product: ConversationProductResponse
     topic_description: str | None = None
@@ -3197,6 +3198,7 @@ class SessionSummaryResponse(BaseModel):
             auto_max_turns=session.auto_max_turns,
             auto_reviewer_prompt=session.auto_reviewer_prompt,
             auto_turn_index=session.auto_turn_index,
+            origin_role=session.origin_role,
             reviewer_state=derive_reviewer_lifecycle_state(
                 session,
                 messages=messages,
@@ -3263,6 +3265,7 @@ class SessionDetailResponse(BaseModel):
     auto_max_turns: int = 0
     auto_reviewer_prompt: str | None = None
     auto_turn_index: int = 0
+    origin_role: str | None = None
     reviewer_state: ReviewerLifecycleState = ReviewerLifecycleState.OFF
     conversation_product: ConversationProductResponse
     topic_description: str | None = None
@@ -3328,6 +3331,7 @@ class SessionDetailResponse(BaseModel):
             auto_max_turns=session.auto_max_turns,
             auto_reviewer_prompt=session.auto_reviewer_prompt,
             auto_turn_index=session.auto_turn_index,
+            origin_role=session.origin_role,
             reviewer_state=derive_reviewer_lifecycle_state(
                 session,
                 messages=metadata_messages,

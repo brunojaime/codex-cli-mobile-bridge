@@ -172,7 +172,7 @@ def test_backend_serves_notifications_only_when_opted_in(tmp_path):
     assert "/api/v1/notifications/config" in mounted
 
 
-def _delegated_event(tmp_path, *, title, content, status="completed", role=None):
+def _delegated_event(tmp_path, *, title, content, status="completed", role=None, origin_role=None):
     import json
 
     from backend.app.domain.entities.chat_message import (
@@ -198,7 +198,7 @@ def _delegated_event(tmp_path, *, title, content, status="completed", role=None)
     with service.connect():
         pass  # triggers before the message
     repo.save_session(
-        ChatSession(id="child", title=title, workspace_path=str(workspace), workspace_name="patsa")
+        ChatSession(id="child", title=title, workspace_path=str(workspace), workspace_name="patsa", origin_role=origin_role)
     )
     repo.save_message(
         ChatMessage(
@@ -248,6 +248,47 @@ def test_delegated_event_without_board_falls_back_to_the_encargado(tmp_path):
     assert event["title"].startswith("Encargado · ")
 
 
+def test_delegated_event_by_origin_metadata_without_prefix(tmp_path):
+    event = _delegated_event(
+        tmp_path,
+        title="Login en azul",
+        content="PARA BRUNO: Quedó en dev.\nEJECUCIÓN: TERMINADA",
+        origin_role="tesorero",
+    )
+    assert event["delegated"] is True and event["role_id"] == "tesorero"
+    assert event["title"] == "Tesorero · Terminó lo de PATSA"
+
+
 def test_ordinary_chat_event_has_no_delegated_actions(tmp_path):
     event = _delegated_event(tmp_path, title="Chat normal", content="hola")
     assert "delegated" not in event and "role_id" not in event
+
+
+def test_old_execution_chats_get_clean_title_and_origin(tmp_path):
+    import sqlite3
+
+    from backend.app.infrastructure.persistence.sqlite_chat_repository import SqliteChatRepository
+
+    database = tmp_path / "old.sqlite"
+    SqliteChatRepository(database_path=str(database), projects_root=str(tmp_path))
+    with sqlite3.connect(database) as db:
+        # Base de antes del cambio: sin columna origin_role.
+        db.execute("ALTER TABLE sessions DROP COLUMN origin_role")
+        for sid, title in (
+            ("a", "Encargo · Ingeniera · Pedido de Bruno (por voz): subir la app…"),
+            ("b", "Encargo · cambiar el login"),
+            ("c", "Chat de Bruno"),
+        ):
+            db.execute(
+                "INSERT INTO sessions(id,title,workspace_path,workspace_name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                (sid, title, str(tmp_path), "p", "2026-12-20T00:00:00+00:00", "2026-12-20T00:00:00+00:00"),
+            )
+    repo = SqliteChatRepository(database_path=str(database), projects_root=str(tmp_path))
+    got = {s.id: (s.title, s.origin_role) for s in repo.list_sessions()}
+    assert got == {
+        "a": ("Subir la app…", "ingeniera"),
+        "b": ("Cambiar el login", "encargado"),
+        "c": ("Chat de Bruno", None),
+    }
+    cards = {c["id"]: c["origin_role"] for c in repo.list_session_cards(limit=10)}
+    assert cards == {"a": "ingeniera", "b": "encargado", "c": None}

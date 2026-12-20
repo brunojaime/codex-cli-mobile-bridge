@@ -21,6 +21,7 @@ CARD_FIELDS = (
     "active_agent_run_id",
     "active_agent_turn_index",
     "turn_summaries_enabled",
+    "origin_role",
 )
 
 
