@@ -39,6 +39,10 @@ SUMMARY_TIMEOUT_SECONDS = 45.0
 
 QuickModel = Callable[[str, str, float], str | None]
 
+from backend.app.application.services.voice_decision_options import (  # noqa: E402
+    extract_options,
+    strip_options,
+)
 from backend.app.application.services.voice_delegation_service import (  # noqa: E402
     is_explicit_order,
     offer_answer,
@@ -187,6 +191,20 @@ TEAM_RULES = (
     "orden, llamo a…»): decile sólo qué lanzaste o qué encontraste.\n"
     "- El tablero de ejecuciones está en GET {bridge_url}/voice/board.\n"
     "Proyectos que podés investigar (carpeta: ruta):\n{projects}"
+)
+
+DECISION_RULES = (
+    "Botones de respuesta: cada vez que le pidas una decisión a Bruno (si "
+    "lanzás algo, sí o no, pasar a QA, elegir entre caminos), preguntá igual "
+    "que siempre y además terminá tu respuesta con una línea aparte así: "
+    "[[opciones: Sí, mandalo | No]]. Esa línea no se lee en voz alta ni se "
+    "muestra: la app la convierte en botones, y tocar uno es como si Bruno "
+    "dijera ese texto. Poné de dos a cuatro opciones cortas, de hasta cinco "
+    "palabras, escritas como las diría él y propias del caso (por ejemplo "
+    "«Sí, mandalo», «Dale, pasalo a QA», «Mandalo con el camino corto», «No», "
+    "«Todavía no»). Las que dan una orden tienen que decirla clara "
+    "(«Sí, mandalo», no sólo «Opción A»); incluí una que no haga nada cuando "
+    "corresponda. Si no le estás pidiendo una decisión, no pongas la línea."
 )
 
 RESULT_RULES = {
@@ -442,6 +460,7 @@ class VoiceModeService:
                 f"Lo que venían hablando antes (resumen de la charla anterior):\n{carried}"
             )
         parts.append(READ_RULES if output == "read" else VOICE_RULES)
+        parts.append(DECISION_RULES)
         if self._delegation is not None:
             parts.append(
                 "Recordá: investigás y charlás vos; ejecutás sólo con su orden explícita.\n"
@@ -561,22 +580,28 @@ class VoiceModeService:
         job = self._message_service.get_job(job_id)
         if job is None:
             return None
-        commentary = [
+        raw_commentary = [
             str(activity.get("title") or "")
             for activity in (getattr(job, "activities", None) or [])
             if activity.get("kind") == "commentary"
             and not activity.get("parent_id")
             and str(activity.get("title") or "").strip()
         ]
-        status = getattr(job.status, "value", job.status)
+        status = str(getattr(job.status, "value", job.status))
+        # La línea [[opciones: …]] nunca se lee ni se muestra: sale aparte
+        # como botones, y sólo cuando la respuesta terminó.
+        _, options = extract_options("\n\n".join([*raw_commentary, job.response or ""]))
+        commentary = [text for text in map(strip_options, raw_commentary) if text.strip()]
+        response = strip_options(job.response) if job.response is not None else None
         return {
             "job_id": job_id,
-            "status": str(status),
-            "response": job.response,
+            "status": status,
+            "response": response,
             "error": job.error,
             "latest_activity": job.latest_activity,
             "commentary": commentary,
-            "spoken_text": spoken_text(commentary, job.response, str(status)),
+            "spoken_text": spoken_text(commentary, response, status),
+            "options": options if status == "completed" else [],
             # Apps 1.0.0+200 y anteriores esperaban un acuse del modelo rápido:
             # ya no hay, el teléfono hace su propio sonido de recibido.
             "quick_ready": True,
@@ -672,6 +697,7 @@ class VoiceModeService:
             "latest_activity": None,
             "commentary": [],
             "spoken_text": speech,
+            "options": [],
             "quick_ready": True,
             "quick_reply": None,
         }

@@ -421,6 +421,11 @@ _YES_START = re.compile(
     r"^(si|dale|ok|okay|listo|de una|perfecto|bueno|va|vamos|adelante|"
     r"confirmo|aprobado|metele|hacelo|mandalo)\b"
 )
+# «No», «todavía no», «no, dejalo para mañana», «esperá»: aunque haya un
+# imperativo de frenar (dejalo, esperá) no es una orden de ejecutar. Sí lo es
+# «no, mandalo a Polo» (corrige a dónde va).
+_NO_START = re.compile(r"^(no|todavia no|ahora no|mejor no|espera|frena|para)\b")
+_HOLD_STEMS = {"dej", "segu", "termin"}
 _QUESTION_START = re.compile(
     r"^(que|como|cual|cuales|cuando|donde|por que|quien|te parece|opinas|"
     r"sabes|hay|tenemos|es|esta|vale la pena|conviene|y si)\b"
@@ -437,6 +442,8 @@ def is_explicit_order(text: str) -> bool:
     n = " ".join(words(text))
     if not n:
         return False
+    if _NO_START.search(n):
+        return any(m.group(1) not in _HOLD_STEMS for m in _ORDER_VERB.finditer(n))
     yes = bool(_YES_START.search(n))
     question = "?" in (text or "") or bool(_QUESTION_START.search(n))
     if question and not yes:
