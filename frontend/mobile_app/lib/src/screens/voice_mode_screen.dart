@@ -1622,18 +1622,26 @@ class _BigButton extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          Material(
-            color: enabled
-                ? (color ?? Colors.white12)
-                : (color ?? Colors.white).withValues(alpha: 0.12),
-            shape: const CircleBorder(),
-            child: InkWell(
-              customBorder: const CircleBorder(),
-              onTap: onTap,
-              child: Padding(
-                padding: const EdgeInsets.all(18),
-                child: Icon(icon,
-                    color: enabled ? Colors.white : Colors.white38, size: 28),
+          // Icon-only buttons (Enviar) are smaller (48 dp, still a good
+          // touch target), centred on the big ones (64 dp).
+          SizedBox(
+            height: 64,
+            child: Center(
+              child: Material(
+                color: enabled
+                    ? (color ?? Colors.white12)
+                    : (color ?? Colors.white).withValues(alpha: 0.12),
+                shape: const CircleBorder(),
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: onTap,
+                  child: Padding(
+                    padding: EdgeInsets.all(showLabel ? 18 : 13),
+                    child: Icon(icon,
+                        color: enabled ? Colors.white : Colors.white38,
+                        size: showLabel ? 28 : 22),
+                  ),
+                ),
               ),
             ),
           ),
