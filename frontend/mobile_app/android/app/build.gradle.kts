@@ -42,10 +42,19 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         resValue("string", "app_name", "Codex Mobile Bridge")
-        // The on-device voice detector (sherpa-onnx + ONNX Runtime) ships native
-        // libraries per ABI: phones (64-bit ARM) and the emulator only.
-        ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+    }
+
+    // The on-device voice detector (sherpa-onnx + ONNX Runtime) ships big native
+    // libraries per ABI: keep phones (64-bit ARM) and the emulator only, and
+    // compress them in the APK (smaller download for the in-app updater).
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            excludes += listOf(
+                "lib/armeabi-v7a/**",
+                "lib/x86/**",
+                "**/libsherpa-onnx-cxx-api.so",
+            )
         }
     }
 

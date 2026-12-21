@@ -2706,7 +2706,8 @@ class ApiClient {
     if (output != null) {
       request.fields['output'] = output;
     }
-    request.files.add(await _multipartFileFromXFile('audio', audioFile));
+    request.files.add(await _multipartFileFromXFile('audio', audioFile,
+        fallbackName: 'voice-turn.wav'));
     final streamedResponse = await _client.send(request);
     final response = await http.Response.fromStream(streamedResponse);
     if (response.statusCode != 202) {
@@ -2835,10 +2836,13 @@ class ApiClient {
 
   Future<http.MultipartFile> _multipartFileFromXFile(
     String field,
-    XFile file,
-  ) async {
+    XFile file, {
+    String? fallbackName,
+  }) async {
     final mimeType = file.mimeType?.trim();
-    final filename = _filenameFromXFile(file);
+    // XFile.fromData has no name on Android/iOS (dart:io ignores it): without
+    // a filename the server takes the part for a text field, not a file.
+    final filename = _filenameFromXFile(file) ?? fallbackName;
     final resolvedMimeType = _resolveMultipartMimeType(
       filename: filename,
       mimeType: mimeType,
