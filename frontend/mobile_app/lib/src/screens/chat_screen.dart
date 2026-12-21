@@ -21,8 +21,12 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_session_summary.dart';
+import '../models/execution_origin.dart';
 import '../models/fleet.dart';
+import '../models/project_chat_entry.dart';
 import '../widgets/fleet_panel.dart';
+import '../widgets/claude_usage_button.dart';
+import 'package:http/http.dart' as http;
 import '../models/chat_message.dart';
 import '../models/chat_turn_summary.dart';
 import '../models/agent_configuration.dart';
@@ -38,6 +42,11 @@ import '../models/session_detail.dart';
 import '../models/session_file.dart';
 import '../models/slash_command.dart';
 import '../models/workspace.dart';
+import '../services/voice_mode_adapters.dart';
+import '../services/car_call.dart';
+import '../services/voice_mode_controller.dart';
+import 'voice_mode_screen.dart';
+import '../services/delegated_notice_preference.dart';
 import '../services/api_client.dart';
 import '../services/message_outbox.dart';
 import '../widgets/outbox_panel.dart';
@@ -471,7 +480,15 @@ class ChatScreen extends StatefulWidget {
     this.prodUpdateClientOverride,
     this.projectDocumentsClientOverride,
     this.enableRunsDashboard = false,
+    this.loadFleetWithControllerOverride = false,
+    this.claudeUsageHttpClient,
   });
+
+  /// Pruebas: con [controllerOverride] también consulta la flota al abrir.
+  @visibleForTesting
+  final bool loadFleetWithControllerOverride;
+  /// Sólo pruebas: muestra el indicador de uso aunque no haya bootstrap.
+  final http.Client? claudeUsageHttpClient;
 
   /// Starts on the live runs dashboard (the app's home) instead of a chat.
   final bool enableRunsDashboard;
@@ -587,6 +604,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   StreamSubscription<ChatNotificationTarget>? _chatNotificationTaps;
+  StreamSubscription<ChatNotificationTarget>? _voiceNotificationTaps;
+  bool _voiceModeOpen = false;
   bool _notificationsReady = false;
   bool _notificationOpening = false;
   bool _appResumed = true;
@@ -597,6 +616,31 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   ChatNotificationNavigation? get _notificationNavigation {
     final service = widget.notificationService;
     return service is ChatNotificationNavigation ? service as ChatNotificationNavigation : null;
+  }
+
+  DelegatedNoticeNavigation? get _delegatedNavigation {
+    final service = widget.notificationService;
+    return service is DelegatedNoticeNavigation ? service as DelegatedNoticeNavigation : null;
+  }
+
+  /// «Escuchar» (or a plain tap with the voice preference): open the voice
+  /// mode on the notice's Bridge so the role says it right away.
+  Future<void> _openPendingVoiceNotification() async {
+    if (!_notificationsReady || !mounted) return;
+    final target = _delegatedNavigation?.takePendingVoice();
+    if (target == null) return;
+    if (_voiceModeOpen) return; // The open voice mode says pending notices.
+    final activeUrl = _activeServer?.baseUrl ?? widget.initialApiBaseUrl;
+    if (target.server != activeUrl) {
+      final profiles = _serverProfiles.where((p) => p.baseUrl == target.server);
+      if (profiles.isEmpty) {
+        _showNotificationNotice('El servidor de esta notificación ya no está configurado.');
+        return;
+      }
+      if (!await _switchToServer(profiles.first)) return;
+    }
+    if (!mounted) return;
+    await _openVoiceMode(announceNotices: true);
   }
 
   void _showNotificationNotice(String message) {
@@ -853,6 +897,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         title: const Text('Panel', style: TextStyle(fontWeight: FontWeight.w700)),
         actions: <Widget>[
           IconButton(
+            key: const ValueKey('open-voice-mode'),
+            tooltip: 'Equipo (voz o texto)',
+            onPressed: () => unawaited(_openVoiceMode()),
+            icon: const Icon(Icons.graphic_eq),
+          ),
+          IconButton(
             key: const ValueKey('toggle-run-alerts'),
             tooltip: alertsOn ? 'Desactivar avisos' : 'Avisarme cuando me necesiten o terminen',
             onPressed: _toggleRunAlerts,
@@ -948,19 +998,29 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _chatNotificationTaps = _notificationNavigation?.chatTaps.listen((_) {
       unawaited(_openPendingChatNotification());
     });
+    _voiceNotificationTaps = _delegatedNavigation?.voiceTaps.listen((_) {
+      unawaited(_openPendingVoiceNotification());
+    });
     if (widget.enableServerBootstrap && widget.controllerOverride == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         await _initializeServerProfiles();
         if (!mounted) return;
         _notificationsReady = true;
         await _openPendingChatNotification();
+        await _openPendingVoiceNotification();
         unawaited(_refreshFleet());
       });
       _fleetTimer = Timer.periodic(
           const Duration(seconds: 20), (_) => unawaited(_refreshFleet()));
     } else {
       _notificationsReady = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _openPendingChatNotification());
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        await _openPendingChatNotification();
+        await _openPendingVoiceNotification();
+      });
+      if (widget.loadFleetWithControllerOverride) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_refreshFleet()));
+      }
     }
   }
 
@@ -971,6 +1031,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _runsMonitor?.dispose();
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_chatNotificationTaps?.cancel());
+    unawaited(_voiceNotificationTaps?.cancel());
     _notificationNavigation?.setVisibleChat(null, null);
     unawaited(_replyPlaybackService.dispose());
     for (final timer in _projectFactoryInitPollTimers.values) {
@@ -5287,26 +5348,42 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                     fontSize: 16, fontWeight: FontWeight.w600, letterSpacing: -0.1),
               ),
             ),
-            if (_fleetOverview != null && _fleetOverview!.selfLabel.isNotEmpty) ...[
-              const SizedBox(width: 8),
-              FleetHostBadge(
-                key: const ValueKey('fleet-current-host'),
-                label: _fleetOverview!.selfLabel,
+            // En el celular las etiquetas se achican antes que pisar los botones
+            // de la derecha; el equipo ya figura en el subtítulo («Corre en …»).
+            Flexible(
+              flex: isCompactAppBar ? 2 : 0,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (!isCompactAppBar &&
+                        _fleetOverview != null &&
+                        _fleetOverview!.selfLabel.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      FleetHostBadge(
+                        key: const ValueKey('fleet-current-host'),
+                        label: _fleetOverview!.selfLabel,
+                      ),
+                    ],
+                    if (_activeServerHealth?.environmentIdentity != null) ...[
+                      const SizedBox(width: 8),
+                      _EnvironmentIdentityBadge(
+                        identity: _activeServerHealth!.environmentIdentity!,
+                      ),
+                    ],
+                    if (!isCompactAppBar && currentSession != null) ...[
+                      const SizedBox(width: 6),
+                      _AgentProfilePill(
+                        label: currentSession.agentProfileName,
+                        color: _colorFromHex(currentSession.agentProfileColor),
+                      ),
+                    ],
+                  ],
+                ),
               ),
-            ],
-            if (_activeServerHealth?.environmentIdentity != null) ...[
-              const SizedBox(width: 8),
-              _EnvironmentIdentityBadge(
-                identity: _activeServerHealth!.environmentIdentity!,
-              ),
-            ],
-            if (!isCompactAppBar && currentSession != null) ...[
-              const SizedBox(width: 6),
-              _AgentProfilePill(
-                label: currentSession.agentProfileName,
-                color: _colorFromHex(currentSession.agentProfileColor),
-              ),
-            ],
+            ),
           ],
         ),
         const SizedBox(height: 2),
@@ -5364,7 +5441,17 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
         hasTurnSummaries ||
         (_chatController.currentSession?.turnSummariesEnabled ?? false);
     final showingSummaryView = _chatBodyView != _ChatBodyView.conversation;
+    final activeBase = _activeServer?.baseUrl ?? widget.initialApiBaseUrl;
     final primaryActions = <Widget>[
+      if (widget.enableServerBootstrap || widget.claudeUsageHttpClient != null)
+        ClaudeUsageButton(
+          compact: isCompactAppBar,
+          httpClient: widget.claudeUsageHttpClient,
+          baseUrls: <String>[
+            activeBase,
+            ..._serverProfiles.map((p) => p.baseUrl).where((u) => u != activeBase),
+          ],
+        ),
       AgentProposalsButton(
         key: ValueKey('proposals:${_activeServer?.baseUrl ?? widget.initialApiBaseUrl}'),
         baseUrl: _activeServer?.baseUrl ?? widget.initialApiBaseUrl,
@@ -5543,6 +5630,73 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
         ],
       ),
     );
+  }
+
+  Future<void> _openVoiceMode({bool announceNotices = false}) async {
+    if (_voiceModeOpen) return;
+    _voiceModeOpen = true;
+    final api = await _voiceModeApi();
+    if (!mounted) {
+      _voiceModeOpen = false;
+      return;
+    }
+    try {
+      await Navigator.of(context).push<void>(MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => VoiceModeScreen(
+          forceListen: announceNotices,
+          onStartCall: CarCall.supported
+              ? (roleId, roleLabel) =>
+                  CarCall.start(roleId: roleId, roleLabel: roleLabel)
+              : null,
+          noticePreference: _delegatedNavigation?.noticePreference ??
+              const SharedPrefsDelegatedNoticePreference(),
+          controllerFactory: () => VoiceModeController(
+            backend: ApiVoiceBackend(api),
+            microphone: RecordVoiceMicrophone(),
+            speaker: AudioPlayerVoiceSpeaker(),
+            cue: ChimeVoiceCue(),
+            announceNoticesOnStart: announceNotices,
+            // From the Equipo button the mic starts off: Bruno often opens it
+            // only to look. «Escuchar» on a notice keeps it hands-free.
+            startMuted: !announceNotices,
+            // Talking over the reply cuts it (Android: echo-cancelled mic).
+            bargeIn: !kIsWeb && defaultTargetPlatform == TargetPlatform.android,
+          ),
+        ),
+      ));
+    } finally {
+      _voiceModeOpen = false;
+    }
+    if (mounted) {
+      unawaited(_chatController.refreshSessions());
+    }
+  }
+
+  /// Voice mode lives on Bridges that have it (today the Mac): use the active
+  /// one if it answers /voice/roles, otherwise the first saved Bridge that does.
+  Future<ApiClient> _voiceModeApi() async {
+    final active = _activeServer?.baseUrl ?? widget.initialApiBaseUrl;
+    final candidates = <String>[
+      active,
+      for (final profile in _serverProfiles)
+        if (_normalizeUrl(profile.baseUrl) != _normalizeUrl(active)) profile.baseUrl,
+    ];
+    for (final url in candidates) {
+      final api = ApiClient(baseUrl: url);
+      try {
+        final roles =
+            await api.listVoiceRoles().timeout(const Duration(seconds: 3));
+        if (roles.isNotEmpty) {
+          // Android Auto calls and the car screen use this same Bridge.
+          unawaited(CarCall.rememberBridge(url));
+          return api;
+        }
+      } catch (_) {
+        // This Bridge has no voice mode (or is offline): try the next one.
+      }
+    }
+    return ApiClient(baseUrl: active);
   }
 
   Future<void> _openObjectiveTeam() async {
@@ -6056,8 +6210,8 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
           if (t.isAfter(best)) best = t;
         }
         for (final r in remoteByProject[fleetProjectKey(w.path)] ?? const <FleetSession>[]) {
-          final t = r.updatedAt;
-          if (t != null && t.isAfter(best)) best = t;
+          final t = r.latestActivityAt;
+          if (t.isAfter(best)) best = t;
         }
         return best;
       }
@@ -6081,19 +6235,22 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
           )
           .toList(growable: false)
         ..sort(_compareSessionSummariesByRecentActivity);
+      final remoteSessions =
+          remoteByProject[fleetProjectKey(workspace.path)] ?? const <FleetSession>[];
+      // Chats de este equipo y de los otros equipos intercalados en una sola
+      // lista: lo último que se escribió va arriba, sin importar el equipo.
+      final mergedEntries = mergeProjectChatEntries(visibleSessions, remoteSessions);
       final displayedSessionCount = _visibleSessionCountForGroup(
         workspace.path,
         archivedOnly: archivedOnly,
-        sessions: visibleSessions,
+        sessionIds: [for (final e in mergedEntries) e.id],
       );
-      final displayedSessions =
-          visibleSessions.take(displayedSessionCount).toList(growable: false);
+      final displayedEntries =
+          mergedEntries.take(displayedSessionCount).toList(growable: false);
       final hiddenSessionCount = math.max(
         0,
-        visibleSessions.length - displayedSessions.length,
+        mergedEntries.length - displayedEntries.length,
       );
-      final remoteSessions =
-          remoteByProject[fleetProjectKey(workspace.path)] ?? const <FleetSession>[];
       if ((archivedOnly || _sessionSearch.trim().isNotEmpty) &&
           visibleSessions.isEmpty &&
           remoteSessions.isEmpty) {
@@ -6375,8 +6532,24 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                         ),
                       ]
                     : <Widget>[
-                        ...displayedSessions.map(
-                          (session) => Padding(
+                        ...displayedEntries.map(
+                          (entry) => entry.remote != null
+                              ? Padding(
+                                  padding: const EdgeInsets.only(left: 10, right: 10),
+                                  child: FleetSessionTile(
+                                    session: entry.remote!,
+                                    hostColor: _fleetHostColorFor(entry.remote!.host),
+                                    selected: entry.remote!.id ==
+                                        _chatController.selectedSessionId,
+                                    onTap: () {
+                                      _closeSidebarIfDrawer(context);
+                                      unawaited(_openFleetSession(entry.remote!));
+                                    },
+                                  ),
+                                )
+                              : Builder(builder: (context) {
+                          final session = entry.local!;
+                          return Padding(
                             padding: const EdgeInsets.only(left: 10, right: 10),
                             child: _SessionTile(
                               activeJobSummary: _chatController
@@ -6407,22 +6580,8 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                                 );
                               },
                             ),
-                          ),
-                        ),
-                        ...remoteSessions.map(
-                          (remote) => Padding(
-                            padding: const EdgeInsets.only(left: 10, right: 10),
-                            child: FleetSessionTile(
-                              session: remote,
-                              hostColor: _fleetHostColorFor(remote.host),
-                              selected: remote.id ==
-                                  _chatController.selectedSessionId,
-                              onTap: () {
-                                _closeSidebarIfDrawer(context);
-                                unawaited(_openFleetSession(remote));
-                              },
-                            ),
-                          ),
+                          );
+                        }),
                         ),
                         if (hiddenSessionCount > 0)
                           Padding(
@@ -6467,7 +6626,7 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
   int _visibleSessionCountForGroup(
     String workspacePath, {
     required bool archivedOnly,
-    required List<ChatSessionSummary> sessions,
+    required List<String> sessionIds,
   }) {
     final groupKey = _sessionGroupKey(
       workspacePath,
@@ -6476,14 +6635,12 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     var limit = _visibleSessionLimitsByGroup[groupKey] ?? _sessionGroupPageSize;
     final selectedSessionId = _chatController.selectedSessionId;
     if (selectedSessionId != null) {
-      final selectedIndex = sessions.indexWhere(
-        (session) => session.id == selectedSessionId,
-      );
+      final selectedIndex = sessionIds.indexOf(selectedSessionId);
       if (selectedIndex >= limit) {
         limit = selectedIndex + 1;
       }
     }
-    return math.min(limit, sessions.length);
+    return math.min(limit, sessionIds.length);
   }
 
   void _showMoreSessionsForGroup(
@@ -6889,6 +7046,8 @@ class _SessionTile extends StatelessWidget {
                 color: session.isArchived
                     ? const Color(0xFF8891A6)
                     : const Color(0xFF939BAD),
+                // Origen de los chats que abre un rol: chiquito y en gris.
+                note: executionOriginText(session.originRole, session.title),
               ),
             ],
           ),
@@ -6970,12 +7129,14 @@ class _SessionMomentLine extends StatelessWidget {
     required this.label,
     required this.value,
     required this.color,
+    this.note,
   });
 
   final IconData icon;
   final String label;
   final String value;
   final Color color;
+  final String? note;
 
   @override
   Widget build(BuildContext context) {
@@ -6993,8 +7154,20 @@ class _SessionMomentLine extends StatelessWidget {
         ),
         const SizedBox(width: 6),
         Expanded(
-          child: Text(
-            value,
+          child: Text.rich(
+            TextSpan(
+              text: value,
+              children: <InlineSpan>[
+                if (note != null)
+                  TextSpan(
+                    text: '  ·  ${note!}',
+                    style: TextStyle(
+                      color: color.withValues(alpha: 0.75),
+                      fontSize: 10.5,
+                    ),
+                  ),
+              ],
+            ),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(color: color, fontSize: 12),
@@ -7006,7 +7179,7 @@ class _SessionMomentLine extends StatelessWidget {
 }
 
 String _sessionDisplayTitle(ChatSessionSummary session) {
-  final title = session.title.trim();
+  final title = executionDisplayTitle(session.title.trim());
   if (title.isEmpty || title.toLowerCase() == 'new chat') {
     return 'Untitled chat';
   }

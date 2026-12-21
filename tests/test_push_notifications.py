@@ -170,3 +170,166 @@ def test_backend_serves_notifications_only_when_opted_in(tmp_path):
     mounted = paths(push_serve_in_backend=True)
     assert "/notifications/config" in mounted
     assert "/api/v1/notifications/config" in mounted
+
+
+def _delegated_event(tmp_path, *, title, content, status="completed", role=None, origin_role=None, notices=None, car_jobs=None):
+    import json
+
+    from backend.app.domain.entities.chat_message import (
+        ChatMessage,
+        ChatMessageAuthorType,
+        ChatMessageRole,
+        ChatMessageStatus,
+    )
+
+    workspace = tmp_path / "patsa"
+    workspace.mkdir(exist_ok=True)
+    database = tmp_path / "chat.sqlite"
+    state = tmp_path / "delegations.json"
+    repo = SqliteChatRepository(database_path=str(database), projects_root=str(tmp_path))
+    settings = Settings(
+        _env_file=None,
+        chat_store_path=str(database),
+        projects_root=str(tmp_path),
+        pipeline_quality_enabled=False,
+        voice_mode_delegation_state_path=str(state),
+        voice_mode_state_path=str(tmp_path / "voice.json"),
+    )
+    if car_jobs is not None:
+        (tmp_path / "voice.json").write_text(json.dumps({"car_jobs": car_jobs}))
+    service = PushNotificationService(settings)
+    with service.connect():
+        pass  # triggers before the message
+    repo.save_session(
+        ChatSession(id="child", title=title, workspace_path=str(workspace), workspace_name="patsa", origin_role=origin_role)
+    )
+    repo.save_message(
+        ChatMessage(
+            id="m1",
+            session_id="child",
+            role=ChatMessageRole.ASSISTANT,
+            author_type=ChatMessageAuthorType.ASSISTANT,
+            content=content,
+            status=ChatMessageStatus(status),
+            job_id="j1",
+        )
+    )
+    if role is not None:
+        state.write_text(json.dumps({"delegations": [{"id": "d1", "session_id": "child", "role": role, "project_name": "PATSA"}], "notices": notices or []}))
+    current = device(service)
+    now = int(time.time() * 1000)
+    with service.connect() as db:
+        event_id = db.execute("SELECT id FROM bridge_push_events WHERE message_id='m1'").fetchone()[0]
+        db.execute(
+            "INSERT INTO nienfos_push_outbox(id,app_id,environment,installation_id,fid,platform,user_id,tenant_id,session_id,event_id,title,body,path,expires_at,created_at,next_at) VALUES('o1','codex-mobile','dev','phone','f','android','u','t','phone',?,'t','b','/',?,?,?)",
+            (event_id, now + 60000, now, now),
+        )
+    return service.event(current, event_id)
+
+
+def test_delegated_event_carries_role_and_kind_for_the_listen_read_actions(tmp_path):
+    event = _delegated_event(
+        tmp_path,
+        title="Encargo · Vendedora · armá el mensaje",
+        content="Armé el borrador.\nDECISIÓN: ¿Se lo mando a los tres prospectos?",
+        role="vendedora",
+    )
+    assert event["delegated"] is True
+    assert event["notice_kind"] == "decision"
+    assert event["role_id"] == "vendedora"
+    assert event["title"] == "Vendedora · PATSA necesita tu decisión"
+    assert event["role_label"] == "Vendedora"
+
+
+def test_delegated_event_without_board_falls_back_to_the_encargado(tmp_path):
+    event = _delegated_event(
+        tmp_path,
+        title="Encargo · algo",
+        content="PARA BRUNO: Quedó en dev.",
+    )
+    assert event["delegated"] is True and event["notice_kind"] == "finished"
+    assert event["role_id"] == "encargado"
+    assert event["title"].startswith("Encargado · ")
+
+
+def test_delegated_event_by_origin_metadata_without_prefix(tmp_path):
+    event = _delegated_event(
+        tmp_path,
+        title="Login en azul",
+        content="PARA BRUNO: Quedó en dev.\nEJECUCIÓN: TERMINADA",
+        origin_role="tesorero",
+    )
+    assert event["delegated"] is True and event["role_id"] == "tesorero"
+    assert event["title"] == "Tesorero · Terminó lo de PATSA"
+
+
+def test_ordinary_chat_event_has_no_delegated_actions(tmp_path):
+    event = _delegated_event(tmp_path, title="Chat normal", content="hola")
+    assert "delegated" not in event and "role_id" not in event
+
+
+def test_old_execution_chats_get_clean_title_and_origin(tmp_path):
+    import sqlite3
+
+    from backend.app.infrastructure.persistence.sqlite_chat_repository import SqliteChatRepository
+
+    database = tmp_path / "old.sqlite"
+    SqliteChatRepository(database_path=str(database), projects_root=str(tmp_path))
+    with sqlite3.connect(database) as db:
+        # Base de antes del cambio: sin columna origin_role.
+        db.execute("ALTER TABLE sessions DROP COLUMN origin_role")
+        for sid, title in (
+            ("a", "Encargo · Ingeniera · Pedido de Bruno (por voz): subir la app…"),
+            ("b", "Encargo · cambiar el login"),
+            ("c", "Chat de Bruno"),
+        ):
+            db.execute(
+                "INSERT INTO sessions(id,title,workspace_path,workspace_name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                (sid, title, str(tmp_path), "p", "2026-12-20T00:00:00+00:00", "2026-12-20T00:00:00+00:00"),
+            )
+    repo = SqliteChatRepository(database_path=str(database), projects_root=str(tmp_path))
+    got = {s.id: (s.title, s.origin_role) for s in repo.list_sessions()}
+    assert got == {
+        "a": ("Subir la app…", "ingeniera"),
+        "b": ("Cambiar el login", "encargado"),
+        "c": ("Chat de Bruno", None),
+    }
+    cards = {c["id"]: c["origin_role"] for c in repo.list_session_cards(limit=10)}
+    assert cards == {"a": "ingeniera", "b": "encargado", "c": None}
+
+
+def test_delegated_event_names_the_pending_result_for_car_replies(tmp_path):
+    event = _delegated_event(
+        tmp_path,
+        title="Encargo · Ingeniera · Android Auto",
+        content="PARA BRUNO: Quedó en prueba interna.",
+        role="ingeniera",
+        notices=[
+            {"id": "old", "session_id": "child", "seen_at": "2026-12-20T10:00:00"},
+            {"id": "r2", "session_id": "child"},
+            {"id": "other", "session_id": "otro"},
+        ],
+    )
+    assert event["result_id"] == "r2"
+
+
+def test_reply_asked_from_the_car_comes_back_as_a_message_from_the_role(tmp_path):
+    event = _delegated_event(
+        tmp_path,
+        title="Voz · Ingeniera",
+        content="**Sí**, ya quedó en prueba interna. Te llega el enlace por correo.",
+        car_jobs=[{"job_id": "j1", "role_id": "ingeniera"}],
+    )
+    assert event["car_message"] is True
+    assert event["role_id"] == "ingeniera"
+    assert event["title"] == "Ingeniera"
+    assert event["body"] == "Sí, ya quedó en prueba interna. Te llega el enlace por correo."
+    assert "delegated" not in event
+
+
+def test_ordinary_reply_is_not_a_car_message(tmp_path):
+    event = _delegated_event(
+        tmp_path, title="Voz · Ingeniera", content="hola",
+        car_jobs=[{"job_id": "otro", "role_id": "ingeniera"}],
+    )
+    assert "car_message" not in event

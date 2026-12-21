@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Iterator, TypeVar
 
+from backend.app.domain.text_search import search_key, search_terms
 from backend.app.domain.entities.chat_message import (
     ChatMessageAuthorType,
     ChatMessage,
@@ -202,11 +203,12 @@ class SqliteChatRepository(ChatRepository):
         if workspace:
             conditions.append("s.workspace_path = ?")
             params.append(workspace)
-        if search:
+        terms = search_terms(search) if search else []
+        for term in terms:
             conditions.append(
-                "instr(casefold(s.title || ' ' || s.workspace_name), casefold(?)) > 0"
+                "instr(search_key(s.title || ' ' || s.workspace_name), ?) > 0"
             )
-            params.append(search)
+            params.append(term)
         fields = ", ".join("s." + key for key in CARD_FIELDS)
         cte = f"""WITH cards AS (
             SELECT {fields}, m.created_at AS last_message_at,
@@ -243,12 +245,9 @@ class SqliteChatRepository(ChatRepository):
             query += f" UNION ALL SELECT * FROM cards WHERE id IN ({placeholders}) AND id NOT IN (SELECT id FROM page)"
             params.extend(known_ids)
         with self._lock, self._connect() as connection:
-            if search:
+            if terms:
                 connection.create_function(
-                    "casefold",
-                    1,
-                    lambda value: (value or "").casefold(),
-                    deterministic=True,
+                    "search_key", 1, search_key, deterministic=True
                 )
             rows = connection.execute(query, params).fetchall()
         return [
@@ -844,6 +843,8 @@ class SqliteChatRepository(ChatRepository):
             "INTEGER NOT NULL DEFAULT 0",
         )
         self._ensure_column(connection, "agent_profiles", "configuration_json", "TEXT")
+        if self._ensure_column(connection, "sessions", "origin_role", "TEXT"):
+            self._backfill_execution_origins(connection)
         self._repair_legacy_turn_summary_checkpoints(connection)
         self._repair_duplicate_message_dedupe_keys(connection)
         connection.execute(
@@ -936,6 +937,7 @@ class SqliteChatRepository(ChatRepository):
             auto_max_turns=row["auto_max_turns"] or 0,
             auto_reviewer_prompt=row["auto_reviewer_prompt"],
             auto_turn_index=row["auto_turn_index"] or 0,
+            origin_role=(row["origin_role"] if "origin_role" in row.keys() else None) or None,
             archived_at=self._deserialize_optional_datetime(
                 row["archived_at"],
                 table="sessions",
@@ -1344,13 +1346,32 @@ class SqliteChatRepository(ChatRepository):
         table_name: str,
         column_name: str,
         definition: str,
-    ) -> None:
+    ) -> bool:
         existing_columns = self._table_columns(connection, table_name)
         if column_name in existing_columns:
-            return
+            return False
         connection.execute(
             f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}"
         )
+        return True
+
+    def _backfill_execution_origins(self, connection: sqlite3.Connection) -> None:
+        # Chats de ejecución viejos («Encargo · Ingeniera · Pedido de Bruno…»):
+        # el rol pasa al metadato y el título queda limpio.
+        from backend.app.domain.execution_origin import parse_legacy_execution_title
+
+        rows = connection.execute(
+            "SELECT id, title FROM sessions WHERE origin_role IS NULL AND title LIKE 'Encargo · %'"
+        ).fetchall()
+        for row in rows:
+            parsed = parse_legacy_execution_title(row["title"])
+            if parsed is None:
+                continue
+            title, role = parsed
+            connection.execute(
+                "UPDATE sessions SET title = ?, origin_role = ? WHERE id = ?",
+                (title, role, row["id"]),
+            )
 
     def _repair_duplicate_message_dedupe_keys(
         self,
@@ -1916,10 +1937,11 @@ class SqliteChatRepository(ChatRepository):
                 auto_max_turns,
                 auto_reviewer_prompt,
                 auto_turn_index,
+                origin_role,
                 archived_at,
                 created_at,
                 updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 title_is_placeholder = excluded.title_is_placeholder,
@@ -1940,6 +1962,7 @@ class SqliteChatRepository(ChatRepository):
                 auto_max_turns = excluded.auto_max_turns,
                 auto_reviewer_prompt = excluded.auto_reviewer_prompt,
                 auto_turn_index = excluded.auto_turn_index,
+                origin_role = excluded.origin_role,
                 archived_at = excluded.archived_at,
                 created_at = excluded.created_at,
                 updated_at = excluded.updated_at
@@ -1965,6 +1988,7 @@ class SqliteChatRepository(ChatRepository):
                 auto_max_turns,
                 auto_reviewer_prompt,
                 session.auto_turn_index,
+                session.origin_role,
                 self._serialize_datetime(session.archived_at),
                 self._serialize_datetime(session.created_at),
                 self._serialize_datetime(session.updated_at),

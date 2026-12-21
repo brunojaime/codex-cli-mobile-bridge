@@ -13,7 +13,9 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import logging
+import time as _voice_time
 from functools import lru_cache
 from pathlib import Path
 from threading import Thread
@@ -170,6 +172,16 @@ from backend.app.api.schemas import (
     SessionDetailResponse,
     SessionSummaryResponse,
     SpeechRequest,
+    VoiceRoleResponse,
+    VoiceTextTurnRequest,
+    VoiceDelegationMessageRequest,
+    VoiceDelegationReplyResponse,
+    VoiceDelegationRequest,
+    VoiceExecutionRequest,
+    VoiceResultOpenRequest,
+    VoiceSettingsRequest,
+    VoiceJobResponse,
+    VoiceTurnResponse,
     SddActivityResponse,
     SddBridgeCaptureIntakeRequest,
     SddBridgeCaptureIntakeResponse,
@@ -227,6 +239,7 @@ from backend.app.application.services.session_file_service import (
 from backend.app.application.services.project_factory_manifest_service import (
     ProjectFactoryManifestInput,
 )
+from backend.app.domain.workspace_visibility import selectable_workspaces
 from backend.app.domain.entities.project_scaffold import (
     AwsReadinessMode,
     CloudflareMode,
@@ -321,6 +334,21 @@ from backend.app.infrastructure.codex_tooling import (
 )
 from backend.app.infrastructure.mcp_apps import install_repo_mcp_app
 from backend.app.infrastructure.network.tailscale import detect_tailscale_info
+from backend.app.infrastructure.execution.quick_model import ClaudeQuickModel
+from backend.app.application.services.voice_delegation_service import (
+    DelegationService,
+    ROLE_NAMES as VOICE_DELEGATION_ROLES,
+)
+from backend.app.application.services.voice_stream_service import (
+    SAMPLE_RATE as VOICE_STREAM_SAMPLE_RATE,
+    VoiceStreamService,
+)
+from backend.app.application.services.voice_mode_service import (
+    VoiceModeService,
+)
+from backend.app.infrastructure.speech.edge_synthesizer import (
+    EdgeSpeechSynthesizer,
+)
 from backend.app.infrastructure.speech.base import (
     SpeechSynthesisError,
     SpeechSynthesisUnavailableError,
@@ -368,6 +396,10 @@ _FALLBACK_FEEDBACK_WORKFLOW_PRESETS = (
 _FEEDBACK_WORKSPACE_KEY_PATTERN = re.compile(r"[^a-z0-9]+")
 _BACKEND_FEATURES = {
     "message_outbox": True,
+    "voice_mode_v1": True,
+    "voice_delegation_v1": True,
+    "voice_executions_v1": True,
+    "voice_stream_v1": True,
     "video_preview_v1": True,
     "video_transcription_v1": True,
     "project_factory": True,
@@ -4362,9 +4394,17 @@ async def synthesize_speech(
     container: AppContainer = Depends(get_container),
 ) -> Response:
     try:
+        speech_kwargs: dict[str, str] = {}
+        if payload.voice:
+            speech_kwargs["voice"] = payload.voice
+        if payload.rate and isinstance(
+            container.speech_synthesizer, EdgeSpeechSynthesizer
+        ):
+            speech_kwargs["rate"] = payload.rate
         result = await run_in_threadpool(
-            container.speech_synthesizer.synthesize,
-            payload.text,
+            lambda: container.speech_synthesizer.synthesize(
+                payload.text, **speech_kwargs
+            )
         )
     except SpeechSynthesisUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -6379,8 +6419,11 @@ async def post_attachment_message(
 async def list_workspaces(
     service: MessageService = Depends(get_message_service),
     order: str = Query(default="name", pattern="^(name|last_execution)$"),
+    include_copies: bool = Query(default=False),
 ) -> list[WorkspaceResponse]:
-    workspaces = service.list_workspaces()
+    workspaces = selectable_workspaces(
+        service.list_workspaces(), include_copies=include_copies
+    )
     if order == "last_execution":
         ordered = workspaces_by_execution(workspaces, service.list_sessions(), service.list_summary_jobs())
         return [WorkspaceResponse(name=w.name, path=w.path, last_execution_at=stamp)
@@ -8038,3 +8081,505 @@ async def _validate_codex_options(
 
 from backend.app.api.message_outbox_routes import build_message_outbox_router
 router.include_router(build_message_outbox_router(get_container, _validate_codex_options))
+
+
+_VOICE_MODE_SERVICES: dict[int, VoiceModeService] = {}
+_VOICE_MODE_DEFAULT_PROJECTS = {
+    "encargado": "nienfos-platform",
+    "vendedora": "nienfos-platform",
+    "tesorero": "nienfos-gestion",
+    "ingeniera": "nienfos-platform",
+}
+
+
+def _voice_mode_role_workspaces(settings) -> dict[str, str]:
+    """Explicit settings win; otherwise use the Nienfos repos when present."""
+    if settings.voice_mode_role_workspaces:
+        return dict(settings.voice_mode_role_workspaces)
+    projects_root = Path(settings.projects_root).expanduser()
+    resolved: dict[str, str] = {}
+    for role_id, project in _VOICE_MODE_DEFAULT_PROJECTS.items():
+        candidate = projects_root / project
+        if candidate.is_dir():
+            resolved[role_id] = str(candidate)
+    return resolved
+
+
+def _voice_mode_service(container: AppContainer) -> VoiceModeService:
+    if not container.settings.voice_mode_enabled:
+        raise HTTPException(status_code=404, detail="Voice mode is disabled.")
+    service = _VOICE_MODE_SERVICES.get(id(container))
+    if service is None:
+        settings = container.settings
+        role_workspaces = _voice_mode_role_workspaces(settings)
+        summary_model = _voice_summary_model(settings)
+        delegation = None
+        if settings.voice_mode_delegation_enabled:
+            delegation = DelegationService(
+                message_service=container.message_service,
+                state_path=settings.voice_mode_delegation_state_path,
+                project_aliases=settings.voice_mode_project_aliases,
+                platform_workspace=role_workspaces.get("ingeniera"),
+                quick_model=summary_model,
+            )
+        service = VoiceModeService(
+            message_service=container.message_service,
+            transcribe=container.audio_transcriber.transcribe,
+            state_path=settings.voice_mode_state_path,
+            role_workspaces=role_workspaces,
+            language=settings.voice_mode_language,
+            summary_model=summary_model,
+            idle_rotation=timedelta(
+                minutes=settings.voice_mode_idle_rotation_minutes
+            ),
+            delegation=delegation,
+            bridge_url=f"http://127.0.0.1:{settings.api_port}",
+        )
+        _VOICE_MODE_SERVICES[id(container)] = service
+        _start_voice_rotation_loop(service)
+        if delegation is not None:
+            _start_voice_delegation_loop(service, delegation)
+    return service
+
+
+def _voice_summary_model(settings):
+    model = (settings.voice_mode_summary_model or "").strip()
+    if not model:
+        return None
+    return ClaudeQuickModel(command=settings.claude_command, model=model).complete
+
+
+def _start_voice_rotation_loop(service: VoiceModeService) -> None:
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(600)
+            try:
+                service.rotate_idle_sessions()
+            except Exception:
+                logging.getLogger(__name__).exception("voice session rotation failed")
+
+    Thread(target=loop, name="voice-rotation", daemon=True).start()
+
+
+def _start_voice_delegation_loop(
+    service: VoiceModeService, delegation: DelegationService
+) -> None:
+    """Pins: watch every running execution chat, even with the app closed.
+
+    Also compacts a role's session in the background once it launched an
+    execution (the detail now lives in the execution chat).
+    """
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(5)
+            try:
+                delegation.refresh()
+            except Exception:
+                logging.getLogger(__name__).exception("voice execution refresh failed")
+            try:
+                service.compact_pending_sessions()
+            except Exception:
+                logging.getLogger(__name__).exception("voice session compaction failed")
+
+    Thread(target=loop, name="voice-delegations", daemon=True).start()
+
+
+def _voice_delegation(container: AppContainer) -> DelegationService:
+    delegation = _voice_mode_service(container).delegation
+    if delegation is None:
+        raise HTTPException(status_code=404, detail="Delegation is disabled.")
+    return delegation
+
+
+def _voice_turn_response(turn) -> VoiceTurnResponse:
+    return VoiceTurnResponse(
+        role_id=turn.role.id,
+        role_name=turn.role.name,
+        role_source=turn.role_source,
+        voice=turn.role.voice,
+        color_hex=turn.role.color_hex,
+        transcript=turn.transcript,
+        message=turn.message,
+        session_id=turn.session_id,
+        job_id=turn.job_id,
+        delegation_action=turn.delegation_action,
+        delegation_id=turn.delegation_id,
+    )
+
+
+@router.get("/voice/roles", response_model=list[VoiceRoleResponse])
+async def list_voice_roles(
+    container: AppContainer = Depends(get_container),
+) -> list[VoiceRoleResponse]:
+    service = _voice_mode_service(container)
+    roles = await run_in_threadpool(service.roles)
+    return [VoiceRoleResponse(**role) for role in roles]
+
+
+@router.post("/voice/turn", response_model=VoiceTurnResponse, status_code=202)
+async def post_voice_turn(
+    audio: UploadFile = File(...),
+    role_id: str | None = Form(default=None),
+    output: str | None = Form(default=None),
+    container: AppContainer = Depends(get_container),
+) -> VoiceTurnResponse:
+    service = _voice_mode_service(container)
+    temp_path = await _store_uploaded_audio(
+        audio,
+        max_bytes=container.settings.audio_max_upload_bytes,
+    )
+    try:
+        turn = await run_in_threadpool(
+            service.submit_audio,
+            str(temp_path),
+            filename=audio.filename or temp_path.name,
+            content_type=audio.content_type,
+            forced_role_id=role_id,
+            output=output,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AudioTranscriptionUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AudioTranscriptionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        temp_path.unlink(missing_ok=True)
+        await audio.close()
+    return _voice_turn_response(turn)
+
+
+_VOICE_STREAMS: dict[int, VoiceStreamService] = {}
+
+
+def _voice_stream_service(container: AppContainer) -> VoiceStreamService:
+    _voice_mode_service(container)  # 404 when voice mode is disabled
+    service = _VOICE_STREAMS.get(id(container))
+    if service is None:
+        service = VoiceStreamService(
+            transcribe=container.audio_transcriber.transcribe,
+            language=container.settings.voice_mode_language,
+        )
+        _VOICE_STREAMS[id(container)] = service
+    return service
+
+
+async def _voice_stream_body(request: Request, container: AppContainer) -> bytes:
+    body = await request.body()
+    if len(body) > container.settings.audio_max_upload_bytes:
+        raise HTTPException(status_code=413, detail="Audio chunk too large.")
+    return body
+
+
+@router.post("/voice/stream", status_code=201)
+async def open_voice_stream(
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    """Start streaming one utterance as raw PCM16 mono 16 kHz."""
+    service = _voice_stream_service(container)
+    return {"stream_id": service.open(), "sample_rate": VOICE_STREAM_SAMPLE_RATE}
+
+
+@router.post("/voice/stream/{stream_id}/audio")
+async def append_voice_stream(
+    stream_id: str,
+    request: Request,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    service = _voice_stream_service(container)
+    body = await _voice_stream_body(request, container)
+    try:
+        return service.append(stream_id, body)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Voice stream not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post(
+    "/voice/stream/{stream_id}/finish",
+    response_model=VoiceTurnResponse,
+    status_code=202,
+)
+async def finish_voice_stream(
+    stream_id: str,
+    request: Request,
+    role_id: str | None = None,
+    output: str | None = None,
+    container: AppContainer = Depends(get_container),
+) -> VoiceTurnResponse:
+    voice = _voice_mode_service(container)
+    service = _voice_stream_service(container)
+    body = await _voice_stream_body(request, container)
+    try:
+        transcript = await run_in_threadpool(service.finish, stream_id, body)
+        turn = await run_in_threadpool(
+            voice.submit_text, transcript, forced_role_id=role_id, output=output
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Voice stream not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AudioTranscriptionUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AudioTranscriptionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _voice_turn_response(turn)
+
+
+@router.delete("/voice/stream/{stream_id}", status_code=204)
+async def cancel_voice_stream(
+    stream_id: str,
+    container: AppContainer = Depends(get_container),
+) -> Response:
+    _voice_stream_service(container).cancel(stream_id)
+    return Response(status_code=204)
+
+
+@router.get("/voice/jobs/{job_id}", response_model=VoiceJobResponse)
+async def get_voice_job(
+    job_id: str,
+    container: AppContainer = Depends(get_container),
+) -> VoiceJobResponse:
+    service = _voice_mode_service(container)
+    view = await run_in_threadpool(service.job_view, job_id)
+    if view is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return VoiceJobResponse(**view)
+
+
+@router.post("/voice/turn/text", response_model=VoiceTurnResponse, status_code=202)
+async def post_voice_turn_text(
+    payload: VoiceTextTurnRequest,
+    container: AppContainer = Depends(get_container),
+) -> VoiceTurnResponse:
+    service = _voice_mode_service(container)
+    try:
+        turn = await run_in_threadpool(
+            service.submit_text,
+            payload.text,
+            forced_role_id=payload.role_id,
+            output=payload.output,
+            origin=payload.origin,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _voice_turn_response(turn)
+
+
+@router.get("/voice/board")
+async def get_voice_board(
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    delegation = _voice_delegation(container)
+    items = await run_in_threadpool(delegation.board)
+    return {"items": items}
+
+
+@router.get("/voice/notices/next")
+async def get_next_voice_notice(
+    role: str | None = None,
+    container: AppContainer = Depends(get_container),
+):
+    """Next execution result to announce, worded for the notice mode.
+
+    Optional [role]: only results of executions launched by that role.
+    """
+    delegation = _voice_delegation(container)
+    role = role if role in VOICE_DELEGATION_ROLES else None
+    notice = await run_in_threadpool(lambda: delegation.next_notice(role_id=role))
+    if notice is None:
+        return Response(status_code=204)
+    return notice
+
+
+@router.post("/voice/notices/{notice_id}/ack")
+async def ack_voice_notice(
+    notice_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    delegation = _voice_delegation(container)
+    acked = await run_in_threadpool(delegation.ack_notice, notice_id)
+    return {"acknowledged": acked}
+
+
+@router.get("/voice/settings")
+async def get_voice_settings(
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    delegation = _voice_delegation(container)
+    mode = await run_in_threadpool(delegation.notice_mode)
+    return {"notice_mode": mode}
+
+
+@router.put("/voice/settings")
+async def put_voice_settings(
+    payload: VoiceSettingsRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    delegation = _voice_delegation(container)
+    try:
+        mode = await run_in_threadpool(delegation.set_notice_mode, payload.notice_mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"notice_mode": mode}
+
+
+@router.get("/voice/results")
+async def list_voice_results(
+    all: bool = False,
+    role: str | None = None,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    """Execution results: unseen first (the «pendientes» list).
+
+    Optional [role]: only that role's results. `pending_by_role` always counts
+    the unseen results of every role.
+    """
+    delegation = _voice_delegation(container)
+    if role is not None and role not in VOICE_DELEGATION_ROLES:
+        raise HTTPException(status_code=422, detail="Rol desconocido.")
+    items = await run_in_threadpool(
+        lambda: delegation.results(include_seen=all, role_id=role)
+    )
+    by_role = await run_in_threadpool(delegation.pending_by_role)
+    mode = await run_in_threadpool(delegation.notice_mode)
+    return {
+        "notice_mode": mode,
+        "role": role,
+        "pending": sum(1 for item in items if not item["seen_at"]),
+        "pending_by_role": by_role,
+        "items": items,
+    }
+
+
+@router.post(
+    "/voice/results/{result_id}/open",
+    response_model=VoiceTurnResponse,
+    status_code=202,
+)
+async def open_voice_result(
+    result_id: str,
+    payload: VoiceResultOpenRequest | None = None,
+    container: AppContainer = Depends(get_container),
+) -> VoiceTurnResponse:
+    """The role that launched the execution looks at its result with Bruno."""
+    service = _voice_mode_service(container)
+    payload = payload or VoiceResultOpenRequest()
+    try:
+        turn = await run_in_threadpool(
+            lambda: service.open_result(
+                result_id,
+                text=payload.text,
+                via=payload.via or "manual",
+                output=payload.output,
+                origin=payload.origin,
+            )
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Result not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _voice_turn_response(turn)
+
+
+@router.post("/voice/results/{result_id}/seen")
+async def mark_voice_result_seen(
+    result_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    """Archive a result without discussing it."""
+    delegation = _voice_delegation(container)
+    result = await run_in_threadpool(delegation.mark_result_seen, result_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Result not found.")
+    return result
+
+
+def _execution_errors(exc: Exception) -> HTTPException:
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=409, detail=str(exc))
+    return HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/voice/executions")
+async def post_voice_execution(
+    payload: VoiceExecutionRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    """A role launches an execution, only after Bruno's explicit order."""
+    service = _voice_mode_service(container)
+    _voice_delegation(container)
+    role = payload.role if payload.role in VOICE_DELEGATION_ROLES else None
+    try:
+        return await run_in_threadpool(
+            lambda: service.launch_execution(
+                role_id=role, project=payload.project, brief=payload.brief
+            )
+        )
+    except (PermissionError, ValueError) as exc:
+        raise _execution_errors(exc) from exc
+
+
+@router.post("/voice/executions/{execution_id}/message")
+async def post_voice_execution_message(
+    execution_id: str,
+    payload: VoiceDelegationMessageRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    service = _voice_mode_service(container)
+    _voice_delegation(container)
+    role = payload.role if payload.role in VOICE_DELEGATION_ROLES else None
+    try:
+        return await run_in_threadpool(
+            lambda: service.message_execution(execution_id, payload.text, role_id=role)
+        )
+    except (PermissionError, ValueError) as exc:
+        raise _execution_errors(exc) from exc
+
+
+@router.post("/voice/delegations", response_model=VoiceDelegationReplyResponse)
+async def post_voice_delegation(
+    payload: VoiceDelegationRequest,
+    container: AppContainer = Depends(get_container),
+) -> VoiceDelegationReplyResponse:
+    """Old name of POST /voice/executions (same explicit-order rule)."""
+    service = _voice_mode_service(container)
+    _voice_delegation(container)
+    role = payload.role if payload.role in VOICE_DELEGATION_ROLES else None
+    try:
+        out = await run_in_threadpool(
+            lambda: service.launch_execution(
+                role_id=role, project=payload.project, brief=payload.request
+            )
+        )
+    except (PermissionError, ValueError) as exc:
+        raise _execution_errors(exc) from exc
+    return VoiceDelegationReplyResponse(
+        action=out["action"], speech=out["speech"],
+        session_id=out["session_id"], delegation_id=out["delegation_id"],
+    )
+
+
+@router.post(
+    "/voice/delegations/{delegation_id}/message",
+    response_model=VoiceDelegationReplyResponse,
+)
+async def post_voice_delegation_message(
+    delegation_id: str,
+    payload: VoiceDelegationMessageRequest,
+    container: AppContainer = Depends(get_container),
+) -> VoiceDelegationReplyResponse:
+    service = _voice_mode_service(container)
+    _voice_delegation(container)
+    try:
+        out = await run_in_threadpool(
+            lambda: service.message_execution(delegation_id, payload.text, role_id=payload.role)
+        )
+    except (PermissionError, ValueError) as exc:
+        raise _execution_errors(exc) from exc
+    return VoiceDelegationReplyResponse(
+        action=out["action"], speech=out["speech"],
+        session_id=out["session_id"], delegation_id=out["delegation_id"],
+    )

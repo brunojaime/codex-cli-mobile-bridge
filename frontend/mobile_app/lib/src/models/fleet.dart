@@ -1,5 +1,7 @@
 // Flota de equipos (Mac, Lenovo, Batata): dónde corre cada chat y preguntas pendientes.
 
+import '../utils/text_search.dart';
+
 /// Clave de proyecto común a todos los equipos: el nombre de la carpeta.
 /// Las rutas cambian entre equipos (`/home/x/Documents/Projects/p`,
 /// `/home/batata/Projects/p`, `/Users/x/Projects/p`) pero la carpeta no.
@@ -76,6 +78,7 @@ class FleetSession {
     required this.running,
     this.workspacePath,
     this.updatedAt,
+    this.lastMessageAt,
     this.lastMessagePreview,
     this.placementReason,
   });
@@ -88,7 +91,13 @@ class FleetSession {
   final String workspaceName;
   final bool running;
   final DateTime? updatedAt;
+  final DateTime? lastMessageAt;
   final String? lastMessagePreview;
+
+  /// Último movimiento del chat (último mensaje escrito; si no hay, la
+  /// última actualización). Se usa para intercalar chats de varios equipos.
+  DateTime get latestActivityAt =>
+      lastMessageAt ?? updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
   final String? placementReason;
   final String? workspacePath;
 
@@ -97,11 +106,8 @@ class FleetSession {
       (workspacePath ?? '').trim().isNotEmpty ? workspacePath! : workspaceName);
 
   bool matches(String query) {
-    final q = query.trim().toLowerCase();
-    if (q.isEmpty) return true;
-    return '$title ${lastMessagePreview ?? ''} $workspaceName $hostLabel'
-        .toLowerCase()
-        .contains(q);
+    return matchesSearch(
+        query, '$title ${lastMessagePreview ?? ''} $workspaceName $hostLabel');
   }
 
   factory FleetSession.fromJson(Map<String, dynamic> json) {
@@ -116,6 +122,7 @@ class FleetSession {
       workspacePath: json['workspace_path'] as String?,
       running: json['running'] == true,
       updatedAt: DateTime.tryParse('${json['updated_at'] ?? ''}'),
+      lastMessageAt: DateTime.tryParse('${json['last_message_at'] ?? ''}'),
       lastMessagePreview: json['last_message_preview'] as String?,
       placementReason: placement?['reason'] as String?,
     );
@@ -218,7 +225,7 @@ class FleetOverview {
       out.putIfAbsent(s.projectKey, () => <FleetSession>[]).add(s);
     }
     for (final list in out.values) {
-      list.sort((a, b) => (b.updatedAt ?? DateTime(0)).compareTo(a.updatedAt ?? DateTime(0)));
+      list.sort((a, b) => b.latestActivityAt.compareTo(a.latestActivityAt));
     }
     return out;
   }

@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -15,6 +16,26 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        CarCallActivity.publishShortcuts(this)
+
+        // Android Auto: the conversation with a role as a phone call.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "codex_mobile_frontend/car_call",
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startCall" -> {
+                    CarBridge.startCall(
+                        this,
+                        call.argument<String>("role_id"),
+                        call.argument<String>("role_label"),
+                    )
+                    result.success(true)
+                }
+                "activeCallRole" -> result.success(CarCallService.activeRoleId)
+                else -> result.notImplemented()
+            }
+        }
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -29,8 +50,29 @@ class MainActivity : FlutterActivity() {
                     releaseRecordingFocus()
                     result.success(null)
                 }
+                "setKeepScreenOn" -> {
+                    if (call.arguments == true) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    result.success(null)
+                }
+                "bluetoothAudioConnected" -> {
+                    result.success(bluetoothAudioConnected())
+                }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    /** A Bluetooth audio output (car or headset) is connected right now. */
+    private fun bluetoothAudioConnected(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
         }
     }
 

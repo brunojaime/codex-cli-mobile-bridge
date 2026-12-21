@@ -16,6 +16,26 @@ import threading
 import time
 from uuid import uuid4
 
+from backend.app.application.services.voice_decision_options import strip_options
+from backend.app.application.services.voice_delegation_service import (
+    DEFAULT_ROLE,
+    ROLE_LABELS,
+    delegated_push_text,
+    delegation_meta_for_session,
+    result_id_for_session,
+    spoken_excerpt,
+)
+from backend.app.application.services.voice_mode_service import car_job_role
+
+# Android Auto reads car messages aloud: a little longer than a phone preview.
+CAR_MESSAGE_LIMIT = 700
+
+NOTICE_KINDS = {
+    "Necesita atención": "failed",
+    "Necesita tu decisión": "decision",
+    "Trabajo finalizado": "finished",
+}
+
 
 class PushError(Exception):
     def __init__(self, message: str, status: int = 503):
@@ -279,7 +299,14 @@ class PushNotificationService:
                     "body": "Este teléfono ya puede recibir avisos de tus proyectos.",
                 }
             row = db.execute(
-                "SELECT m.*,s.title,s.workspace_name,s.workspace_path FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.id=? AND s.archived_at IS NULL",
+                "SELECT m.*,s.title,s.workspace_name,s.workspace_path,"
+                # Bridges con la base todavía sin migrar no tienen origin_role.
+                + (
+                    "s.origin_role"
+                    if any(c[1] == "origin_role" for c in db.execute("PRAGMA table_info(sessions)"))
+                    else "NULL AS origin_role"
+                )
+                + " FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.id=? AND s.archived_at IS NULL",
                 (event["message_id"],),
             ).fetchone()
             if not row:
@@ -296,7 +323,7 @@ class PushNotificationService:
             if read:
                 raise PushError("Este aviso ya fue leído.", 410)
             preview = re.sub(
-                r"\s+", " ", re.sub(r"[`#*>]", "", row["content"] or "")
+                r"\s+", " ", re.sub(r"[`#*>]", "", strip_options(row["content"]) or "")
             ).strip()
             if len(preview) > 160:
                 preview = preview[:157] + "..."
@@ -305,16 +332,71 @@ class PushNotificationService:
                 if row["status"] == "failed"
                 else "Trabajo finalizado"
             )
+            title = row["workspace_name"]
+            body = f"{row['title']} · {status}\n{preview or 'Tocá para leer la respuesta.'}"
+            delegated = delegated_push_text(
+                row["title"],
+                row["workspace_name"],
+                row["content"],
+                row["status"],
+                row["origin_role"],
+            )
+            extra = {}
+            if delegated is not None:
+                title, body, status = delegated
+                # The app adds «Escuchar» / «Leer» and says it with this role's voice.
+                meta = delegation_meta_for_session(
+                    getattr(self.settings, "voice_mode_delegation_state_path", None),
+                    row["session_id"],
+                ) or {}
+                role_id = meta.get("role_id") or row["origin_role"] or DEFAULT_ROLE
+                label = ROLE_LABELS.get(role_id)
+                if label:
+                    # De qué rol viene el resultado: «Ingeniera · Terminó lo de PATSA».
+                    title = f"{label} · {title}"
+                extra = {
+                    "delegated": True,
+                    "notice_kind": NOTICE_KINDS.get(status, "finished"),
+                    "role_id": role_id,
+                    "role_label": label or "",
+                }
+                result_id = result_id_for_session(
+                    getattr(self.settings, "voice_mode_delegation_state_path", None),
+                    row["session_id"],
+                )
+                if result_id:
+                    extra["result_id"] = result_id
+            else:
+                car_role = car_job_role(
+                    getattr(self.settings, "voice_mode_state_path", None),
+                    row["job_id"],
+                )
+                if car_role:
+                    # Bruno answered from the car: the role's reply goes back as a
+                    # message that Android Auto reads aloud.
+                    label = ROLE_LABELS.get(car_role) or car_role.capitalize()
+                    title = label
+                    body = (
+                        spoken_excerpt(row["content"] or "", CAR_MESSAGE_LIMIT)
+                        or "Quedó listo."
+                    )
+                    status = "Respuesta"
+                    extra = {
+                        "car_message": True,
+                        "role_id": car_role,
+                        "role_label": label,
+                    }
             return {
                 "event_id": event_id,
                 "test": False,
-                "title": row["workspace_name"],
-                "body": f"{row['title']} · {status}\n{preview or 'Tocá para leer la respuesta.'}",
+                "title": title,
+                "body": body,
                 "summary": status,
                 "session_id": row["session_id"],
                 "workspace_path": row["workspace_path"],
                 "message_id": row["id"],
                 "job_id": row["job_id"] or row["id"],
+                **extra,
             }
 
     def receipt(self, device, event_id):

@@ -21,4 +21,20 @@ class AndroidAudioFocusController {
     }
     await _channel.invokeMethod<void>('releaseRecordingFocus');
   }
+
+  /// Keeps the screen awake while the voice mode is open.
+  static Future<void> setKeepScreenOn(bool enabled) async {
+    if (!_isAndroidMobile) {
+      return;
+    }
+    await _channel.invokeMethod<void>('setKeepScreenOn', enabled);
+  }
+
+  /// A Bluetooth audio output (the car, a headset) is connected.
+  static Future<bool> bluetoothAudioConnected() async {
+    if (!_isAndroidMobile) {
+      return false;
+    }
+    return await _channel.invokeMethod<bool>('bluetoothAudioConnected') ?? false;
+  }
 }
