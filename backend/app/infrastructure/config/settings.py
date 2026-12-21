@@ -136,6 +136,9 @@ class Settings(BaseSettings):
     # Vacío lo desactiva. El acuse de recibo ya no usa modelo: es local.
     voice_mode_summary_model: str | None = "claude-sonnet-5-5"
     voice_mode_idle_rotation_minutes: int = Field(default=120, ge=5)
+    # Turnos hablados: sin voz humana (Silero) o con frases que Whisper inventa
+    # con ruido («Gracias.») no se mandan al rol. VOICE_MODE_SPEECH_GUARD=false lo apaga.
+    voice_mode_speech_guard: bool = True
     # El Encargado delega en chats por proyecto (tablero en .data).
     voice_mode_delegation_enabled: bool = True
     voice_mode_delegation_state_path: str = str(

@@ -39,6 +39,10 @@ SUMMARY_TIMEOUT_SECONDS = 45.0
 
 QuickModel = Callable[[str, str, float], str | None]
 
+from backend.app.application.services.voice_speech_guard import (  # noqa: E402
+    check_speech,
+    check_transcript,
+)
 from backend.app.application.services.voice_decision_options import (  # noqa: E402
     extract_options,
     strip_options,
@@ -357,9 +361,12 @@ class VoiceModeService:
         idle_rotation: timedelta = IDLE_ROTATION,
         delegation=None,
         bridge_url: str | None = None,
+        speech_detector: Callable[[Path], bool | None] | None = None,
     ) -> None:
         self._message_service = message_service
         self._transcribe = transcribe
+        # Silero sobre el audio subido: sin voz humana no hay turno.
+        self._speech_detector = speech_detector
         self._state_path = Path(state_path)
         self._role_workspaces = dict(role_workspaces or {})
         self._language = language
@@ -960,12 +967,15 @@ class VoiceModeService:
         forced_role_id: str | None = None,
         output: str | None = None,
     ) -> VoiceTurn:
+        check_speech(self._speech_detector, Path(audio_path))
         transcript = self._transcribe(
             Path(audio_path),
             filename=filename,
             content_type=content_type,
             language=self._language,
         ).strip()
+        # «Gracias.» y compañía inventados por Whisper con ruido: no van al rol.
+        check_transcript(transcript)
         return self.submit_text(
             transcript, forced_role_id=forced_role_id, output=output
         )

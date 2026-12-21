@@ -338,6 +338,10 @@ from backend.app.application.services.voice_delegation_service import (
     DelegationService,
     ROLE_NAMES as VOICE_DELEGATION_ROLES,
 )
+from backend.app.application.services.voice_speech_guard import (
+    audio_file_has_speech,
+    pcm_has_speech,
+)
 from backend.app.application.services.voice_stream_service import (
     SAMPLE_RATE as VOICE_STREAM_SAMPLE_RATE,
     VoiceStreamService,
@@ -8130,6 +8134,9 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
             ),
             delegation=delegation,
             bridge_url=f"http://127.0.0.1:{settings.api_port}",
+            speech_detector=(
+                audio_file_has_speech if settings.voice_mode_speech_guard else None
+            ),
         )
         _VOICE_MODE_SERVICES[id(container)] = service
         _start_voice_rotation_loop(service)
@@ -8256,6 +8263,9 @@ def _voice_stream_service(container: AppContainer) -> VoiceStreamService:
         service = VoiceStreamService(
             transcribe=container.audio_transcriber.transcribe,
             language=container.settings.voice_mode_language,
+            speech_detector=(
+                pcm_has_speech if container.settings.voice_mode_speech_guard else None
+            ),
         )
         _VOICE_STREAMS[id(container)] = service
     return service
