@@ -64,6 +64,9 @@ class VoiceTurnException implements Exception {
   final int statusCode;
   final String body;
 
+  /// The Bridge heard only silence or noise and sent nothing to the role.
+  bool get nothingHeard => statusCode == 422 && body.contains('no_speech');
+
   @override
   String toString() => 'VoiceTurnException($statusCode): $body';
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:codex_mobile_frontend/src/models/voice_mode.dart';
@@ -7,6 +8,7 @@ import 'package:codex_mobile_frontend/src/services/car_call.dart';
 import 'package:codex_mobile_frontend/src/services/delegated_notice_preference.dart';
 import 'package:codex_mobile_frontend/src/services/voice_mode_adapters.dart'
     show pcm16LevelDb, receivedChimeWav, wavFromPcm16;
+import 'package:codex_mobile_frontend/src/services/voice_activity.dart';
 import 'package:codex_mobile_frontend/src/services/voice_mode_controller.dart';
 import 'package:cross_file/cross_file.dart';
 import 'package:flutter/material.dart';
@@ -182,6 +184,9 @@ class FakeMic implements VoiceMicrophone {
   @override
   Future<void> dispose() async {}
 
+  @override
+  VoiceActivityTracker? get activity => null;
+
   bool live = false;
   int pcmPending = 0;
   final List<Duration?> takes = <Duration?>[];
@@ -264,6 +269,7 @@ VoiceModeController _controller(FakeBackend b, FakeMic m, VoiceSpeaker s,
 }
 
 void main() {
+  voiceDetectorTests();
   test('splits replies so the first sentence plays alone', () {
     expect(
       splitIntoSpeechChunks('Listo. Publiqué Peloteo. Falta que lo pruebes.'),
@@ -951,6 +957,42 @@ void main() {
       expect(mic.cancels + mic.stops, greaterThanOrEqualTo(0));
     });
 
+    test('«Enviar» from the phone screen or the car sends what was said', () async {
+      final backend = FakeBackend();
+      final mic = ActivityMic(tail: (true, -12)); // Bruno still talking
+      final session = CarCallSession(
+        channel: channel,
+        controllerFactory: (bridge, role) => VoiceModeController(
+          backend: backend,
+          microphone: mic,
+          speaker: FakeSpeaker(),
+          initialRoleId: role,
+          bargeIn: true,
+          vad: const VoiceVadSettings(
+              tick: Duration(milliseconds: 10),
+              minSpeech: Duration(milliseconds: 60),
+              idleRestart: Duration(seconds: 30)),
+          pollInterval: const Duration(milliseconds: 20),
+          longTaskAfter: const Duration(minutes: 5),
+        ),
+      );
+      await session.run();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(backend.turns, 0);
+      await fromNative('send');
+      expect(backend.turns, 1);
+      final states = toNative.where((c) => c.method == 'state').map((c) => c.arguments as Map);
+      expect(states.last['role'], 'Tesorero');
+      expect(states.last['heard'], 'Tesorero, cuánto nos deben');
+      expect(states.any((s) => s['status'] == 'Te escucho'), isTrue);
+
+      await fromNative('toggleMute');
+      expect(session.controller!.muted, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(toNative.where((c) => c.method == 'state').last.arguments['muted'], isTrue);
+      await fromNative('hangup');
+    });
+
     test('without a Bridge the call ends saying why', () async {
       args = {'role_id': 'tesorero'};
       final session = CarCallSession(
@@ -999,9 +1041,19 @@ void main() {
     expect(find.byKey(const ValueKey('voice-role-tesorero')), findsOneWidget);
     expect(find.byKey(const ValueKey('voice-mode-mute')), findsOneWidget);
     expect(find.text('Te escucho'), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-mode-send')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('voice-mode-mute')));
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.textContaining('Micrófono apagado'), findsOneWidget);
+    expect(find.byKey(const ValueKey('voice-mode-send')), findsNothing);
+    // Big «Enviar» while the mic is on: what was recorded goes now (the
+    // Bridge drops it if it was only noise).
+    await tester.tap(find.byKey(const ValueKey('voice-mode-mute')));
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(find.text('Enviar'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('voice-mode-send')));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(backend.turns, 1);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 50));
   });
@@ -1224,5 +1276,162 @@ void main() {
     expect(backend.turns, 0);
     expect(controller.phase, VoicePhase.paused);
     controller.dispose();
+  });
+}
+
+/// Model output per 10 ms frame, as the on-device detector would say it.
+class ScriptedClassifier implements SpeechClassifier {
+  final List<bool> script = <bool>[];
+  @override
+  int get frameSamples => 160;
+  @override
+  bool get neural => true;
+  @override
+  bool isSpeech(Float32List frame) => script.isEmpty ? false : script.removeAt(0);
+  @override
+  void reset() {}
+  @override
+  void dispose() {}
+}
+
+/// Microphone with the voice detector: each tick hears one 10 ms frame of
+/// (is it voice?, level in dBFS); when the script ends it hears [tail].
+class ActivityMic extends FakeMic {
+  ActivityMic({this.tail = (false, -20.0)});
+  final (bool, double) tail;
+  final List<(bool, double)> frames = <(bool, double)>[];
+  final ScriptedClassifier model = ScriptedClassifier();
+  late final VoiceActivityTracker tracker = VoiceActivityTracker(classifier: model);
+
+  void add(int count, bool voice, double db) {
+    for (var i = 0; i < count; i++) {
+      frames.add((voice, db));
+    }
+  }
+
+  @override
+  Future<void> start({bool overPlayback = false}) async {
+    tracker.reset();
+    await super.start(overPlayback: overPlayback);
+  }
+
+  @override
+  VoiceActivityTracker? get activity {
+    final (voice, db) = frames.isEmpty ? tail : frames.removeAt(0);
+    model.script.add(voice);
+    final amp = (32767 * math.pow(10, db / 20)).round();
+    final pcm = ByteData(320);
+    for (var i = 0; i < 160; i++) {
+      pcm.setInt16(i * 2, i.isEven ? amp : -amp, Endian.little);
+    }
+    pcmPending += 320;
+    tracker.addPcm16(pcm.buffer.asUint8List());
+    return tracker;
+  }
+}
+
+class NothingHeardBackend extends FakeBackend {
+  int refused = 0;
+  @override
+  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId, String? output}) async {
+    refused++;
+    throw const VoiceNothingHeard();
+  }
+}
+
+VoiceModeController _vadController(FakeBackend b, FakeMic m, VoiceSpeaker s,
+        {bool bargeIn = false}) =>
+    VoiceModeController(
+      backend: b,
+      microphone: m,
+      speaker: s,
+      bargeIn: bargeIn,
+      streamEvery: const Duration(milliseconds: 20),
+      vad: const VoiceVadSettings(
+        tick: Duration(milliseconds: 10),
+        minSpeech: Duration(milliseconds: 60),
+        voiceEndSilence: Duration(milliseconds: 120),
+        idleRestart: Duration(seconds: 30),
+        bargeMinSpeech: Duration(milliseconds: 60),
+      ),
+      pollInterval: const Duration(milliseconds: 20),
+      longTaskAfter: const Duration(minutes: 5),
+    );
+
+void voiceDetectorTests() {
+  group('with the voice detector', () {
+    test('loud engine noise alone never sends a turn', () async {
+      final backend = FakeBackend();
+      final mic = ActivityMic(tail: (false, -12)); // louder than the old -38 dB
+      final c = _vadController(backend, mic, FakeSpeaker());
+      await c.start();
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(backend.turns, 0);
+      expect(c.phase, VoicePhase.listening);
+      c.dispose();
+    });
+
+    test('sends when the voice stops although the engine keeps going', () async {
+      final backend = FakeBackend();
+      final mic = ActivityMic(tail: (false, -20))
+        ..add(20, false, -20)
+        ..add(30, true, -12);
+      final c = _vadController(backend, mic, FakeSpeaker());
+      await c.start();
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+      expect(backend.turns, 1);
+      expect(mic.stops, 1);
+      c.dispose();
+    });
+
+    test('«Enviar» sends what was said without waiting for the pause', () async {
+      final backend = FakeBackend();
+      final mic = ActivityMic(tail: (true, -12)); // still talking
+      final c = _vadController(backend, mic, FakeSpeaker());
+      await c.start();
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(backend.turns, 0);
+      await c.sendNow();
+      expect(backend.turns, 1);
+      expect(c.lastHeard, 'Tesorero, cuánto nos deben');
+      c.dispose();
+    });
+
+    test('«Enviar» with nothing said sends nothing', () async {
+      final backend = FakeBackend();
+      final mic = ActivityMic();
+      final c = _vadController(backend, mic, FakeSpeaker());
+      await c.start();
+      await c.sendNow();
+      expect(backend.turns, 0);
+      expect(c.statusText, 'No escuché nada para mandar');
+      c.dispose();
+    });
+
+    test('Silenciar while talking still sends what was said', () async {
+      final backend = FakeBackend();
+      final mic = ActivityMic(tail: (true, -12));
+      final c = _vadController(backend, mic, FakeSpeaker());
+      await c.start();
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await c.toggleMute();
+      expect(backend.turns, 1);
+      expect(c.muted, isTrue);
+      c.dispose();
+    });
+
+    test('only noise: the Bridge sends nothing to the role and it keeps listening', () async {
+      final backend = NothingHeardBackend();
+      final mic = ActivityMic()..add(10, true, -12);
+      final c = _vadController(backend, mic, FakeSpeaker());
+      await c.start();
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(backend.refused, 1);
+      expect(c.lines, isEmpty);
+      expect(c.pendingCount, 0);
+      expect(c.statusText, contains('No escuché nada'));
+      expect(c.phase, VoicePhase.listening);
+      c.dispose();
+    });
   });
 }

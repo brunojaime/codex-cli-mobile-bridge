@@ -15,13 +15,18 @@ import androidx.car.app.model.MessageTemplate
 import androidx.car.app.model.Row
 import androidx.car.app.model.Template
 import androidx.car.app.validation.HostValidator
+import androidx.car.app.model.CarColor
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import java.util.concurrent.Executors
 
 /**
  * Android Auto screen (calling category): the four roles with their pending
  * results. Tapping a role starts the call with it; Android Auto then shows its
- * own in-call screen. Results arrive as messages (notifications) separately.
+ * own in-call screen (its mute also sends what was said). Back on this app's
+ * screen during a call: a big «Enviar» and «Colgar». Results arrive as
+ * messages (notifications) separately.
  */
 class BridgeCarAppService : CarAppService() {
     override fun createHostValidator(): HostValidator {
@@ -46,8 +51,26 @@ class RolesScreen(carContext: CarContext) : Screen(carContext) {
     private var problem: String? = null
     private var loading = false
 
+    /** Call in progress (and with whom) the last time the template was built. */
+    private var shownCall: String? = null
+    private val callListener: () -> Unit = {
+        val now = if (CallState.active) CallState.roleId ?: "" else null
+        // Only when a call starts, ends or changes role (template refresh quota).
+        if (now != shownCall) invalidate()
+    }
+
     init {
         refresh()
+        lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onStart(owner: LifecycleOwner) {
+                CallState.addListener(callListener)
+                callListener()
+            }
+
+            override fun onStop(owner: LifecycleOwner) {
+                CallState.removeListener(callListener)
+            }
+        })
     }
 
     private fun refresh() {
@@ -81,6 +104,8 @@ class RolesScreen(carContext: CarContext) : Screen(carContext) {
     }
 
     override fun onGetTemplate(): Template {
+        shownCall = if (CallState.active) CallState.roleId ?: "" else null
+        if (CallState.active) return callTemplate()
         val message = problem
         if (message != null) {
             return MessageTemplate.Builder(message)
@@ -126,6 +151,45 @@ class RolesScreen(carContext: CarContext) : Screen(carContext) {
             builder.setSingleList(items.build())
         }
         return builder.build()
+    }
+
+    /** During a call: «Enviar» sends what Bruno said now; «Colgar» ends it. */
+    private fun callTemplate(): Template {
+        val send = Action.Builder()
+            .setTitle("Enviar")
+            .setBackgroundColor(CarColor.GREEN)
+            .setOnClickListener {
+                command(CarCallService.ACTION_SEND)
+                CarToast.makeText(carContext, "Enviado", CarToast.LENGTH_SHORT).show()
+            }
+            .build()
+        val hangup = Action.Builder()
+            .setTitle("Colgar")
+            .setBackgroundColor(CarColor.RED)
+            .setOnClickListener { command(CarCallService.ACTION_HANGUP) }
+            .build()
+        return MessageTemplate.Builder(
+            "Hablá normal: cuando te callás se manda solo. «Enviar» lo manda ya.",
+        )
+            .setHeader(
+                Header.Builder()
+                    .setTitle("En llamada con ${CallState.roleLabel}")
+                    .setStartHeaderAction(Action.APP_ICON)
+                    .build(),
+            )
+            .addAction(send)
+            .addAction(hangup)
+            .build()
+    }
+
+    private fun command(action: String) {
+        try {
+            carContext.startService(
+                Intent(carContext, CarCallService::class.java).setAction(action),
+            )
+        } catch (error: Exception) {
+            CarToast.makeText(carContext, "No pude hablar con la llamada", CarToast.LENGTH_SHORT).show()
+        }
     }
 
     private fun call(role: CarRole) {

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../models/voice_mode.dart';
 import 'reply_speech_player.dart' show sanitizeTextForSpeech;
+import 'voice_activity.dart';
 
 /// What the voice screen is doing right now.
 enum VoicePhase { starting, listening, sending, thinking, speaking, paused, error }
@@ -63,6 +64,10 @@ abstract class VoiceMicrophone {
   /// only that much of the newest audio is returned (the rest is dropped from
   /// the stream, not from the file [stop] returns).
   Uint8List takePcm({Duration? keepLast}) => Uint8List(0);
+
+  /// Voice detector of the current recording (human voice vs noise, with an
+  /// adaptive noise floor). Null: only [level] is known (volume threshold).
+  VoiceActivityTracker? get activity => null;
 }
 
 /// Instant local «recibido» when Bruno stops talking: no network, no model.
@@ -120,6 +125,13 @@ abstract class VoiceBackend {
   Future<void> markResultSeen(String resultId) async {}
 }
 
+/// The Bridge heard only silence or noise: no turn was sent to the role.
+class VoiceNothingHeard implements Exception {
+  const VoiceNothingHeard();
+  @override
+  String toString() => 'VoiceNothingHeard';
+}
+
 class VoiceJobState {
   const VoiceJobState({
     required this.status,
@@ -168,6 +180,7 @@ class VoiceVadSettings {
     this.idleRestart = const Duration(seconds: 45),
     this.bargeThresholdDb = -30,
     this.bargeMinSpeech = const Duration(milliseconds: 400),
+    this.voiceEndSilence = const Duration(milliseconds: 550),
   });
 
   final Duration tick;
@@ -181,7 +194,25 @@ class VoiceVadSettings {
   /// after echo cancellation) does not cut itself off.
   final double bargeThresholdDb;
   final Duration bargeMinSpeech;
+
+  /// With the voice detector: pause after the last voice that ends the turn
+  /// (the model itself adds ~0.1-0.2 s, so the turn leaves in under 1 s).
+  final Duration voiceEndSilence;
 }
+
+/// Bruno started a turn: a run of human voice, not a noise blip.
+bool voiceTurnStarted(VoiceActivityTracker a, VoiceVadSettings vad) =>
+    a.voiceRun >= vad.minSpeech || a.recentVoice >= vad.minSpeech;
+
+/// Bruno stopped talking: no human voice for [VoiceVadSettings.voiceEndSilence]
+/// (engine or room noise may go on; it is not voice).
+bool voiceTurnEnded(VoiceActivityTracker a, VoiceVadSettings vad) =>
+    a.voiced > Duration.zero && a.sinceVoice >= vad.voiceEndSilence;
+
+/// Barge-in over the app's own reply: sustained human voice that is also
+/// loud (what is left of the reply after echo cancellation is quieter).
+bool voiceBargeIn(VoiceActivityTracker a, VoiceVadSettings vad) =>
+    a.voiceRun >= vad.bargeMinSpeech && a.peakDb > vad.bargeThresholdDb;
 
 class _PendingReply {
   _PendingReply(this.turn, this.sentAt, [this.seq = 0]);
@@ -664,7 +695,7 @@ class VoiceModeController extends ChangeNotifier {
   // -- listening ----------------------------------------------------------
 
   Future<void> _listen() async {
-    if (_disposed || _speaking) return;
+    if (_disposed || _speaking || _submitting) return;
     if (muted) {
       phase = VoicePhase.paused;
       statusText = _pausedText();
@@ -697,12 +728,22 @@ class VoiceModeController extends ChangeNotifier {
       _vadTimer = Timer.periodic(vad.tick, (_) => unawaited(_onVadTick()));
     }
     phase = _pending.isEmpty ? VoicePhase.listening : VoicePhase.thinking;
-    statusText = _pending.isEmpty ? 'Te escucho' : _thinkingText();
+    statusText = _pending.isEmpty
+        ? (_heardNothing ? 'No escuché nada · te escucho' : 'Te escucho')
+        : _thinkingText();
     _notify();
   }
 
+  /// The last turn was only noise (nothing went to the role).
+  bool _heardNothing = false;
+
   Future<void> _onVadTick() async {
     if (!_recording) return;
+    final activity = _microphone.activity;
+    if (activity != null) {
+      await _onVoiceActivityTick(activity);
+      return;
+    }
     final db = await _microphone.level();
     if (!_recording) return;
     _recordTime += vad.tick;
@@ -754,6 +795,69 @@ class VoiceModeController extends ChangeNotifier {
     _notify();
   }
 
+  /// Same turn-taking with the voice detector: noise neither starts a turn
+  /// nor keeps it from ending.
+  Future<void> _onVoiceActivityTick(VoiceActivityTracker a) async {
+    _recordTime += vad.tick;
+    if (_speaking && !_speechDetected) {
+      if (voiceBargeIn(a, vad)) {
+        _speechDetected = true;
+        _openStream(a.voiceRun);
+        await _interruptSpeech();
+      }
+      return;
+    }
+    inputLevel = ((a.levelDb + 60) / 50).clamp(0.0, 1.0);
+    if (!_speechDetected && voiceTurnStarted(a, vad)) {
+      _speechDetected = true;
+      // Choppy voice over loud noise may be recognised late: keep 1.5 s more.
+      _openStream(const Duration(milliseconds: 1500));
+    }
+    if (_speechDetected &&
+        (voiceTurnEnded(a, vad) || _recordTime >= vad.maxUtterance)) {
+      await _finishUtterance();
+      return;
+    }
+    if (_speechDetected) {
+      _sinceUpload += vad.tick;
+      if (_sinceUpload >= streamEvery) {
+        _sinceUpload = Duration.zero;
+        _uploadLive();
+      }
+    }
+    if (!_speechDetected && _recordTime >= vad.idleRestart) {
+      await _stopListening(discard: true);
+      await _listen();
+      return;
+    }
+    _notify();
+  }
+
+  /// «Enviar»: what Bruno said goes now and the role gets to work, without
+  /// waiting for the pause. Also while the reply plays (it stops).
+  Future<void> sendNow() async {
+    if (_disposed || typing) return;
+    if (muted || !_recording) {
+      statusText = muted
+          ? 'Micrófono apagado · tocá Activar para hablar'
+          : 'No escuché nada para mandar';
+      _notify();
+      return;
+    }
+    if (!_speechDetected && (_speaking || _recordTime < vad.minSpeech)) {
+      // While the role talks, the open mic only holds its own voice.
+      statusText = 'No escuché nada para mandar';
+      _notify();
+      return;
+    }
+    if (_speaking) {
+      _interrupted = true;
+      _queue.clear();
+      unawaited(_speaker.stop());
+    }
+    await _finishUtterance();
+  }
+
   /// Bruno started talking over the reply: stop it and keep recording him.
   Future<void> _interruptSpeech() async {
     _interrupted = true;
@@ -767,6 +871,7 @@ class VoiceModeController extends ChangeNotifier {
   /// Open the microphone (fresh file) while the app is about to speak.
   Future<void> _startBargeListening() async {
     if (!bargeIn || muted || typing || _disposed || _speechDetected) return;
+    if (_submitting) return; // The microphone is being closed for the turn.
     if (_recording) {
       await _stopListening(discard: true);
     }
@@ -838,7 +943,9 @@ class VoiceModeController extends ChangeNotifier {
     final pcm = _microphone.takePcm();
     try {
       final partial = await _backend.appendStream(id, pcm);
-      if (partial != null && partial.trim().isNotEmpty && _streamId == id) {
+      if (partial != null &&
+          !isLikelyNoiseTranscript(partial) &&
+          _streamId == id) {
         liveHeard = partial.trim();
         _notify();
       }
@@ -876,6 +983,8 @@ class VoiceModeController extends ChangeNotifier {
       try {
         return await _backend.finishStream(id, _microphone.takePcm(),
             roleId: selectedRoleId, output: _output);
+      } on VoiceNothingHeard {
+        rethrow; // The whole file would only be noise too.
       } catch (_) {
         // Fall back to uploading the whole recording.
       }
@@ -885,7 +994,21 @@ class VoiceModeController extends ChangeNotifier {
     return _backend.sendTurn(file, roleId: selectedRoleId, output: _output);
   }
 
+  /// A turn is being closed and sent: nothing reopens the microphone meanwhile.
+  bool _submitting = false;
+
   Future<void> _finishUtterance() async {
+    if (_submitting) return;
+    _submitting = true;
+    try {
+      await _closeAndSend();
+    } finally {
+      _submitting = false;
+    }
+    await _listen();
+  }
+
+  Future<void> _closeAndSend() async {
     _vadTimer?.cancel();
     _vadTimer = null;
     _recording = false;
@@ -896,21 +1019,25 @@ class VoiceModeController extends ChangeNotifier {
     final file = await _microphone.stop();
     if (file == null) {
       _dropStream();
-      await _listen();
       return;
     }
     phase = VoicePhase.sending;
     statusText = 'Mandando…';
     _notify();
     try {
+      _heardNothing = false;
       final turn = await _submit(file);
       liveHeard = null;
       _accept(turn, echo: true);
+    } on VoiceNothingHeard {
+      // Only silence or noise (or a phrase made up from it): nothing is sent.
+      liveHeard = null;
+      _heardNothing = true;
+      statusText = 'No escuché nada';
     } catch (_) {
       liveHeard = null;
       statusText = 'No te entendí, repetilo';
     }
-    await _listen();
   }
 
   VoiceRole _roleFor(VoiceTurn turn) {

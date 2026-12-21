@@ -1,7 +1,7 @@
 name: codex_mobile_frontend
 description: Mobile chat frontend for the local Codex bridge.
 publish_to: "none"
-version: 1.0.0+211
+version: 1.0.0+212
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
@@ -42,6 +42,7 @@ dependencies:
   firebase_core: ">=4.0.0 <5.0.0"
   firebase_messaging: 16.7.0
   flutter_secure_storage: ^10.3.4
+  sherpa_onnx: 2.0.4
 
 dev_dependencies:
   flutter_test:
@@ -62,3 +63,5 @@ flutter_launcher_icons:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/vad/silero_vad.onnx
