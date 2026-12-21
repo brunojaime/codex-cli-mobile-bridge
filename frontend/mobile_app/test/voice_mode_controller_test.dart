@@ -1420,6 +1420,26 @@ void voiceDetectorTests() {
       c.dispose();
     });
 
+    test('barge-in: the reply\'s own echo (voice, but quiet) never cuts it; loud voice does', () async {
+      final backend = FakeBackend();
+      // Echo of the reply: the model hears a voice, but it is quiet.
+      final mic = ActivityMic(tail: (true, -40));
+      final speaker = SlowSpeaker();
+      final c = _vadController(backend, mic, speaker, bargeIn: true);
+      await c.start();
+      await c.sendText('Tesorero, cuánto nos deben');
+      backend.jobs['job1'] = const VoiceJobState(
+          status: 'completed', response: 'Nos deben dos facturas de noviembre.');
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(c.phase, VoicePhase.speaking);
+      expect(speaker.stops, 0, reason: 'quiet echo must not interrupt');
+      // Bruno talks over it, loud and sustained.
+      mic.add(20, true, -10);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(speaker.stops, greaterThan(0));
+      c.dispose();
+    });
+
     test('only noise: the Bridge sends nothing to the role and it keeps listening', () async {
       final backend = NothingHeardBackend();
       final mic = ActivityMic()..add(10, true, -12);
