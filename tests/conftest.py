@@ -12,3 +12,8 @@ _FIELDS = {name.upper() for name in Settings.model_fields}
 for _name in list(os.environ):
     if _name.upper() in _FIELDS:
         os.environ.pop(_name, None)
+
+# Tampoco leen el ``.env`` del checkout: en el Bridge de producción trae
+# AI_PROVIDER=claude, y entonces las pruebas que usan el Codex falso mandaban
+# su mensaje a Claude real (abría un chat de verdad con «legacy delta format»).
+Settings.model_config["env_file"] = None
