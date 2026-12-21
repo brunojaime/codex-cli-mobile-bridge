@@ -52,6 +52,9 @@ class CarCallService : Service() {
         /** «Enviar»: what Bruno said goes now (phone screen, notification, car). */
         const val ACTION_SEND = "com.nienfos.bridge.car.SEND"
         const val ACTION_TOGGLE_MUTE = "com.nienfos.bridge.car.TOGGLE_MUTE"
+        /** A quick answer (the role's [[opciones]]) tapped on the phone or in the car. */
+        const val ACTION_OPTION = "com.nienfos.bridge.car.OPTION"
+        const val EXTRA_OPTION = "option"
         const val EXTRA_ROLE_ID = "role_id"
         const val EXTRA_ROLE_LABEL = "role_label"
         /** Started from the phone: show the call screen. */
@@ -82,6 +85,15 @@ class CarCallService : Service() {
         when (intent?.action) {
             ACTION_HANGUP -> {
                 hangUp()
+                return START_NOT_STICKY
+            }
+            ACTION_OPTION -> {
+                val option = intent.getStringExtra(EXTRA_OPTION)
+                if (callJob == null || option.isNullOrBlank()) {
+                    if (callJob == null) stopSelf()
+                } else {
+                    dartChannel?.invokeMethod("option", option)
+                }
                 return START_NOT_STICKY
             }
             ACTION_SEND, ACTION_TOGGLE_MUTE -> {
@@ -205,20 +217,39 @@ class CarCallService : Service() {
         }
     }
 
-    /** The car (Bluetooth or projection) first, then a headset, else speaker. */
+    /**
+     * The car (projection or Bluetooth) first, then a headset, else speaker.
+     * Also when the car connects in the middle of the call: Bruno never has
+     * to pick the output (Telecom then takes the car's microphone too).
+     */
     private suspend fun preferCarAudio(scope: CallControlScope) {
+        var known = emptySet<String>()
         combine(scope.availableEndpoints, scope.currentCallEndpoint) { available, current ->
             available to current
         }.collect { (available, current) ->
-            val preferred = available.firstOrNull { it.type == CallEndpointCompat.TYPE_STREAMING }
-                ?: available.firstOrNull { it.type == CallEndpointCompat.TYPE_BLUETOOTH }
-                ?: available.firstOrNull { it.type == CallEndpointCompat.TYPE_WIRED_HEADSET }
-                ?: available.firstOrNull { it.type == CallEndpointCompat.TYPE_SPEAKER }
-            if (preferred != null && current.type == CallEndpointCompat.TYPE_EARPIECE) {
+            val preferred = preferredEndpoint(available)
+            val fresh = available.filter { it.identifier.toString() !in known }
+            known = available.map { it.identifier.toString() }.toSet()
+            val carJustArrived = fresh.any { isCar(it) }
+            val switch = preferred != null && preferred.identifier != current.identifier && (
+                current.type == CallEndpointCompat.TYPE_EARPIECE || (carJustArrived && isCar(preferred))
+            )
+            if (switch && preferred != null) {
+                Log.i(TAG, "Call audio to ${preferred.name} (type ${preferred.type})")
                 scope.requestEndpointChange(preferred)
             }
         }
     }
+
+    private fun isCar(endpoint: CallEndpointCompat) =
+        endpoint.type == CallEndpointCompat.TYPE_STREAMING ||
+            endpoint.type == CallEndpointCompat.TYPE_BLUETOOTH
+
+    private fun preferredEndpoint(available: List<CallEndpointCompat>): CallEndpointCompat? =
+        available.firstOrNull { it.type == CallEndpointCompat.TYPE_STREAMING }
+            ?: available.firstOrNull { it.type == CallEndpointCompat.TYPE_BLUETOOTH }
+            ?: available.firstOrNull { it.type == CallEndpointCompat.TYPE_WIRED_HEADSET }
+            ?: available.firstOrNull { it.type == CallEndpointCompat.TYPE_SPEAKER }
 
     private fun startConversation(bridge: String) {
         val loader = FlutterInjector.instance().flutterLoader()

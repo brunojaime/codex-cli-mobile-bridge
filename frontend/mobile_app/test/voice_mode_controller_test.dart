@@ -38,20 +38,47 @@ class FakeBackend implements VoiceBackend {
     return sendTurn(XFile('unused'), roleId: roleId, output: output);
   }
 
+  /// Continuations asked for (job of the turn each one completes).
+  final List<String?> continues = <String?>[];
+  final List<int?> voicedMs = <int?>[];
+  final List<Map<String, Object?>> drops = <Map<String, Object?>>[];
+
+  /// Each turn waits for this (null: answers at once).
+  Completer<void>? gate;
+
+  /// Fail this many turn uploads before answering (network down).
+  int failTurns = 0;
+
   @override
-  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId, String? output}) async {
+  Future<VoiceTurn> sendTurn(XFile audio,
+      {String? roleId, String? output, String? continues, int? voicedMs}) async {
+    final waitFor = gate;
+    if (waitFor != null) await waitFor.future;
+    if (failTurns > 0) {
+      failTurns--;
+      throw Exception('network down');
+    }
     sentRoles.add(roleId);
     outputs.add(output);
+    this.continues.add(continues);
+    this.voicedMs.add(voicedMs);
     turns++;
     final id = 'job$turns';
     jobs[id] = const VoiceJobState(status: 'running', activity: 'Revisando Gestión');
     return VoiceTurn(
       roleId: 'tesorero', roleName: 'Tesorero', roleSource: 'named',
       voice: 'es-UY-MateoNeural', colorHex: '#2FBF71',
-      transcript: 'Tesorero, cuánto nos deben', message: 'cuánto nos deben',
+      transcript: continues == null
+          ? 'Tesorero, cuánto nos deben'
+          : 'Tesorero, cuánto nos deben y para cuándo',
+      message: 'cuánto nos deben',
       sessionId: 's1', jobId: id,
+      replacesJobId: continues,
     );
   }
+
+  @override
+  Future<void> reportDrop(Map<String, Object?> metrics) async => drops.add(metrics);
 
   @override
   Future<VoiceJobState> job(String jobId) async => jobs[jobId]!;
@@ -142,11 +169,12 @@ class FakeBackend implements VoiceBackend {
 
   @override
   Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
-      {String? roleId, String? output}) async {
+      {String? roleId, String? output, String? continues, int? voicedMs}) async {
     if (failFinish) throw Exception('lost');
     chunkSizes.add(pcm.length);
     finished.add(streamId);
-    return sendTurn(XFile('unused'), roleId: roleId, output: output);
+    return sendTurn(XFile('unused'),
+        roleId: roleId, output: output, continues: continues, voicedMs: voicedMs);
   }
 
   @override
@@ -619,6 +647,12 @@ void main() {
       ),
     ));
     await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('voice-notice-mode')), findsNothing);
+    // Folded by default: Bruno unfolds the controls to change modes.
+    await tester.tap(find.byKey(const ValueKey('voice-controls-toggle')));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
     expect(find.byKey(const ValueKey('voice-notice-mode')), findsOneWidget);
     expect(find.text('Manual'), findsOneWidget);
     expect(find.text('1'), findsOneWidget); // badge
@@ -671,6 +705,11 @@ void main() {
         matching: find.text('2')), findsOneWidget);
     expect(find.descendant(of: find.byKey(const ValueKey('voice-role-count-encargado')),
         matching: find.text('1')), findsOneWidget);
+    // Folded by default: Bruno unfolds the controls to change modes.
+    await tester.tap(find.byKey(const ValueKey('voice-controls-toggle')));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
     // Pendientes abre los del rol en pantalla (Encargado): sólo Polo.
     await tester.tap(find.byKey(const ValueKey('voice-pending-button')));
     for (var i = 0; i < 8; i++) {
@@ -731,11 +770,12 @@ void main() {
     expect(find.byKey(const ValueKey('voice-output-mode')), findsOneWidget);
     expect(find.byKey(const ValueKey('voice-notice-mode')), findsOneWidget);
     expect(find.byKey(const ValueKey('voice-role-tesorero')), findsOneWidget);
-    expect(panel.collapsed, isFalse);
-    // Escuchar vuelve a la pantalla de siempre, sin panel.
+    // No se recuerda abierto: la próxima vez arranca plegado.
+    expect(panel.collapsed, isTrue);
+    // Escuchar: el panel sigue (plegable) y abierto en esta visita.
     await tester.tap(find.text('Escuchar'));
     await tester.pump(const Duration(milliseconds: 100));
-    expect(find.byKey(const ValueKey('voice-controls-toggle')), findsNothing);
+    expect(find.byKey(const ValueKey('voice-controls-toggle')), findsOneWidget);
     expect(find.byKey(const ValueKey('voice-input-mode')), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 50));
@@ -753,8 +793,8 @@ void main() {
       ),
     ));
     await tester.pump(const Duration(milliseconds: 100));
-    // Preferencia recordada: abierto.
-    expect(find.byKey(const ValueKey('voice-input-mode')), findsOneWidget);
+    // Siempre plegado al abrir, aunque la última vez quedó abierto.
+    expect(find.byKey(const ValueKey('voice-input-mode')), findsNothing);
     expect(find.text('Silenciar'), findsOneWidget);
     expect(find.byKey(const ValueKey('voice-mode-status')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('voice-mode-mute')));
@@ -1045,12 +1085,17 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('voice-mode-mute')));
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.textContaining('Micrófono apagado'), findsOneWidget);
-    expect(find.byKey(const ValueKey('voice-mode-send')), findsNothing);
+    // Enviar queda en la fila (chico, sólo ícono) pero apagado.
+    final sendButton = tester.widget<Semantics>(find.descendant(
+        of: find.byKey(const ValueKey('voice-mode-send')),
+        matching: find.byType(Semantics)).first);
+    expect(sendButton.properties.enabled, isFalse);
     // Big «Enviar» while the mic is on: what was recorded goes now (the
     // Bridge drops it if it was only noise).
     await tester.tap(find.byKey(const ValueKey('voice-mode-mute')));
     await tester.pump(const Duration(milliseconds: 80));
-    expect(find.text('Enviar'), findsOneWidget);
+    expect(find.text('Enviar'), findsNothing, reason: 'sólo ícono');
+    expect(find.bySemanticsLabel('Enviar'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('voice-mode-send')));
     await tester.pump(const Duration(milliseconds: 20));
     expect(backend.turns, 1);
@@ -1120,6 +1165,10 @@ void main() {
     ));
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byKey(const ValueKey('voice-text-input')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('voice-controls-toggle')));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
     await tester.tap(find.text('Texto'));
     await tester.pump(const Duration(milliseconds: 50));
     expect(inputStore.mode, VoiceInputMode.text);
@@ -1333,7 +1382,8 @@ class ActivityMic extends FakeMic {
 class NothingHeardBackend extends FakeBackend {
   int refused = 0;
   @override
-  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId, String? output}) async {
+  Future<VoiceTurn> sendTurn(XFile audio,
+      {String? roleId, String? output, String? continues, int? voicedMs}) async {
     refused++;
     throw const VoiceNothingHeard();
   }

@@ -63,6 +63,15 @@ class MainActivity : FlutterActivity() {
                 "bluetoothAudioConnected" -> {
                     result.success(bluetoothAudioConnected())
                 }
+                "earpieceAvailable" -> result.success(VoiceAudioRoute.earpieceAvailable(this))
+                // Equipo (outside the call): Altavoz, Auricular or Bluetooth.
+                "setAudioOutput" -> result.success(
+                    VoiceAudioRoute.apply(this, call.arguments as? String ?: "speaker"),
+                )
+                "releaseAudioOutput" -> {
+                    VoiceAudioRoute.release(this)
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -79,6 +88,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        VoiceAudioRoute.release(this)
         releaseRecordingFocus()
         super.onDestroy()
     }

@@ -5654,15 +5654,15 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
           controllerFactory: () => VoiceModeController(
             backend: ApiVoiceBackend(api),
             microphone: RecordVoiceMicrophone(),
-            speaker: AudioPlayerVoiceSpeaker(),
-            cue: ChimeVoiceCue(),
+            speaker: AudioPlayerVoiceSpeaker(equipoAudio: true),
+            cue: ChimeVoiceCue(equipoAudio: true),
             announceNoticesOnStart: announceNotices,
             // From the Equipo button the mic starts off: Bruno often opens it
             // only to look. «Escuchar» on a notice keeps it hands-free.
             startMuted: !announceNotices,
             // Talking over the reply cuts it (Android: echo-cancelled mic).
             bargeIn: !kIsWeb && defaultTargetPlatform == TargetPlatform.android,
-          ),
+          )..dropMode = 'equipo',
         ),
       ));
     } finally {

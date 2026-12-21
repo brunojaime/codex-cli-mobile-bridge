@@ -14,15 +14,17 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 
 /**
- * The call on the phone: who you are talking to, what is going on, a big
- * «Enviar» (what you said goes now and the role gets to work), «Silenciar»
- * (also sends what you said) and «Colgar». Leaving the screen keeps the call;
- * it closes by itself when the call ends.
+ * The call on the phone: who you are talking to, what is going on, the role's
+ * quick answers as buttons (tap = say it), a big «Enviar» (what you said goes
+ * now and the role gets to work), the microphone (crossed out when muted; it
+ * also sends what you said) and «Colgar», above the navigation bar. Leaving
+ * the screen keeps the call; it closes by itself when the call ends.
  */
 class CallScreenActivity : Activity() {
     companion object {
@@ -37,13 +39,19 @@ class CallScreenActivity : Activity() {
         private const val SEND = 0xFF2FBF71.toInt()
         private const val HANGUP = 0xFFE5484D.toInt()
         private const val NEUTRAL = 0xFF263046.toInt()
+        private const val MUTED = 0xFF5A3A12.toInt()
+        private const val OPTION = 0xFF1E3A66.toInt()
+        /** Space between the bottom buttons and the navigation bar. */
+        private const val BOTTOM_LIFT = 40
     }
 
     private lateinit var role: TextView
     private lateinit var status: TextView
     private lateinit var heard: TextView
     private lateinit var reply: TextView
-    private lateinit var mute: Button
+    private lateinit var mute: ImageButton
+    private lateinit var options: LinearLayout
+    private var shownOptions: List<String> = emptyList()
     private val listener: () -> Unit = { render() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -57,6 +65,8 @@ class CallScreenActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
         window.navigationBarColor = BG
+        // Draw under the bars and pad by their real size (same on every phone).
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(build())
     }
 
@@ -102,6 +112,21 @@ class CallScreenActivity : Activity() {
             setBackgroundColor(BG)
             setPadding(dp(24), dp(48), dp(24), dp(24))
         }
+        // Edge to edge: keep the buttons above the gesture/navigation bar and
+        // a little higher than the very bottom (they were too close to it).
+        column.setOnApplyWindowInsetsListener { view, insets ->
+            val bars = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                insets.getInsets(android.view.WindowInsets.Type.systemBars())
+            } else {
+                null
+            }
+            @Suppress("DEPRECATION")
+            val top = bars?.top ?: insets.systemWindowInsetTop
+            @Suppress("DEPRECATION")
+            val bottom = bars?.bottom ?: insets.systemWindowInsetBottom
+            view.setPadding(dp(24), top + dp(24), dp(24), bottom + dp(BOTTOM_LIFT))
+            insets
+        }
         column.addView(text(14f, 0xFF9AA4B8.toInt()).apply { text = "Llamada con" })
         role = text(34f, Color.WHITE, bold = true)
         column.addView(role)
@@ -124,6 +149,12 @@ class CallScreenActivity : Activity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
         )
 
+        options = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, 0)
+            visibility = View.GONE
+        }
+        column.addView(options)
         column.addView(
             text(14f, 0xFF9AA4B8.toInt()).apply {
                 text = "Hablá normal: cuando te callás se manda solo."
@@ -140,7 +171,16 @@ class CallScreenActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(14), 0, 0)
         }
-        mute = button("Silenciar", NEUTRAL, 64, 18f) { command(CarCallService.ACTION_TOGGLE_MUTE) }
+        mute = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_call_mic)
+            scaleType = android.widget.ImageView.ScaleType.CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = dp(28).toFloat()
+                setColor(NEUTRAL)
+            }
+            minimumHeight = dp(64)
+            setOnClickListener { command(CarCallService.ACTION_TOGGLE_MUTE) }
+        }
         val hangup = button("Colgar", HANGUP, 64, 18f) { command(CarCallService.ACTION_HANGUP) }
         row.addView(mute, LinearLayout.LayoutParams(0, dp(64), 1f).apply { marginEnd = dp(8) })
         row.addView(hangup, LinearLayout.LayoutParams(0, dp(64), 1f).apply { marginStart = dp(8) })
@@ -148,8 +188,30 @@ class CallScreenActivity : Activity() {
         return column
     }
 
-    private fun command(action: String) {
-        startService(Intent(this, CarCallService::class.java).setAction(action))
+    private fun command(action: String, option: String? = null) {
+        val intent = Intent(this, CarCallService::class.java).setAction(action)
+        if (option != null) intent.putExtra(CarCallService.EXTRA_OPTION, option)
+        startService(intent)
+    }
+
+    /** One button per quick answer; tapping one says it. */
+    private fun renderOptions(list: List<String>) {
+        if (list == shownOptions) return
+        shownOptions = list
+        options.removeAllViews()
+        for (option in list) {
+            val view = button(option, OPTION, 52, 17f) {
+                options.visibility = View.GONE // Answered: avoid a double tap.
+                command(CarCallService.ACTION_OPTION, option)
+            }
+            view.contentDescription = "Responder: $option"
+            options.addView(
+                view,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = dp(8) },
+            )
+        }
+        options.visibility = if (list.isEmpty()) View.GONE else View.VISIBLE
     }
 
     private fun render() {
@@ -165,6 +227,10 @@ class CallScreenActivity : Activity() {
         val answer = CallState.reply
         reply.text = if (answer == null) "" else "${CallState.roleLabel}: $answer"
         reply.visibility = if (answer == null) View.GONE else View.VISIBLE
-        mute.text = if (CallState.muted) "Activar micrófono" else "Silenciar"
+        val muted = CallState.muted
+        mute.setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic)
+        mute.contentDescription = if (muted) "Micrófono silenciado. Tocá para activarlo" else "Silenciar micrófono"
+        (mute.background as? GradientDrawable)?.setColor(if (muted) MUTED else NEUTRAL)
+        renderOptions(CallState.options)
     }
 }

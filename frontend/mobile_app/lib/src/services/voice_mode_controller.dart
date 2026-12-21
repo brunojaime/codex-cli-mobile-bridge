@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:cross_file/cross_file.dart';
 import 'package:flutter/foundation.dart';
@@ -87,7 +88,11 @@ class SilentVoiceCue implements VoiceCue {
 /// Server calls used by the voice mode.
 abstract class VoiceBackend {
   Future<List<VoiceRole>> roles();
-  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId, String? output});
+  /// [continues]: job of the previous turn, cut at a pause, that this one
+  /// completes (the Bridge joins both and drops the first reply).
+  /// [voicedMs]: human voice the phone measured (only a metric).
+  Future<VoiceTurn> sendTurn(XFile audio,
+      {String? roleId, String? output, String? continues, int? voicedMs});
 
   /// A typed message: same roles, sessions and delegation as a spoken one.
   Future<VoiceTurn> sendText(String text, {String? roleId, String? output}) =>
@@ -103,9 +108,12 @@ abstract class VoiceBackend {
   Future<String?> openStream() async => null;
   Future<String?> appendStream(String streamId, Uint8List pcm) async => null;
   Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
-          {String? roleId, String? output}) =>
+          {String? roleId, String? output, String? continues, int? voicedMs}) =>
       Future<VoiceTurn>.error(UnsupportedError('voice stream'));
   Future<void> cancelStream(String streamId) async {}
+
+  /// Something Bruno said was discarded or lost on the phone: metrics only.
+  Future<void> reportDrop(Map<String, Object?> metrics) async {}
 
   /// Results of executions, announced one at a time.
   Future<VoiceNotice?> nextNotice();
@@ -181,6 +189,7 @@ class VoiceVadSettings {
     this.bargeThresholdDb = -30,
     this.bargeMinSpeech = const Duration(milliseconds: 400),
     this.voiceEndSilence = const Duration(milliseconds: 550),
+    this.continueWithin = const Duration(milliseconds: 3000),
   });
 
   final Duration tick;
@@ -198,6 +207,11 @@ class VoiceVadSettings {
   /// With the voice detector: pause after the last voice that ends the turn
   /// (the model itself adds ~0.1-0.2 s, so the turn leaves in under 1 s).
   final Duration voiceEndSilence;
+
+  /// Bruno talks again this soon after a turn left (and before any of its
+  /// reply was heard): it is the rest of the same sentence, cut at a pause.
+  /// The pause that ends a turn ([voiceEndSilence]) stays short on purpose.
+  final Duration continueWithin;
 }
 
 /// Bruno started a turn: a run of human voice, not a noise blip.
@@ -231,6 +245,22 @@ class _PendingReply {
   /// Characters of [VoiceJobState.spokenText] already queued to speak.
   int streamOffset = 0;
   int streamedSentences = 0;
+}
+
+/// Live upload of one utterance to the Bridge.
+class _LiveStream {
+  _LiveStream(this.gen, this.preRoll);
+
+  /// Recording it belongs to: chunks of a newer recording never go here.
+  final int gen;
+
+  /// What was said before the voice was confirmed (the start of the phrase).
+  Uint8List? preRoll;
+  Future<String?>? opening;
+  Future<void> upload = Future<void>.value();
+  String? id;
+  bool failed = false;
+  bool dropped = false;
 }
 
 class _Utterance {
@@ -388,10 +418,33 @@ class VoiceModeController extends ChangeNotifier {
 
   // Live audio stream of the current utterance.
   bool _streamSupported = true;
-  String? _streamId;
-  Future<String?>? _streamOpening;
-  Future<void>? _streamUpload;
+  _LiveStream? _stream;
   Duration _sinceUpload = Duration.zero;
+
+  /// Recording number: bumps each time the microphone is restarted after a
+  /// turn, so a late chunk never takes audio of the next recording.
+  int _micGen = 0;
+
+  /// A turn is being closed (microphone stopping): nothing reopens it yet.
+  bool _closing = false;
+
+  /// Turns on their way to the Bridge (the microphone already listens again).
+  int _inFlight = 0;
+
+  /// Last turn sent, when it left and whether any of its reply was heard.
+  Future<VoiceTurn?>? _lastSubmit;
+  DateTime? _lastTurnEndedAt;
+  bool _lastReplyStarted = false;
+
+  /// The utterance being recorded completes the previous turn.
+  bool _continues = false;
+
+  /// A continuation is on its way: the previous reply must not start.
+  int _holdSpeech = 0;
+
+  /// Replies replaced by a continuation: never spoken nor shown.
+  final Set<String> _superseded = <String>{};
+  final Map<String, VoiceLine> _brunoLines = <String, VoiceLine>{};
 
   int get pendingCount => _pending.length;
 
@@ -615,7 +668,12 @@ class VoiceModeController extends ChangeNotifier {
     _turnSeq++;
     lastHeard = turn.transcript;
     activeRole = _roleFor(turn);
-    if (echo) _addLine(VoiceLine(speaker: 'Vos', text: turn.transcript));
+    if (echo) {
+      final line = VoiceLine(speaker: 'Vos', text: turn.transcript);
+      _brunoLines[turn.jobId] = line;
+      if (_brunoLines.length > 40) _brunoLines.remove(_brunoLines.keys.first);
+      _addLine(line);
+    }
     _pending.add(_PendingReply(turn, DateTime.now(), _turnSeq));
     statusText = _thinkingText();
   }
@@ -641,6 +699,7 @@ class VoiceModeController extends ChangeNotifier {
   Future<void> mute() async {
     if (muted) return;
     muted = true;
+    if (_recording && _speechDetected) _reportDrop('muted_while_talking');
     await _stopListening(discard: true);
     if (!_speaking) {
       phase = VoicePhase.paused;
@@ -697,7 +756,7 @@ class VoiceModeController extends ChangeNotifier {
   // -- listening ----------------------------------------------------------
 
   Future<void> _listen() async {
-    if (_disposed || _speaking || _submitting) return;
+    if (_disposed || _speaking || _closing) return;
     if (muted) {
       phase = VoicePhase.paused;
       statusText = _pausedText();
@@ -729,11 +788,20 @@ class VoiceModeController extends ChangeNotifier {
       _vadTimer?.cancel();
       _vadTimer = Timer.periodic(vad.tick, (_) => unawaited(_onVadTick()));
     }
+    _setListeningStatus();
+    _notify();
+  }
+
+  void _setListeningStatus() {
+    if (_inFlight > 0 && _pending.isEmpty) {
+      phase = VoicePhase.sending;
+      statusText = 'Mandando…';
+      return;
+    }
     phase = _pending.isEmpty ? VoicePhase.listening : VoicePhase.thinking;
     statusText = _pending.isEmpty
         ? (_heardNothing ? 'No escuché nada · te escucho' : 'Te escucho')
         : _thinkingText();
-    _notify();
   }
 
   /// The last turn was only noise (nothing went to the role).
@@ -755,6 +823,7 @@ class VoiceModeController extends ChangeNotifier {
         _speechTime += vad.tick;
         if (_speechTime >= vad.bargeMinSpeech) {
           _speechDetected = true;
+          _continues = false;
           _silenceTime = Duration.zero;
           _openStream(_speechTime);
           await _interruptSpeech();
@@ -770,6 +839,7 @@ class VoiceModeController extends ChangeNotifier {
       _silenceTime = Duration.zero;
       if (_speechTime >= vad.minSpeech && !_speechDetected) {
         _speechDetected = true;
+        _continues = _canContinue();
         _openStream(_speechTime);
       }
     } else {
@@ -806,6 +876,7 @@ class VoiceModeController extends ChangeNotifier {
         _speechTime += vad.tick;
         if (_speechTime >= vad.bargeMinSpeech) {
           _speechDetected = true;
+          _continues = false;
           _silenceTime = Duration.zero;
           _openStream(_speechTime);
           await _interruptSpeech();
@@ -818,6 +889,7 @@ class VoiceModeController extends ChangeNotifier {
     inputLevel = ((a.levelDb + 60) / 50).clamp(0.0, 1.0);
     if (!_speechDetected && voiceTurnStarted(a, vad)) {
       _speechDetected = true;
+      _continues = _canContinue();
       // Choppy voice over loud noise may be recognised late: keep 1.5 s more.
       _openStream(const Duration(milliseconds: 1500));
     }
@@ -879,8 +951,13 @@ class VoiceModeController extends ChangeNotifier {
   /// Open the microphone (fresh file) while the app is about to speak.
   Future<void> _startBargeListening() async {
     if (!bargeIn || muted || typing || _disposed || _speechDetected) return;
-    if (_submitting) return; // The microphone is being closed for the turn.
+    if (_closing) return; // The microphone is being closed for the turn.
     if (_recording) {
+      final heard = _microphone.activity?.voiced ?? Duration.zero;
+      if (heard >= vad.minSpeech) {
+        // Bruno spoke softly over the reply (not loud enough to cut it).
+        _reportDrop('quiet_over_reply');
+      }
       await _stopListening(discard: true);
     }
     try {
@@ -912,85 +989,97 @@ class VoiceModeController extends ChangeNotifier {
 
   // -- live audio ---------------------------------------------------------
 
-  /// Speech started: open a stream and send what was said so far.
+  /// Speech started: open a stream and send what was said so far — the
+  /// start of the phrase too (the voice is confirmed only after a moment).
   void _openStream(Duration speechSoFar) {
-    if (!_streamSupported || !_microphone.livePcm || _streamId != null) return;
-    if (_streamOpening != null) return;
+    if (!_streamSupported || !_microphone.livePcm || _stream != null) return;
     _sinceUpload = Duration.zero;
     // Keep a little audio before the detected speech; drop older silence.
-    _microphone.takePcm(keepLast: speechSoFar + const Duration(milliseconds: 600));
+    final stream = _LiveStream(
+        _micGen,
+        _microphone.takePcm(
+            keepLast: speechSoFar + const Duration(milliseconds: 600)));
+    _stream = stream;
     final opening = _backend.openStream().then<String?>((id) {
       if (id == null) _streamSupported = false;
       return id;
     }, onError: (Object _) => null);
-    _streamOpening = opening;
-    _streamUpload = opening.then((id) async {
-      if (!identical(opening, _streamOpening)) {
-        // Dropped (or already sent) while opening.
-        if (id != null && _streamOpening == null && _streamId == null) {
-          unawaited(_backend.cancelStream(id).catchError((_) {}));
-        }
+    stream.opening = opening;
+    stream.upload = opening.then((id) async {
+      stream.id = id;
+      if (stream.dropped) {
+        if (id != null) unawaited(_backend.cancelStream(id).catchError((_) {}));
         return;
       }
-      _streamId = id;
-      if (id != null) await _sendChunk(id);
+      if (id != null) await _sendChunk(stream);
     });
   }
 
   void _uploadLive() {
-    final opening = _streamOpening;
-    if (opening == null) return;
-    final previous = _streamUpload ?? Future<void>.value();
-    _streamUpload = previous.then((_) async {
-      final id = await opening;
-      if (id != null && identical(opening, _streamOpening)) await _sendChunk(id);
+    final stream = _stream;
+    if (stream == null) return;
+    stream.upload = stream.upload.then((_) async {
+      if (stream.id != null && !stream.dropped) await _sendChunk(stream);
     });
   }
 
-  Future<void> _sendChunk(String id) async {
-    final pcm = _microphone.takePcm();
+  Future<void> _sendChunk(_LiveStream stream) async {
+    final id = stream.id;
+    if (id == null || stream.failed) return;
+    // A newer recording started (the turn already left): its audio is not ours.
+    final fresh = stream.gen == _micGen ? _microphone.takePcm() : Uint8List(0);
+    final pre = stream.preRoll;
+    stream.preRoll = null;
+    final pcm = pre == null || pre.isEmpty
+        ? fresh
+        : (BytesBuilder(copy: false)
+              ..add(pre)
+              ..add(fresh))
+            .takeBytes();
+    if (pcm.isEmpty) return;
     try {
       final partial = await _backend.appendStream(id, pcm);
       if (partial != null &&
           !isLikelyNoiseTranscript(partial) &&
-          _streamId == id) {
+          identical(stream, _stream)) {
         liveHeard = partial.trim();
         _notify();
       }
     } catch (_) {
       // Lost chunk: the stream no longer matches the recording.
-      if (_streamId == id) _streamFailed = true;
+      stream.failed = true;
     }
   }
 
-  bool _streamFailed = false;
-
   void _dropStream() {
-    final id = _streamId;
-    _streamId = null;
-    _streamOpening = null;
-    _streamUpload = null;
-    _streamFailed = false;
+    final stream = _stream;
+    _stream = null;
     liveHeard = null;
+    if (stream == null) return;
+    stream.dropped = true;
+    final id = stream.id;
     if (id != null) unawaited(_backend.cancelStream(id).catchError((_) {}));
   }
 
   /// Send the turn: the end of the live stream, or the whole file.
-  Future<VoiceTurn> _submit(XFile file) async {
-    // The VAD timer is stopped: no more chunks get chained meanwhile.
-    final opening = _streamOpening;
-    final id = opening == null ? null : await opening;
-    final upload = _streamUpload;
-    if (upload != null) await upload;
-    _streamOpening = null;
-    _streamUpload = null;
-    _streamId = null;
-    final failed = _streamFailed;
-    _streamFailed = false;
-    if (id != null && !failed) {
+  Future<VoiceTurn> _submit(XFile file, Uint8List tail, _LiveStream? stream,
+      {String? continues, int? voicedMs}) async {
+    final id = stream?.opening == null ? null : await stream!.opening;
+    if (stream != null) await stream.upload;
+    if (id != null && stream != null && !stream.failed) {
+      final pre = stream.preRoll;
+      final last = pre == null || pre.isEmpty
+          ? tail
+          : (BytesBuilder(copy: false)
+                ..add(pre)
+                ..add(tail))
+              .takeBytes();
       try {
-        return await _backend.finishStream(id, _microphone.takePcm(),
-            roleId: selectedRoleId, output: _output);
+        return await _backend.finishStream(id, last,
+            roleId: selectedRoleId,
+            output: _output,
+            continues: continues,
+            voicedMs: voicedMs);
       } on VoiceNothingHeard {
         rethrow; // The whole file would only be noise too.
       } catch (_) {
@@ -999,24 +1088,33 @@ class VoiceModeController extends ChangeNotifier {
     } else if (id != null) {
       unawaited(_backend.cancelStream(id).catchError((_) {}));
     }
-    return _backend.sendTurn(file, roleId: selectedRoleId, output: _output);
+    return _backend.sendTurn(file,
+        roleId: selectedRoleId,
+        output: _output,
+        continues: continues,
+        voicedMs: voicedMs);
   }
 
-  /// A turn is being closed and sent: nothing reopens the microphone meanwhile.
-  bool _submitting = false;
+  /// Wait before the one retry of a turn that did not reach the Bridge.
+  Duration retryDelay = const Duration(milliseconds: 800);
 
+  /// Bruno can continue the last turn: it left a moment ago and none of its
+  /// reply was heard yet (a pause cut the sentence; the rest goes with it).
+  bool _canContinue() {
+    final ended = _lastTurnEndedAt;
+    if (ended == null || _lastSubmit == null || _lastReplyStarted) return false;
+    return DateTime.now().difference(ended) <= vad.continueWithin;
+  }
+
+  /// Close the utterance and send it; the microphone listens again at once,
+  /// so what Bruno says right after the beep is not lost.
   Future<void> _finishUtterance() async {
-    if (_submitting) return;
-    _submitting = true;
-    try {
-      await _closeAndSend();
-    } finally {
-      _submitting = false;
-    }
-    await _listen();
-  }
-
-  Future<void> _closeAndSend() async {
+    if (_closing) return;
+    _closing = true;
+    final continues = _continues;
+    _continues = false;
+    final voicedMs = _microphone.activity?.voiced.inMilliseconds;
+    final recordedMs = _recordTime.inMilliseconds;
     _vadTimer?.cancel();
     _vadTimer = null;
     _recording = false;
@@ -1024,29 +1122,139 @@ class VoiceModeController extends ChangeNotifier {
     inputLevel = 0;
     // Instant local «recibido»: Bruno knows he was heard before any network.
     unawaited(_cue.received().catchError((_) {}));
-    final file = await _microphone.stop();
-    if (file == null) {
-      _dropStream();
+    XFile? file;
+    try {
+      file = await _microphone.stop();
+    } catch (_) {
+      file = null;
+    }
+    // Everything recorded so far belongs to this turn; later audio does not.
+    final tail = _microphone.takePcm();
+    _micGen++;
+    final stream = _stream;
+    _stream = null;
+    _closing = false;
+    if (file == null || _disposed) {
+      if (stream != null) {
+        stream.dropped = true;
+        final id = stream.id;
+        if (id != null) unawaited(_backend.cancelStream(id).catchError((_) {}));
+      }
+      liveHeard = null;
+      if (file == null && (voicedMs ?? 0) >= vad.minSpeech.inMilliseconds) {
+        _reportDrop('no_recording', recordedMs: recordedMs, voicedMs: voicedMs);
+      }
+      await _listen();
       return;
     }
+    final previous = continues ? _lastSubmit : null;
+    if (previous != null) _holdSpeech++;
+    _inFlight++;
     phase = VoicePhase.sending;
     statusText = 'Mandando…';
     _notify();
+    final submit = _sendTurn(file, tail, stream, previous,
+        voicedMs: voicedMs, recordedMs: recordedMs);
+    _lastSubmit = submit;
+    _lastTurnEndedAt = DateTime.now();
+    _lastReplyStarted = false;
+    await _listen();
+    await submit;
+  }
+
+  Future<VoiceTurn?> _sendTurn(XFile file, Uint8List tail, _LiveStream? stream,
+      Future<VoiceTurn?>? previous,
+      {int? voicedMs, required int recordedMs}) async {
+    String? continuesJob;
     try {
+      if (previous != null) continuesJob = (await previous)?.jobId;
       _heardNothing = false;
-      final turn = await _submit(file);
+      VoiceTurn turn;
+      try {
+        turn = await _submit(file, tail, stream,
+            continues: continuesJob, voicedMs: voicedMs);
+      } on VoiceNothingHeard {
+        rethrow;
+      } catch (_) {
+        // One retry with the whole recording (network hiccup, phone locked):
+        // what Bruno said is not thrown away at the first failure.
+        await Future<void>.delayed(retryDelay);
+        if (_disposed) return null;
+        turn = await _backend.sendTurn(file,
+            roleId: selectedRoleId,
+            output: _output,
+            continues: continuesJob,
+            voicedMs: voicedMs);
+      }
+      if (_disposed) return turn;
+      final replaced = turn.replacesJobId;
+      if (replaced != null) _supersede(replaced);
       liveHeard = null;
       _accept(turn, echo: true);
+      return turn;
     } on VoiceNothingHeard {
       // Only silence or noise (or a phrase made up from it): nothing is sent.
+      // The Bridge logs its metrics.
       liveHeard = null;
       _heardNothing = true;
       statusText = 'No escuché nada';
+      return null;
     } catch (_) {
       liveHeard = null;
       statusText = 'No te entendí, repetilo';
+      _reportDrop('lost_network', recordedMs: recordedMs, voicedMs: voicedMs);
+      return null;
+    } finally {
+      _inFlight--;
+      if (previous != null) _holdSpeech--;
+      if (!_disposed) {
+        if (_recording && !_speechDetected && !_speaking) {
+          final text = statusText;
+          _setListeningStatus();
+          if (_heardNothing || text == 'No te entendí, repetilo') {
+            statusText = text;
+          }
+        } else if (!_recording && !_speaking && muted) {
+          phase = VoicePhase.paused;
+          statusText = _pausedText();
+        }
+        if (_queue.isNotEmpty && !_speaking && !_speechDetected) {
+          unawaited(_drainSpeech());
+        }
+        _notify();
+      }
     }
   }
+
+  /// A continuation replaced this turn: its reply (and the cut line) go.
+  void _supersede(String jobId) {
+    _superseded.add(jobId);
+    _pending.removeWhere((p) => p.turn.jobId == jobId);
+    _queue.removeWhere((u) => u.jobId == jobId);
+    final reply = _replyLines.remove(jobId);
+    if (reply != null) lines.remove(reply);
+    final said = _brunoLines.remove(jobId);
+    if (said != null) lines.remove(said);
+  }
+
+  /// Metrics of something Bruno said that did not become a turn (no audio,
+  /// no text): the Bridge keeps them to find out why «it did not hear me».
+  void _reportDrop(String reason, {int? recordedMs, int? voicedMs}) {
+    final a = _microphone.activity;
+    final metrics = <String, Object?>{
+      'reason': reason,
+      'recorded_ms': recordedMs ?? _recordTime.inMilliseconds,
+      'voiced_ms': voicedMs ?? a?.voiced.inMilliseconds,
+      if (a != null) 'level_db': double.parse(a.levelDb.toStringAsFixed(1)),
+      if (a != null)
+        'noise_floor_db': double.parse(a.noiseFloorDb.toStringAsFixed(1)),
+      if (dropMode != null) 'mode': dropMode,
+    };
+    unawaited(_backend.reportDrop(metrics).catchError((_) {}));
+  }
+
+  /// «call» or «equipo» in the drop metrics.
+  String? dropMode;
 
   VoiceRole _roleFor(VoiceTurn turn) {
     return roles.firstWhere(
@@ -1142,11 +1350,14 @@ class VoiceModeController extends ChangeNotifier {
     try {
       for (final pending in List<_PendingReply>.from(_pending)) {
         final VoiceJobState state;
+        if (_superseded.contains(pending.turn.jobId)) continue;
         try {
           state = await _backend.job(pending.turn.jobId);
         } catch (_) {
           continue;
         }
+        // Replaced by a continuation meanwhile: its reply never goes.
+        if (!_pending.contains(pending)) continue;
         final role = _roleFor(pending.turn);
         if (state.isTerminal) {
           _pending.remove(pending);
@@ -1274,10 +1485,13 @@ class VoiceModeController extends ChangeNotifier {
   }
 
   Future<void> _drainSpeech() async {
+    // A continuation is on its way: the previous reply may be replaced.
+    if (_holdSpeech > 0) return;
     if (reading) {
       // Nothing is said aloud: mark it shown and keep the microphone as is.
       while (_queue.isNotEmpty) {
         final next = _queue.removeAt(0);
+        if (next.jobId != null) _lastReplyStarted = true;
         if (!next.isAck) lastReply = next.text;
         final noticeId = next.noticeId;
         if (noticeId != null) {
@@ -1295,6 +1509,7 @@ class VoiceModeController extends ChangeNotifier {
     await _stopListening(discard: true);
     while (_queue.isNotEmpty && !_disposed) {
       final next = _queue.removeAt(0);
+      if (next.jobId != null) _lastReplyStarted = true;
       // A fresh recording per utterance keeps leftover echo out of the turn.
       await _startBargeListening();
       await _say(next.role, next.text, firstAudio: next.firstAudio);

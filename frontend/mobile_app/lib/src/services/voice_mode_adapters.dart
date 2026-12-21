@@ -27,8 +27,13 @@ class ApiVoiceBackend implements VoiceBackend {
   Future<List<VoiceRole>> roles() => _api.listVoiceRoles();
 
   @override
-  Future<VoiceTurn> sendTurn(XFile audio, {String? roleId, String? output}) =>
-      _heard(() => _api.sendVoiceTurn(audio, roleId: roleId, output: output));
+  Future<VoiceTurn> sendTurn(XFile audio,
+          {String? roleId, String? output, String? continues, int? voicedMs}) =>
+      _heard(() => _api.sendVoiceTurn(audio,
+          roleId: roleId,
+          output: output,
+          continues: continues,
+          voicedMs: voicedMs));
 
   /// «Only noise» from the Bridge becomes [VoiceNothingHeard].
   static Future<VoiceTurn> _heard(Future<VoiceTurn> Function() send) async {
@@ -72,9 +77,16 @@ class ApiVoiceBackend implements VoiceBackend {
 
   @override
   Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
-          {String? roleId, String? output}) =>
-      _heard(() =>
-          _api.finishVoiceStream(streamId, pcm, roleId: roleId, output: output));
+          {String? roleId, String? output, String? continues, int? voicedMs}) =>
+      _heard(() => _api.finishVoiceStream(streamId, pcm,
+          roleId: roleId,
+          output: output,
+          continues: continues,
+          voicedMs: voicedMs));
+
+  @override
+  Future<void> reportDrop(Map<String, Object?> metrics) =>
+      _api.reportVoiceDrop(metrics);
 
   @override
   Future<void> cancelStream(String streamId) => _api.cancelVoiceStream(streamId);
@@ -173,6 +185,10 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
       noiseSuppress: true,
       autoGain: true,
       androidConfig: AndroidRecordConfig(
+        // Never start/stop Bluetooth SCO per turn: in the call Telecom routes
+        // (the car), in Equipo the output selector does. Stopping SCO when a
+        // turn ends used to be able to take the call audio away from the car.
+        manageBluetooth: false,
         // Echo-cancelled source: the reply playing on the speaker is
         // subtracted, so Bruno can talk over it.
         audioSource: overPlayback || callMode
@@ -346,10 +362,29 @@ final AudioContext callAudioContext = AudioContext(
   ),
 );
 
+/// Equipo outside the call: replies as voice communication, so the output
+/// Bruno picks (Altavoz, Auricular, Bluetooth) is the one that sounds and the
+/// echo-cancelled microphone hears them as echo, not as Bruno.
+final AudioContext equipoAudioContext = AudioContext(
+  android: const AudioContextAndroid(
+    isSpeakerphoneOn: false,
+    stayAwake: true,
+    contentType: AndroidContentType.speech,
+    usageType: AndroidUsageType.voiceCommunication,
+    audioFocus: AndroidAudioFocus.gainTransientMayDuck,
+    audioMode: AndroidAudioMode.inCommunication,
+  ),
+);
+
 class ChimeVoiceCue implements VoiceCue {
-  ChimeVoiceCue({AudioPlayer? player, bool callAudio = false})
+  ChimeVoiceCue(
+      {AudioPlayer? player, bool callAudio = false, bool equipoAudio = false})
       : _player = player ?? AudioPlayer() {
-    if (callAudio) unawaited(_player.setAudioContext(callAudioContext));
+    if (callAudio) {
+      unawaited(_player.setAudioContext(callAudioContext));
+    } else if (equipoAudio) {
+      unawaited(_player.setAudioContext(equipoAudioContext));
+    }
   }
 
   final AudioPlayer _player;
@@ -380,9 +415,14 @@ class ChimeVoiceCue implements VoiceCue {
 }
 
 class AudioPlayerVoiceSpeaker implements VoiceSpeaker {
-  AudioPlayerVoiceSpeaker({AudioPlayer? player, bool callAudio = false})
+  AudioPlayerVoiceSpeaker(
+      {AudioPlayer? player, bool callAudio = false, bool equipoAudio = false})
       : _player = player ?? AudioPlayer() {
-    if (callAudio) unawaited(_player.setAudioContext(callAudioContext));
+    if (callAudio) {
+      unawaited(_player.setAudioContext(callAudioContext));
+    } else if (equipoAudio) {
+      unawaited(_player.setAudioContext(equipoAudioContext));
+    }
   }
 
   final AudioPlayer _player;
