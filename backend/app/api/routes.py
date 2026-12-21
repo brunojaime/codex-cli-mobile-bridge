@@ -174,6 +174,7 @@ from backend.app.api.schemas import (
     SpeechRequest,
     VoiceRoleResponse,
     VoiceTextTurnRequest,
+    VoiceDropReport,
     VoiceDelegationMessageRequest,
     VoiceDelegationReplyResponse,
     VoiceDelegationRequest,
@@ -339,8 +340,11 @@ from backend.app.application.services.voice_delegation_service import (
     ROLE_NAMES as VOICE_DELEGATION_ROLES,
 )
 from backend.app.application.services.voice_speech_guard import (
-    audio_file_has_speech,
-    pcm_has_speech,
+    analyze_audio_file,
+    analyze_pcm,
+    configure_drop_log,
+    drop_log_path,
+    log_drop,
 )
 from backend.app.application.services.voice_stream_service import (
     SAMPLE_RATE as VOICE_STREAM_SAMPLE_RATE,
@@ -8135,9 +8139,13 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
             delegation=delegation,
             bridge_url=f"http://127.0.0.1:{settings.api_port}",
             speech_detector=(
-                audio_file_has_speech if settings.voice_mode_speech_guard else None
+                analyze_audio_file if settings.voice_mode_speech_guard else None
             ),
         )
+        if drop_log_path() is None:
+            configure_drop_log(
+                Path(settings.voice_mode_state_path).parent / "logs" / "voice-drops.jsonl"
+            )
         _VOICE_MODE_SERVICES[id(container)] = service
         _start_voice_rotation_loop(service)
         if delegation is not None:
@@ -8208,6 +8216,7 @@ def _voice_turn_response(turn) -> VoiceTurnResponse:
         job_id=turn.job_id,
         delegation_action=turn.delegation_action,
         delegation_id=turn.delegation_id,
+        replaces_job_id=getattr(turn, "replaces_job_id", None),
     )
 
 
@@ -8225,6 +8234,8 @@ async def post_voice_turn(
     audio: UploadFile = File(...),
     role_id: str | None = Form(default=None),
     output: str | None = Form(default=None),
+    continues: str | None = Form(default=None),
+    voiced_ms: int | None = Form(default=None),
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     service = _voice_mode_service(container)
@@ -8240,6 +8251,8 @@ async def post_voice_turn(
             content_type=audio.content_type,
             forced_role_id=role_id,
             output=output,
+            continues=continues,
+            client_voiced_ms=voiced_ms,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -8264,7 +8277,7 @@ def _voice_stream_service(container: AppContainer) -> VoiceStreamService:
             transcribe=container.audio_transcriber.transcribe,
             language=container.settings.voice_mode_language,
             speech_detector=(
-                pcm_has_speech if container.settings.voice_mode_speech_guard else None
+                analyze_pcm if container.settings.voice_mode_speech_guard else None
             ),
         )
         _VOICE_STREAMS[id(container)] = service
@@ -8313,15 +8326,21 @@ async def finish_voice_stream(
     request: Request,
     role_id: str | None = None,
     output: str | None = None,
+    continues: str | None = None,
+    voiced_ms: int | None = None,
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     voice = _voice_mode_service(container)
     service = _voice_stream_service(container)
     body = await _voice_stream_body(request, container)
     try:
-        transcript = await run_in_threadpool(service.finish, stream_id, body)
+        transcript = await run_in_threadpool(
+            lambda: service.finish(stream_id, body, client_voiced_ms=voiced_ms)
+        )
         turn = await run_in_threadpool(
-            voice.submit_text, transcript, forced_role_id=role_id, output=output
+            lambda: voice.submit_text(
+                transcript, forced_role_id=role_id, output=output, continues=continues
+            )
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Voice stream not found.") from exc
@@ -8368,10 +8387,33 @@ async def post_voice_turn_text(
             forced_role_id=payload.role_id,
             output=payload.output,
             origin=payload.origin,
+            continues=payload.continues,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _voice_turn_response(turn)
+
+
+@router.post("/voice/drops", status_code=204)
+async def post_voice_drop(
+    payload: VoiceDropReport,
+    container: AppContainer = Depends(get_container),
+) -> Response:
+    """The phone discarded (or lost) something Bruno said: metrics only, no audio."""
+    _voice_mode_service(container)  # 404 when voice mode is disabled
+    log_drop(
+        payload.reason,
+        source="phone",
+        dropped=payload.dropped,
+        recorded_ms=payload.recorded_ms,
+        voiced_ms=payload.voiced_ms,
+        level_db=payload.level_db,
+        noise_floor_db=payload.noise_floor_db,
+        app_build=payload.app_build,
+        mode=payload.mode,
+        detail=payload.detail,
+    )
+    return Response(status_code=204)
 
 
 @router.get("/voice/board")
