@@ -209,10 +209,12 @@ bool voiceTurnStarted(VoiceActivityTracker a, VoiceVadSettings vad) =>
 bool voiceTurnEnded(VoiceActivityTracker a, VoiceVadSettings vad) =>
     a.voiced > Duration.zero && a.sinceVoice >= vad.voiceEndSilence;
 
-/// Barge-in over the app's own reply: sustained human voice that is also
-/// loud (what is left of the reply after echo cancellation is quieter).
-bool voiceBargeIn(VoiceActivityTracker a, VoiceVadSettings vad) =>
-    a.voiceRun >= vad.bargeMinSpeech && a.peakDb > vad.bargeThresholdDb;
+/// One tick of barge-in over the app's own reply: human voice right now and
+/// loud (what is left of the reply after echo cancellation is quieter). It
+/// must hold for [VoiceVadSettings.bargeMinSpeech], tick after tick, exactly
+/// like the volume rule before, so it never interrupts more than it did.
+bool voiceBargeTick(VoiceActivityTracker a, VoiceVadSettings vad) =>
+    a.talking && a.peakDb > vad.bargeThresholdDb;
 
 class _PendingReply {
   _PendingReply(this.turn, this.sentAt, [this.seq = 0]);
@@ -800,10 +802,16 @@ class VoiceModeController extends ChangeNotifier {
   Future<void> _onVoiceActivityTick(VoiceActivityTracker a) async {
     _recordTime += vad.tick;
     if (_speaking && !_speechDetected) {
-      if (voiceBargeIn(a, vad)) {
-        _speechDetected = true;
-        _openStream(a.voiceRun);
-        await _interruptSpeech();
+      if (voiceBargeTick(a, vad)) {
+        _speechTime += vad.tick;
+        if (_speechTime >= vad.bargeMinSpeech) {
+          _speechDetected = true;
+          _silenceTime = Duration.zero;
+          _openStream(_speechTime);
+          await _interruptSpeech();
+        }
+      } else {
+        _speechTime = Duration.zero;
       }
       return;
     }
