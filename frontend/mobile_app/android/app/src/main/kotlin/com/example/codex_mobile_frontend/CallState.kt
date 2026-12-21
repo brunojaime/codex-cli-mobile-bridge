@@ -25,6 +25,9 @@ object CallState {
         private set
     @Volatile var muted: Boolean = false
         private set
+    /** Quick answers the role proposed (tap = say it); empty when none. */
+    @Volatile var options: List<String> = emptyList()
+        private set
 
     private val main = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
@@ -45,6 +48,7 @@ object CallState {
         heard = null
         reply = null
         muted = false
+        options = emptyList()
         changed()
     }
 
@@ -63,6 +67,11 @@ object CallState {
         val label = values["role"] as? String
         if (!label.isNullOrBlank()) roleLabel = label
         (values["role_id"] as? String)?.let { roleId = it }
+        options = (values["options"] as? String)
+            ?.split("\n")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
         changed()
     }
 
@@ -70,6 +79,7 @@ object CallState {
         if (!active) return
         active = false
         roleId = null
+        options = emptyList()
         changed()
     }
 

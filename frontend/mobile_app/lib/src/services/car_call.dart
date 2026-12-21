@@ -62,6 +62,9 @@ String carCallStatus(VoiceModeController controller) {
 /// the role's last answer and whether the microphone is off.
 Map<String, Object?> carCallState(VoiceModeController controller) {
   final role = controller.activeRole;
+  // Quick answers the role proposed ([[opciones: …]]): buttons on the phone
+  // call screen and in the car. The line itself is never read aloud.
+  final options = controller.decisionLine?.options ?? const <String>[];
   return <String, Object?>{
     'status': controller.phase == VoicePhase.listening &&
             (controller.statusText?.startsWith('No escuché') ?? false)
@@ -70,6 +73,8 @@ Map<String, Object?> carCallState(VoiceModeController controller) {
     'heard': controller.liveHeard ?? controller.lastHeard,
     'reply': controller.lastReply,
     'muted': controller.muted,
+    // One line per option (a plain string keeps the change check simple).
+    'options': options.join('\n'),
     if (role != null) 'role': role.name,
     if (role != null) 'role_id': role.id,
   };
@@ -102,7 +107,7 @@ class CarCallSession {
         // Talking over the reply cuts it, as on the phone.
         bargeIn: true,
         initialRoleId: roleId,
-      );
+      )..dropMode = 'call';
 
   VoiceModeController? get controller => _controller;
 
@@ -159,6 +164,16 @@ class CarCallSession {
       case 'send':
         // «Enviar» on the phone call screen, the notification or the car.
         await controller?.sendNow();
+        return null;
+      case 'option':
+        // A quick answer tapped on the phone call screen or in the car:
+        // exactly as if Bruno said it.
+        final text = call.arguments as String?;
+        final line = controller?.decisionLine;
+        if (controller != null && line != null && text != null &&
+            line.options.contains(text)) {
+          await controller.chooseOption(line, text);
+        }
         return null;
       case 'switchRole':
         final role = (call.arguments as Map?)?['role_id'] as String?;

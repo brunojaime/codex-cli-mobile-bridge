@@ -2653,10 +2653,12 @@ class ApiClient {
   }
 
   Future<VoiceTurn> finishVoiceStream(String streamId, Uint8List pcm,
-      {String? roleId, String? output}) async {
+      {String? roleId, String? output, String? continues, int? voicedMs}) async {
     final query = <String, String>{
       if (roleId != null) 'role_id': roleId,
       if (output != null) 'output': output,
+      if (continues != null) 'continues': continues,
+      if (voicedMs != null) 'voiced_ms': '$voicedMs',
     };
     final uri = Uri.parse(
             '$baseUrl/voice/stream/${Uri.encodeComponent(streamId)}/finish')
@@ -2670,6 +2672,16 @@ class ApiClient {
       throw VoiceTurnException(response.statusCode, response.body);
     }
     return VoiceTurn.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  /// Something Bruno said was discarded or lost on the phone: metrics only
+  /// (durations, levels, reason), never audio or text.
+  Future<void> reportVoiceDrop(Map<String, Object?> metrics) async {
+    await _client.post(
+      Uri.parse('$baseUrl/voice/drops'),
+      headers: const <String, String>{'Content-Type': 'application/json'},
+      body: jsonEncode(metrics),
+    );
   }
 
   Future<void> cancelVoiceStream(String streamId) async {
@@ -2695,11 +2707,13 @@ class ApiClient {
   }
 
   Future<VoiceTurn> sendVoiceTurn(XFile audioFile,
-      {String? roleId, String? output}) async {
+      {String? roleId, String? output, String? continues, int? voicedMs}) async {
     final request = http.MultipartRequest(
       'POST',
       Uri.parse('$baseUrl/voice/turn'),
     );
+    if (continues != null) request.fields['continues'] = continues;
+    if (voicedMs != null) request.fields['voiced_ms'] = '$voicedMs';
     if (roleId != null) {
       request.fields['role_id'] = roleId;
     }

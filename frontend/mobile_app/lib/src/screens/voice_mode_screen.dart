@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/voice_mode.dart';
 import '../services/android_audio_focus_controller.dart';
 import '../services/delegated_notice_preference.dart';
+import '../services/voice_audio_output.dart';
 import '../services/voice_mode_controller.dart';
 
 /// Remembers whether Bruno last talked or typed to the team.
@@ -105,6 +106,7 @@ class VoiceModeScreen extends StatefulWidget {
     this.bluetoothEvery = const Duration(seconds: 4),
     this.forceListen = false,
     this.onStartCall,
+    this.audioRouter = const AndroidVoiceAudioRouter(),
   });
 
   final VoiceModeController Function() controllerFactory;
@@ -127,6 +129,9 @@ class VoiceModeScreen extends StatefulWidget {
   /// Android: continue the conversation as a call (Android Auto, Bluetooth).
   final Future<bool> Function(String roleId, String? roleLabel)? onStartCall;
 
+  /// Where the replies sound outside the call (Altavoz, Auricular, Bluetooth).
+  final VoiceAudioRouter audioRouter;
+
   @override
   State<VoiceModeScreen> createState() => _VoiceModeScreenState();
 }
@@ -139,8 +144,14 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
   Timer? _bluetoothTimer;
   bool _bluetooth = false;
 
-  /// Reading: the controls fold into one line so the text gets the screen.
+  /// The controls (voz/texto, escuchar/leer, avisos) fold into one line;
+  /// always folded when the screen opens, open only when Bruno unfolds them.
   bool _collapsed = true;
+
+  /// Output of the spoken replies and what can be picked right now.
+  VoiceAudioOutput _output = VoiceAudioOutput.speaker;
+  bool _bluetoothOutput = false;
+  bool _earpiece = true;
 
   @override
   void initState() {
@@ -158,10 +169,8 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
   }
 
   Future<void> _open() async {
-    // The panel preference never holds the screen back.
-    unawaited(widget.panelStore.readCollapsed().then((value) {
-      if (mounted && value != _collapsed) setState(() => _collapsed = value);
-    }).catchError((_) {}));
+    // The output is picked alongside; it never holds the screen back.
+    unawaited(_chooseOutput().catchError((_) {}));
     try {
       final input = await widget.inputModeStore.read();
       await _controller.setInputMode(input);
@@ -176,11 +185,51 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     } catch (_) {}
     if (!mounted) return;
     await _controller.start();
+    // The players set their audio mode when created: route again after them.
+    unawaited(widget.audioRouter.apply(_output));
     _bluetoothTimer = Timer.periodic(widget.bluetoothEvery, (_) async {
       final now = await widget.bluetoothProbe().catchError((_) => false);
       if (now && !_bluetooth && mounted) await _carMode();
       _bluetooth = now;
+      await _followBluetooth();
     });
+  }
+
+  /// Bruno's last choice if it can be used now; else Bluetooth when
+  /// connected, else the loudspeaker (never the earpiece by default).
+  Future<void> _chooseOutput() async {
+    final router = widget.audioRouter;
+    _bluetoothOutput = await router.bluetoothAvailable().catchError((_) => false);
+    _earpiece = await router.earpieceAvailable().catchError((_) => true);
+    var output = defaultVoiceOutput(
+        bluetooth: _bluetoothOutput, remembered: await router.readChoice());
+    if (output == VoiceAudioOutput.earpiece && !_earpiece) {
+      output = VoiceAudioOutput.speaker;
+    }
+    _output = output;
+    await router.apply(output);
+    if (mounted) setState(() {});
+  }
+
+  /// The car or a headset connected (it takes the audio) or went away.
+  Future<void> _followBluetooth() async {
+    final available =
+        await widget.audioRouter.bluetoothAvailable().catchError((_) => false);
+    if (!mounted || available == _bluetoothOutput) return;
+    _bluetoothOutput = available;
+    if (available) {
+      _output = VoiceAudioOutput.bluetooth;
+    } else if (_output == VoiceAudioOutput.bluetooth) {
+      _output = VoiceAudioOutput.speaker;
+    }
+    await widget.audioRouter.apply(_output);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _pickOutput(VoiceAudioOutput output) async {
+    setState(() => _output = output);
+    unawaited(widget.audioRouter.writeChoice(output));
+    await widget.audioRouter.apply(output);
   }
 
   /// In the car: talk and listen, without touching the screen.
@@ -205,6 +254,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
   @override
   void dispose() {
     _bluetoothTimer?.cancel();
+    unawaited(widget.audioRouter.release());
     if (widget.keepScreenOn) {
       unawaited(AndroidAudioFocusController.setKeepScreenOn(false)
           .catchError((_) {}));
@@ -237,7 +287,6 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
 
   void _togglePanel() {
     setState(() => _collapsed = !_collapsed);
-    unawaited(widget.panelStore.writeCollapsed(_collapsed));
   }
 
   /// «Texto · Leer · Semi · 3 pendientes (+2)»: what is on, in one line.
@@ -281,9 +330,8 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     unawaited(_controller.sendText(text));
   }
 
-  /// Roles (with their pending count), talk/type, listen/read, notices.
+  /// Talk/type, listen/read, notices: inside the folded panel.
   List<Widget> _controls(VoiceModeController c) => <Widget>[
-        _RoleChips(controller: c, carMode: _bluetooth),
         _ModeToggles(
           input: c.inputMode,
           output: c.outputMode,
@@ -333,21 +381,19 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                 label: 'Equipo',
                 child: Column(
                   children: <Widget>[
-                    SizedBox(height: c.reading ? 4 : 12),
-                    if (c.reading)
-                      _ControlsPanel(
-                        collapsed: _collapsed,
-                        summary: _summary(c),
-                        color: color,
-                        pending: c.resultsSupported
-                            ? c.resultsFor(c.currentRoleId).length
-                            : 0,
-                        onPending: () => unawaited(_showPending()),
-                        onToggle: _togglePanel,
-                        children: _controls(c),
-                      )
-                    else
-                      ..._controls(c),
+                    SizedBox(height: c.reading ? 4 : 8),
+                    _RoleChips(controller: c, carMode: _bluetooth),
+                    _ControlsPanel(
+                      collapsed: _collapsed,
+                      summary: _summary(c),
+                      color: color,
+                      pending: c.resultsSupported
+                          ? c.resultsFor(c.currentRoleId).length
+                          : 0,
+                      onPending: () => unawaited(_showPending()),
+                      onToggle: _togglePanel,
+                      children: _controls(c),
+                    ),
                     if (c.reading)
                       _ReadingStatus(
                         roleName: role?.name ?? '',
@@ -375,15 +421,16 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                               ),
                             ),
                             if (!c.typing) ...<Widget>[
-                              const SizedBox(height: 18),
+                              // Smaller while the controls are unfolded.
+                              SizedBox(height: _collapsed ? 18 : 8),
                               _Orb(
                                 color: color,
                                 phase: c.phase,
                                 level: c.inputLevel,
                                 t: _pulse.value,
-                                size: 130,
+                                size: _collapsed ? 130 : 84,
                               ),
-                              const SizedBox(height: 18),
+                              SizedBox(height: _collapsed ? 18 : 8),
                             ] else
                               const SizedBox(height: 6),
                             Padding(
@@ -417,10 +464,13 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                           onOption: (line, option) =>
                               unawaited(c.chooseOption(line, option))),
                     ),
-                    // «Enviar»: what Bruno said goes now and the role works
-                    // (it also goes by itself when he stops talking).
-                    if (!c.typing && !c.muted)
-                      _SendButton(onTap: () => unawaited(c.sendNow())),
+                    if (!c.reading && !c.typing)
+                      _OutputSelector(
+                        output: _output,
+                        bluetooth: _bluetoothOutput,
+                        earpiece: _earpiece,
+                        onPick: (o) => unawaited(_pickOutput(o)),
+                      ),
                     if (c.typing)
                       _Composer(
                           controller: _text,
@@ -430,6 +480,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                       _CompactVoiceBar(
                         muted: c.muted,
                         onMute: () => unawaited(c.toggleMute()),
+                        onSend: () => unawaited(c.sendNow()),
                         onClose: () => Navigator.of(context).maybePop(),
                       )
                     else
@@ -437,6 +488,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                         padding: const EdgeInsets.only(bottom: 16, top: 8),
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
                             _BigButton(
                               key: const ValueKey('voice-mode-mute'),
@@ -444,12 +496,25 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                               label: c.muted ? 'Activar' : 'Silenciar',
                               onTap: () => unawaited(c.toggleMute()),
                             ),
+                            // «Enviar»: what Bruno said goes now and the role
+                            // works (it also goes by itself when he stops).
+                            _BigButton(
+                              key: const ValueKey('voice-mode-send'),
+                              icon: Icons.send,
+                              label: 'Enviar',
+                              showLabel: false,
+                              color: _sendGreen,
+                              onTap: c.muted
+                                  ? null
+                                  : () => unawaited(c.sendNow()),
+                            ),
                             if (widget.onStartCall != null &&
                                 c.currentRoleId != null)
                               _BigButton(
                                 key: const ValueKey('voice-mode-call'),
-                                icon: Icons.phone_in_talk,
+                                icon: Icons.phone_forwarded,
                                 label: 'Llamada',
+                                color: _callBlue,
                                 onTap: () => unawaited(_startCall(c)),
                               ),
                             _BigButton(
@@ -1048,11 +1113,13 @@ class _CompactVoiceBar extends StatelessWidget {
   const _CompactVoiceBar({
     required this.muted,
     required this.onMute,
+    required this.onSend,
     required this.onClose,
   });
 
   final bool muted;
   final VoidCallback onMute;
+  final VoidCallback onSend;
   final VoidCallback onClose;
 
   @override
@@ -1071,6 +1138,18 @@ class _CompactVoiceBar extends StatelessWidget {
             ),
             icon: Icon(muted ? Icons.mic_off : Icons.mic),
             label: Text(muted ? 'Activar' : 'Silenciar'),
+          ),
+          const SizedBox(width: 10),
+          IconButton.filled(
+            key: const ValueKey('voice-mode-send'),
+            onPressed: muted ? null : onSend,
+            tooltip: 'Enviar',
+            style: IconButton.styleFrom(
+              backgroundColor: _sendGreen,
+              foregroundColor: Colors.white,
+              minimumSize: const Size(48, 48),
+            ),
+            icon: const Icon(Icons.send, semanticLabel: 'Enviar lo que dije'),
           ),
           const Spacer(),
           IconButton(
@@ -1453,71 +1532,118 @@ class _Caption extends StatelessWidget {
   }
 }
 
-/// Big, obvious «Enviar» for the voice mode.
-class _SendButton extends StatelessWidget {
-  const _SendButton({required this.onTap});
+const Color _sendGreen = Color(0xFF2FBF71);
+const Color _callBlue = Color(0xFF3B6FD8);
 
-  final VoidCallback onTap;
+/// Where the replies sound: Altavoz, Auricular and (connected) Bluetooth.
+class _OutputSelector extends StatelessWidget {
+  const _OutputSelector({
+    required this.output,
+    required this.bluetooth,
+    required this.earpiece,
+    required this.onPick,
+  });
+
+  final VoiceAudioOutput output;
+  final bool bluetooth;
+  final bool earpiece;
+  final ValueChanged<VoiceAudioOutput> onPick;
 
   @override
   Widget build(BuildContext context) {
+    final options = <VoiceAudioOutput>[
+      VoiceAudioOutput.speaker,
+      if (earpiece) VoiceAudioOutput.earpiece,
+      if (bluetooth) VoiceAudioOutput.bluetooth,
+    ];
+    IconData icon(VoiceAudioOutput o) => switch (o) {
+          VoiceAudioOutput.speaker => Icons.volume_up,
+          VoiceAudioOutput.earpiece => Icons.hearing,
+          VoiceAudioOutput.bluetooth => Icons.bluetooth_audio,
+        };
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
-      child: SizedBox(
-        width: double.infinity,
-        height: 56,
-        child: FilledButton.icon(
-          key: const ValueKey('voice-mode-send'),
-          onPressed: onTap,
-          style: FilledButton.styleFrom(
-            backgroundColor: const Color(0xFF2FBF71),
-            foregroundColor: Colors.white,
-            textStyle:
-                const TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
-            shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(32)),
-          ),
-          icon: const Icon(Icons.send, size: 28),
-          label: const Text('Enviar'),
+      key: const ValueKey('voice-output-selector'),
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+      child: Semantics(
+        label: 'Salida de audio',
+        child: Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 8,
+          children: <Widget>[
+            for (final o in options)
+              ChoiceChip(
+                key: ValueKey('voice-output-${o.name}'),
+                selected: o == output,
+                showCheckmark: false,
+                avatar: Icon(icon(o),
+                    size: 18,
+                    color: o == output ? Colors.white : Colors.white70),
+                label: Text(o.label),
+                labelStyle: TextStyle(
+                    color: o == output ? Colors.white : Colors.white70),
+                selectedColor: Colors.white24,
+                backgroundColor: Colors.white.withValues(alpha: 0.06),
+                side: const BorderSide(color: Colors.white12),
+                onSelected: (_) => onPick(o),
+              ),
+          ],
         ),
       ),
     );
   }
 }
 
+/// Round button of the bottom row (label under it unless [showLabel] is off;
+/// the label still names it for TalkBack).
 class _BigButton extends StatelessWidget {
   const _BigButton({
     super.key,
     required this.icon,
     required this.label,
     required this.onTap,
+    this.color,
+    this.showLabel = true,
   });
 
   final IconData icon;
   final String label;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
+  final Color? color;
+  final bool showLabel;
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        Material(
-          color: Colors.white12,
-          shape: const CircleBorder(),
-          child: InkWell(
-            customBorder: const CircleBorder(),
-            onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.all(22),
-              child: Icon(icon,
-                  color: Colors.white, size: 34, semanticLabel: label),
+    final enabled = onTap != null;
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: label,
+      excludeSemantics: true,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Material(
+            color: enabled
+                ? (color ?? Colors.white12)
+                : (color ?? Colors.white).withValues(alpha: 0.12),
+            shape: const CircleBorder(),
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: onTap,
+              child: Padding(
+                padding: const EdgeInsets.all(18),
+                child: Icon(icon,
+                    color: enabled ? Colors.white : Colors.white38, size: 28),
+              ),
             ),
           ),
-        ),
-        const SizedBox(height: 8),
-        Text(label, style: const TextStyle(color: Colors.white70)),
-      ],
+          const SizedBox(height: 6),
+          if (showLabel)
+            Text(label, style: const TextStyle(color: Colors.white70))
+          else
+            const SizedBox(height: 20),
+        ],
+      ),
     );
   }
 }

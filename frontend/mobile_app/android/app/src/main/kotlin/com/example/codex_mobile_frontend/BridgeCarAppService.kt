@@ -7,6 +7,7 @@ import androidx.car.app.CarContext
 import androidx.car.app.CarToast
 import androidx.car.app.Screen
 import androidx.car.app.Session
+import androidx.car.app.constraints.ConstraintManager
 import androidx.car.app.model.Action
 import androidx.car.app.model.Header
 import androidx.car.app.model.ItemList
@@ -25,8 +26,11 @@ import java.util.concurrent.Executors
  * Android Auto screen (calling category): the four roles with their pending
  * results. Tapping a role starts the call with it; Android Auto then shows its
  * own in-call screen (its mute also sends what was said). Back on this app's
- * screen during a call: a big «Enviar» and «Colgar». Results arrive as
- * messages (notifications) separately.
+ * screen during a call: a big «Enviar» and «Colgar». When the role proposes
+ * quick answers ([[opciones: …]]) they show as rows on a screen pushed over
+ * it (tap = say it); it is popped when answered or replaced, so the template
+ * step quota never runs out during a long call. Results arrive as messages
+ * (notifications) separately.
  */
 class BridgeCarAppService : CarAppService() {
     override fun createHostValidator(): HostValidator {
@@ -59,8 +63,18 @@ class RolesScreen(carContext: CarContext) : Screen(carContext) {
         if (now != shownCall) invalidate()
     }
 
+    /** Options shown on the pushed screen (empty: none on top). */
+    private var pushedOptions: List<String> = emptyList()
+    private val optionsListener: () -> Unit = { followOptions() }
+
     init {
         refresh()
+        CallState.addListener(optionsListener)
+        lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                CallState.removeListener(optionsListener)
+            }
+        })
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 CallState.addListener(callListener)
@@ -182,6 +196,18 @@ class RolesScreen(carContext: CarContext) : Screen(carContext) {
             .build()
     }
 
+    /** The role's quick answers: push them over the call screen, pop when gone. */
+    private fun followOptions() {
+        val wanted = if (CallState.active) CallState.options else emptyList()
+        if (wanted == pushedOptions) return
+        val manager = screenManager
+        if (manager.top is CallOptionsScreen) manager.pop()
+        pushedOptions = wanted
+        if (wanted.isNotEmpty()) {
+            manager.push(CallOptionsScreen(carContext, CallState.roleLabel, wanted))
+        }
+    }
+
     private fun command(action: String) {
         try {
             carContext.startService(
@@ -195,5 +221,60 @@ class RolesScreen(carContext: CarContext) : Screen(carContext) {
     private fun call(role: CarRole) {
         CarBridge.startCall(carContext, role.id, role.name)
         CarToast.makeText(carContext, "Llamando a ${role.name}…", CarToast.LENGTH_SHORT).show()
+    }
+}
+
+/**
+ * The role's quick answers during the call, as rows (as many as the car
+ * allows; the first ones). Tapping one is the same as saying it.
+ */
+class CallOptionsScreen(
+    carContext: CarContext,
+    private val roleLabel: String,
+    private val options: List<String>,
+) : Screen(carContext) {
+    override fun onGetTemplate(): Template {
+        val limit = try {
+            carContext.getCarService(ConstraintManager::class.java)
+                .getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_LIST)
+        } catch (error: Exception) {
+            MAX_OPTIONS
+        }
+        val items = ItemList.Builder()
+        for (option in options.take(minOf(limit, MAX_OPTIONS))) {
+            items.addItem(
+                Row.Builder()
+                    .setTitle(option)
+                    .setOnClickListener { answer(option) }
+                    .build(),
+            )
+        }
+        return ListTemplate.Builder()
+            .setHeader(
+                Header.Builder()
+                    .setTitle("Respondé a ${roleLabel}")
+                    .setStartHeaderAction(Action.BACK)
+                    .build(),
+            )
+            .setSingleList(items.build())
+            .build()
+    }
+
+    private fun answer(option: String) {
+        try {
+            carContext.startService(
+                Intent(carContext, CarCallService::class.java)
+                    .setAction(CarCallService.ACTION_OPTION)
+                    .putExtra(CarCallService.EXTRA_OPTION, option),
+            )
+            CarToast.makeText(carContext, option, CarToast.LENGTH_SHORT).show()
+        } catch (error: Exception) {
+            CarToast.makeText(carContext, "No pude hablar con la llamada", CarToast.LENGTH_SHORT).show()
+        }
+    }
+
+    companion object {
+        /** The Bridge sends at most four. */
+        const val MAX_OPTIONS = 4
     }
 }

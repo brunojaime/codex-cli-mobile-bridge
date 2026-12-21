@@ -45,6 +45,7 @@ class VoiceTurn {
     required this.message,
     required this.sessionId,
     required this.jobId,
+    this.replacesJobId,
   });
 
   factory VoiceTurn.fromJson(Map<String, dynamic> json) {
@@ -58,6 +59,7 @@ class VoiceTurn {
       message: json['message'] as String? ?? '',
       sessionId: json['session_id'] as String,
       jobId: json['job_id'] as String,
+      replacesJobId: json['replaces_job_id'] as String?,
     );
   }
 
@@ -70,6 +72,10 @@ class VoiceTurn {
   final String message;
   final String sessionId;
   final String jobId;
+
+  /// Continuation: this turn joined the previous one (cut at a pause), whose
+  /// reply no longer goes.
+  final String? replacesJobId;
 
   Color get color => colorFromHex(colorHex);
 }
