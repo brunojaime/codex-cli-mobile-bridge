@@ -23,7 +23,7 @@ from typing import Callable
 from uuid import uuid4
 
 from backend.app.application.services.voice_speech_guard import (
-    NoSpeechError,
+    check_speech,
     check_transcript,
     is_noise_transcript,
 )
@@ -67,7 +67,7 @@ class VoiceStreamService:
         language: str | None = "es",
         run_in_background: Callable[[Callable[[], None]], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
-        speech_detector: Callable[[bytes], bool | None] | None = None,
+        speech_detector: Callable[[bytes], object] | None = None,
     ) -> None:
         self._transcribe = transcribe
         self._speech_detector = speech_detector
@@ -108,7 +108,9 @@ class VoiceStreamService:
             self._background(lambda: self._run_partial(stream))
         return view
 
-    def finish(self, stream_id: str, pcm: bytes) -> str:
+    def finish(
+        self, stream_id: str, pcm: bytes, *, client_voiced_ms: int | None = None
+    ) -> str:
         """Close the stream and return the transcript of the whole utterance."""
         with self._lock:
             stream = self._get(stream_id)
@@ -118,10 +120,13 @@ class VoiceStreamService:
             audio = bytes(stream.audio)
         if not audio:
             raise ValueError("Empty voice stream.")
-        if self._speech_detector is not None and self._speech_detector(audio) is False:
-            logger.info("voice stream dropped: no human voice in the audio")
-            raise NoSpeechError("audio")
-        return check_transcript(self._transcribe_pcm(audio).strip())
+        report = check_speech(
+            self._speech_detector, audio,
+            client_voiced_ms=client_voiced_ms, route="stream",
+        )
+        return check_transcript(
+            self._transcribe_pcm(audio).strip(), report=report, route="stream"
+        )
 
     def cancel(self, stream_id: str) -> None:
         with self._lock:

@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 import re
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -33,6 +35,9 @@ from uuid import uuid4
 DEFAULT_ROLE_ID = "encargado"
 CONTINUITY_WINDOW = timedelta(minutes=15)
 IDLE_ROTATION = timedelta(hours=2)
+# Una continuación sólo une turnos recientes (un corte en una pausa).
+CONTINUATION_MAX_SECONDS = 90
+logger = logging.getLogger(__name__)
 SUMMARY_MESSAGES = 16
 SUMMARY_MESSAGE_CHARS = 1500
 SUMMARY_TIMEOUT_SECONDS = 45.0
@@ -318,6 +323,8 @@ class VoiceTurn:
     job_id: str
     delegation_action: str | None = None
     delegation_id: str | None = None
+    # Continuación: este turno reemplaza al anterior (cortado en una pausa).
+    replaces_job_id: str | None = None
 
 
 
@@ -377,6 +384,9 @@ class VoiceModeService:
         self._delegation = delegation
         self._bridge_url = bridge_url or "http://127.0.0.1:8000"
         self._local_replies: dict[str, dict] = {}
+        # Últimos turnos hablados: un turno cortado en una pausa se une con lo
+        # que Bruno sigue diciendo (continuación) en vez de quedar suelto.
+        self._recent_turns: dict[str, dict] = {}
 
     @property
     def delegation(self):
@@ -649,13 +659,20 @@ class VoiceModeService:
         forced_role_id: str | None = None,
         output: str | None = None,
         origin: str | None = None,
+        continues: str | None = None,
     ) -> VoiceTurn:
         transcript = (transcript or "").strip()
         if not transcript:
             raise ValueError("Empty voice message.")
-        offered = self._offer_reply(transcript, output=output)
-        if offered is not None:
-            return offered
+        previous = self._take_continuation(continues)
+        if previous is not None:
+            # Lo anterior se cortó en una pausa: un solo pedido con todo junto.
+            transcript = f"{previous['transcript'].rstrip()} {transcript}".strip()
+            forced_role_id = previous["role_id"]
+        else:
+            offered = self._offer_reply(transcript, output=output)
+            if offered is not None:
+                return offered
         with self._lock:
             role, source, message = self.resolve_role(
                 transcript, forced_role_id=forced_role_id
@@ -674,6 +691,7 @@ class VoiceModeService:
             if origin == CAR_ORIGIN:
                 remember_car_job(state, job.id, role.id)
             self._save_state(state)
+            self._remember_turn(job.id, role.id, transcript)
         return VoiceTurn(
             role=role,
             role_source=source,
@@ -681,7 +699,34 @@ class VoiceModeService:
             message=message,
             session_id=session_id,
             job_id=job.id,
+            replaces_job_id=previous["job_id"] if previous is not None else None,
         )
+
+    # -- continuación de un turno cortado ---------------------------------------
+    def _remember_turn(self, job_id: str, role_id: str, transcript: str) -> None:
+        self._recent_turns[job_id] = {
+            "job_id": job_id,
+            "role_id": role_id,
+            "transcript": transcript,
+            "at": time.monotonic(),
+        }
+        if len(self._recent_turns) > 40:
+            for key in list(self._recent_turns)[:20]:
+                self._recent_turns.pop(key, None)
+
+    def _take_continuation(self, job_id: str | None) -> dict | None:
+        """The turn [job_id] continues, its reply cancelled if still running."""
+        if not job_id:
+            return None
+        previous = self._recent_turns.get(job_id)
+        if previous is None or time.monotonic() - previous["at"] > CONTINUATION_MAX_SECONDS:
+            return None
+        self._recent_turns.pop(job_id, None)
+        try:
+            self._message_service.cancel_job(job_id)
+        except Exception:  # Already done or not cancellable: the new turn still goes.
+            logger.info("continuation: could not cancel job %s", job_id)
+        return previous
 
     def _touch(self, state: dict, role: VoiceRole) -> None:
         now = self._now().isoformat()
@@ -966,8 +1011,13 @@ class VoiceModeService:
         content_type: str | None = None,
         forced_role_id: str | None = None,
         output: str | None = None,
+        continues: str | None = None,
+        client_voiced_ms: int | None = None,
     ) -> VoiceTurn:
-        check_speech(self._speech_detector, Path(audio_path))
+        report = check_speech(
+            self._speech_detector, Path(audio_path),
+            client_voiced_ms=client_voiced_ms, route="turn",
+        )
         transcript = self._transcribe(
             Path(audio_path),
             filename=filename,
@@ -975,9 +1025,10 @@ class VoiceModeService:
             language=self._language,
         ).strip()
         # «Gracias.» y compañía inventados por Whisper con ruido: no van al rol.
-        check_transcript(transcript)
+        check_transcript(transcript, report=report, route="turn")
         return self.submit_text(
-            transcript, forced_role_id=forced_role_id, output=output
+            transcript, forced_role_id=forced_role_id, output=output,
+            continues=continues,
         )
 
 
