@@ -14,6 +14,8 @@ import 'recording_target_stub.dart'
     if (dart.library.io) 'recording_target_io.dart';
 import 'reply_audio_file_cache_stub.dart'
     if (dart.library.io) 'reply_audio_file_cache_io.dart';
+import 'silero_speech_classifier.dart';
+import 'voice_activity.dart';
 import 'voice_mode_controller.dart';
 
 class ApiVoiceBackend implements VoiceBackend {
@@ -26,7 +28,17 @@ class ApiVoiceBackend implements VoiceBackend {
 
   @override
   Future<VoiceTurn> sendTurn(XFile audio, {String? roleId, String? output}) =>
-      _api.sendVoiceTurn(audio, roleId: roleId, output: output);
+      _heard(() => _api.sendVoiceTurn(audio, roleId: roleId, output: output));
+
+  /// «Only noise» from the Bridge becomes [VoiceNothingHeard].
+  static Future<VoiceTurn> _heard(Future<VoiceTurn> Function() send) async {
+    try {
+      return await send();
+    } on VoiceTurnException catch (error) {
+      if (error.nothingHeard) throw const VoiceNothingHeard();
+      rethrow;
+    }
+  }
 
   @override
   Future<VoiceTurn> sendText(String text, {String? roleId, String? output}) =>
@@ -61,7 +73,8 @@ class ApiVoiceBackend implements VoiceBackend {
   @override
   Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
           {String? roleId, String? output}) =>
-      _api.finishVoiceStream(streamId, pcm, roleId: roleId, output: output);
+      _heard(() =>
+          _api.finishVoiceStream(streamId, pcm, roleId: roleId, output: output));
 
   @override
   Future<void> cancelStream(String streamId) => _api.cancelVoiceStream(streamId);
@@ -103,8 +116,12 @@ class ApiVoiceBackend implements VoiceBackend {
 /// Bruno talks and, if streaming fails, the same audio is sent as a WAV file.
 /// On web the plain WAV file recorder is used.
 class RecordVoiceMicrophone implements VoiceMicrophone {
-  RecordVoiceMicrophone({AudioRecorder? recorder, this.callMode = false})
-      : _recorder = recorder ?? AudioRecorder();
+  RecordVoiceMicrophone({
+    AudioRecorder? recorder,
+    this.callMode = false,
+    Future<SpeechClassifier?> Function()? loadClassifier,
+  })  : _recorder = recorder ?? AudioRecorder(),
+        _loadClassifier = loadClassifier ?? loadSileroSpeechClassifier;
 
   /// Android Auto call: the microphone is the call's (car's) one, always the
   /// echo-cancelled voice source; the permission was checked before calling.
@@ -121,8 +138,21 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
   double _levelDb = -160;
   bool _streaming = false;
 
+  /// Human voice vs noise (Silero on the phone, else the noise floor alone).
+  final Future<SpeechClassifier?> Function() _loadClassifier;
+  Future<VoiceActivityTracker>? _tracker;
+  VoiceActivityTracker? _activity;
+
+  Future<VoiceActivityTracker> _ensureTracker() =>
+      _tracker ??= _loadClassifier()
+          .catchError((Object _) => null)
+          .then((classifier) => VoiceActivityTracker(classifier: classifier));
+
   @override
   bool get livePcm => _streaming;
+
+  @override
+  VoiceActivityTracker? get activity => _streaming ? _activity : null;
 
   @override
   Future<bool> hasPermission() async =>
@@ -160,6 +190,10 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
       await _recorder.start(config, path: target.path);
       return;
     }
+    final tracker = await _ensureTracker();
+    // Same place, same noise: the learned floor carries over between turns.
+    tracker.reset();
+    _activity = tracker;
     _streaming = true;
     final stream = await _recorder.startStream(config);
     await _sub?.cancel();
@@ -167,6 +201,7 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
       _all.add(chunk);
       _pending.add(chunk);
       _levelDb = pcm16LevelDb(chunk);
+      tracker.addPcm16(chunk);
     });
   }
 
@@ -229,6 +264,10 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
   Future<void> dispose() async {
     await _sub?.cancel();
     await _recorder.dispose();
+    final tracker = _tracker;
+    _tracker = null;
+    _activity = null;
+    if (tracker != null) (await tracker).dispose();
   }
 }
 

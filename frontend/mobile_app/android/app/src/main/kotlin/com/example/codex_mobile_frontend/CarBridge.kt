@@ -70,12 +70,13 @@ object CarBridge {
     }
 
     /** Starts the call with a role (from the phone, the car screen or a shortcut). */
-    fun startCall(context: Context, roleId: String?, roleLabel: String?) {
+    fun startCall(context: Context, roleId: String?, roleLabel: String?, showScreen: Boolean = false) {
         val role = roleId ?: DEFAULT_ROLE
         val intent = Intent(context, CarCallService::class.java)
             .setAction(CarCallService.ACTION_START)
             .putExtra(CarCallService.EXTRA_ROLE_ID, role)
             .putExtra(CarCallService.EXTRA_ROLE_LABEL, roleLabel ?: roleLabel(role))
+            .putExtra(CarCallService.EXTRA_SHOW_SCREEN, showScreen)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             ContextCompat.startForegroundService(context, intent)
         } else {

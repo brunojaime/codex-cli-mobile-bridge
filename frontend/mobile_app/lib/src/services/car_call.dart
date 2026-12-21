@@ -58,6 +58,23 @@ String carCallStatus(VoiceModeController controller) {
   }
 }
 
+/// What the call screens show: status, what Bruno is saying (or said last),
+/// the role's last answer and whether the microphone is off.
+Map<String, Object?> carCallState(VoiceModeController controller) {
+  final role = controller.activeRole;
+  return <String, Object?>{
+    'status': controller.phase == VoicePhase.listening &&
+            (controller.statusText?.startsWith('No escuché') ?? false)
+        ? controller.statusText
+        : carCallStatus(controller),
+    'heard': controller.liveHeard ?? controller.lastHeard,
+    'reply': controller.lastReply,
+    'muted': controller.muted,
+    if (role != null) 'role': role.name,
+    if (role != null) 'role_id': role.id,
+  };
+}
+
 /// Runs one call: started by the native call service, ended by it (hang up in
 /// the car, on the phone or the notification) or when the Bridge cannot be used.
 class CarCallSession {
@@ -71,6 +88,7 @@ class CarCallSession {
   final VoiceModeController Function(String bridge, String roleId) _factory;
   VoiceModeController? _controller;
   String? _lastStatus;
+  Map<String, Object?>? _lastState;
   bool _ended = false;
 
   static VoiceModeController _defaultController(String bridge, String roleId) =>
@@ -111,6 +129,12 @@ class CarCallSession {
     final controller = _controller;
     if (controller == null || _ended) return;
     final status = carCallStatus(controller);
+    // The phone call screen (and the car screen) show this.
+    final state = carCallState(controller);
+    if (!mapEquals(state, _lastState)) {
+      _lastState = state;
+      unawaited(_channel.invokeMethod<void>('state', state).catchError((_) {}));
+    }
     if (status == _lastStatus) return;
     _lastStatus = status;
     unawaited(_channel.invokeMethod<void>('status', status).catchError((_) {}));
@@ -123,10 +147,18 @@ class CarCallSession {
         _end();
         return null;
       case 'mute':
+        // Mute in the car (or Bluetooth): also sends what was said.
         final muted = call.arguments == true;
         if (controller != null && controller.muted != muted) {
           await controller.toggleMute();
         }
+        return null;
+      case 'toggleMute':
+        await controller?.toggleMute();
+        return null;
+      case 'send':
+        // «Enviar» on the phone call screen, the notification or the car.
+        await controller?.sendNow();
         return null;
       case 'switchRole':
         final role = (call.arguments as Map?)?['role_id'] as String?;

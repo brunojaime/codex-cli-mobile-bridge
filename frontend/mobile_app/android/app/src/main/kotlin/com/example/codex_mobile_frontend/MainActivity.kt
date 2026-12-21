@@ -29,6 +29,8 @@ class MainActivity : FlutterActivity() {
                         this,
                         call.argument<String>("role_id"),
                         call.argument<String>("role_label"),
+                        // From the phone: the call shows its own screen.
+                        showScreen = true,
                     )
                     result.success(true)
                 }

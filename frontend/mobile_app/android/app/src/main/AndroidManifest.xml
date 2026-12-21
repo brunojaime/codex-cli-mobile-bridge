@@ -58,6 +58,14 @@
             android:name=".CarCallService"
             android:exported="false"
             android:foregroundServiceType="phoneCall|microphone" />
+        <!-- The call on the phone: Enviar, Silenciar, Colgar (also over the lock screen). -->
+        <activity
+            android:name=".CallScreenActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.nienfos.bridge.call"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
         <activity
             android:name=".CarCallActivity"
             android:exported="false"

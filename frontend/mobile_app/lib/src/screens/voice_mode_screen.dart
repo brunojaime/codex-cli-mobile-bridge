@@ -417,6 +417,10 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                           onOption: (line, option) =>
                               unawaited(c.chooseOption(line, option))),
                     ),
+                    // «Enviar»: what Bruno said goes now and the role works
+                    // (it also goes by itself when he stops talking).
+                    if (!c.typing && !c.muted)
+                      _SendButton(onTap: () => unawaited(c.sendNow())),
                     if (c.typing)
                       _Composer(
                           controller: _text,
@@ -1444,6 +1448,38 @@ class _Caption extends StatelessWidget {
         maxLines: 3,
         overflow: TextOverflow.ellipsis,
         textAlign: TextAlign.center,
+      ),
+    );
+  }
+}
+
+/// Big, obvious «Enviar» for the voice mode.
+class _SendButton extends StatelessWidget {
+  const _SendButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
+      child: SizedBox(
+        width: double.infinity,
+        height: 56,
+        child: FilledButton.icon(
+          key: const ValueKey('voice-mode-send'),
+          onPressed: onTap,
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF2FBF71),
+            foregroundColor: Colors.white,
+            textStyle:
+                const TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(32)),
+          ),
+          icon: const Icon(Icons.send, size: 28),
+          label: const Text('Enviar'),
+        ),
       ),
     );
   }

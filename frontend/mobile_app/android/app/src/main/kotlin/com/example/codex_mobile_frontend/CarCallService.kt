@@ -49,8 +49,13 @@ class CarCallService : Service() {
     companion object {
         const val ACTION_START = "com.nienfos.bridge.car.START_CALL"
         const val ACTION_HANGUP = "com.nienfos.bridge.car.HANGUP"
+        /** «Enviar»: what Bruno said goes now (phone screen, notification, car). */
+        const val ACTION_SEND = "com.nienfos.bridge.car.SEND"
+        const val ACTION_TOGGLE_MUTE = "com.nienfos.bridge.car.TOGGLE_MUTE"
         const val EXTRA_ROLE_ID = "role_id"
         const val EXTRA_ROLE_LABEL = "role_label"
+        /** Started from the phone: show the call screen. */
+        const val EXTRA_SHOW_SCREEN = "show_screen"
         private const val CHANNEL_ID = "car_call"
         private const val NOTIFICATION_ID = 4711
         private const val TAG = "CarCallService"
@@ -79,6 +84,15 @@ class CarCallService : Service() {
                 hangUp()
                 return START_NOT_STICKY
             }
+            ACTION_SEND, ACTION_TOGGLE_MUTE -> {
+                if (callJob == null) {
+                    stopSelf() // No call: nothing to send.
+                } else {
+                    val method = if (intent.action == ACTION_SEND) "send" else "toggleMute"
+                    dartChannel?.invokeMethod(method, null)
+                }
+                return START_NOT_STICKY
+            }
             ACTION_START -> {
                 val requested = intent.getStringExtra(EXTRA_ROLE_ID) ?: CarBridge.DEFAULT_ROLE
                 val label = intent.getStringExtra(EXTRA_ROLE_LABEL) ?: CarBridge.roleLabel(requested)
@@ -88,14 +102,19 @@ class CarCallService : Service() {
                         roleId = requested
                         roleLabel = label
                         activeRoleId = requested
+                        CallState.role(requested, label)
                         dartChannel?.invokeMethod("switchRole", mapOf("role_id" to requested))
                         postCallNotification()
                     }
+                    if (intent.getBooleanExtra(EXTRA_SHOW_SCREEN, false)) CallScreenActivity.open(this)
                     return START_NOT_STICKY
                 }
                 roleId = requested
                 roleLabel = label
                 startCall()
+                if (callJob != null && intent.getBooleanExtra(EXTRA_SHOW_SCREEN, false)) {
+                    CallScreenActivity.open(this)
+                }
             }
             else -> stopSelf()
         }
@@ -142,6 +161,7 @@ class CarCallService : Service() {
             }
         }
         activeRoleId = roleId
+        CallState.started(roleId, roleLabel)
         val callsManager = CallsManager(this)
         callJob = scope.launch {
             try {
@@ -233,6 +253,10 @@ class CarCallService : Service() {
                     result.success(null)
                     postCallNotification(call.arguments as? String)
                 }
+                "state" -> {
+                    result.success(null)
+                    (call.arguments as? Map<*, *>)?.let { CallState.update(it) }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -262,6 +286,7 @@ class CarCallService : Service() {
         if (ending) return
         ending = true
         activeRoleId = null
+        CallState.ended()
         val channel = dartChannel
         dartChannel = null
         if (channel != null) {
@@ -310,9 +335,20 @@ class CarCallService : Service() {
             Intent(this, CarCallService::class.java).setAction(ACTION_HANGUP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val open = packageManager.getLaunchIntentForPackage(packageName)?.let {
-            PendingIntent.getActivity(this, 2, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        }
+        // Tapping the call opens its screen on the phone (Enviar, Silenciar, Colgar).
+        val open = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, CallScreenActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val send = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, CarCallService::class.java).setAction(ACTION_SEND),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val caller = Person.Builder().setName(roleLabel).setImportant(true).build()
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -322,6 +358,7 @@ class CarCallService : Service() {
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setContentIntent(open)
             .setStyle(NotificationCompat.CallStyle.forOngoingCall(caller, hangup))
+            .addAction(NotificationCompat.Action.Builder(null, "Enviar", send).build())
             .build()
     }
 
