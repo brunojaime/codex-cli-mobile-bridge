@@ -11,6 +11,7 @@ import 'src/models/codex_tooling.dart';
 import 'src/services/chat_notification_service.dart';
 import 'src/services/api_client.dart';
 import 'src/services/runtime_app_configuration.dart';
+import 'src/services/car_call.dart';
 
 const _configuredApiBaseUrl = String.fromEnvironment(
   'API_BASE_URL',
@@ -76,6 +77,14 @@ Future<void> main() async {
       notificationService: notificationService,
     ),
   );
+}
+
+/// Android Auto call: started by the native call service (no UI). The
+/// conversation is the voice mode with the call's audio (the car).
+@pragma('vm:entry-point')
+Future<void> carCallMain() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await CarCallSession().run();
 }
 
 String _defaultApiBaseUrl() {

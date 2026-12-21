@@ -76,4 +76,121 @@ void main() {
       'POST /notifications/devices/me/test',
     ]);
   });
+
+  test(
+    'a second bridge activates by itself after consent on the first',
+    () async {
+      final previousHttpOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = previousHttpOverrides);
+      setupFirebaseCoreMocks();
+      FlutterSecureStorage.setMockInitialValues({});
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var permission = 1;
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/firebase_messaging'),
+        (call) async {
+          calls.add(call.method);
+          switch (call.method) {
+            case 'Messaging#requestPermission':
+            case 'Messaging#getNotificationSettings':
+              return {'authorizationStatus': permission};
+            case 'Messaging#setAutoInitEnabled':
+              return {'isAutoInitEnabled': true};
+            case 'Messaging#getToken':
+              return {'token': 'synthetic-test-token'};
+            default:
+              return <String, dynamic>{};
+          }
+        },
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/firebase_messaging'),
+          null,
+        ),
+      );
+      Future<(String, List<String>)> bridge(
+        String id, {
+        String project = '123',
+        bool configured = true,
+      }) async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        final requests = <String>[];
+        server.listen((request) async {
+          requests.add('${request.method} ${request.uri.path}');
+          await utf8.decoder.bind(request).join();
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode(
+              request.uri.path.endsWith('/config')
+                  ? {
+                      'configured': configured,
+                      'firebase_project_id': project,
+                      'bridge_id': id,
+                    }
+                  : {'ok': true},
+            ),
+          );
+          await request.response.close();
+        });
+        return ('http://127.0.0.1:${server.port}', requests);
+      }
+
+      final (first, _) = await bridge('first');
+      final (second, secondRequests) = await bridge('second');
+      final (other, otherRequests) = await bridge('other', project: '999');
+      final (declined, declinedRequests) = await bridge('declined');
+      final (late, lateRequests) = await bridge('late');
+      final client = BridgePushClient(
+        display: (_) async {},
+        openPayload: (_) {},
+      );
+
+      // No consent anywhere yet: nothing is contacted.
+      expect(await client.adopt(second), isFalse);
+      expect(secondRequests, isEmpty);
+
+      await client.enable(first);
+      await client.enable(declined);
+      await client.disable(declined);
+      declinedRequests.clear();
+      calls.clear();
+
+      expect(await client.adopt(second), isTrue);
+      expect(client.enabledFor(second), isTrue);
+      expect(client.ownsCompletions(second), isFalse);
+      expect(calls, isNot(contains('Messaging#requestPermission')));
+      expect(secondRequests, [
+        'GET /notifications/config',
+        'POST /notifications/devices',
+        'POST /notifications/devices/me/test',
+      ]);
+      final saved = jsonDecode(
+        (await const FlutterSecureStorage().read(
+          key: 'codex_bridge_push_bindings_v1',
+        ))!,
+      );
+      expect(saved[second]['bridge_id'], 'second');
+      expect(saved[second]['credential'], isNot(saved[first]['credential']));
+      expect(saved[second].containsKey('pending'), isFalse);
+
+      // Another Firebase project is never joined.
+      expect(await client.adopt(other), isFalse);
+      expect(client.enabledFor(other), isFalse);
+      expect(otherRequests, ['GET /notifications/config']);
+
+      // Turned off here by the person: stays off.
+      expect(await client.adopt(declined), isFalse);
+      expect(declinedRequests, isEmpty);
+
+      // Android permission withdrawn: no silent registration.
+      permission = 0;
+      expect(await client.adopt(late), isFalse);
+      expect(lateRequests, isEmpty);
+    },
+  );
 }

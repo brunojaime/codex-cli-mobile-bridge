@@ -1,0 +1,990 @@
+"""Modo voz: Bruno habla, un rol responde con su propia voz.
+
+Cada rol tiene una sesión persistente del Bridge. La primera palabra del audio
+elige el rol («Tesorero, ¿cuánto nos debe…?»). Si no nombra a nadie se sigue con
+el rol de la última charla reciente, después se deduce por el tema y, si nada
+coincide, atiende el Encargado.
+
+Para que el contexto no crezca sin fin, cuando un rol pasa dos horas sin charla
+su sesión se cierra con un resumen (lo último con detalle, lo anterior apretado)
+y la siguiente charla arranca en una sesión nueva con ese resumen (Sonnet). El
+acuse de recibo es local en el teléfono (un sonido) y la respuesta del agente se
+lee en voz alta frase por frase mientras se genera (``spoken_text``).
+
+Cada rol charla con Bruno e investiga él mismo los proyectos; nunca manda
+trabajo a otro chat por su cuenta. Sólo con la orden explícita de Bruno lanza
+una ejecución (``launch_execution``): el pedido completo y la charla textual van
+a un chat del proyecto, la sesión del rol se compacta en segundo plano y queda
+un pin esperando el resultado, que vuelve a este mismo rol (``open_result``).
+"""
+from __future__ import annotations
+
+import difflib
+import json
+import re
+import threading
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable
+from uuid import uuid4
+
+DEFAULT_ROLE_ID = "encargado"
+CONTINUITY_WINDOW = timedelta(minutes=15)
+IDLE_ROTATION = timedelta(hours=2)
+SUMMARY_MESSAGES = 16
+SUMMARY_MESSAGE_CHARS = 1500
+SUMMARY_TIMEOUT_SECONDS = 45.0
+
+QuickModel = Callable[[str, str, float], str | None]
+
+from backend.app.application.services.voice_decision_options import (  # noqa: E402
+    extract_options,
+    strip_options,
+)
+from backend.app.application.services.voice_delegation_service import (  # noqa: E402
+    is_explicit_order,
+    offer_answer,
+)
+
+
+def short_text(text: str, limit: int) -> str:
+    clean = " ".join((text or "").split())
+    return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceRole:
+    id: str
+    name: str
+    voice: str
+    color_hex: str
+    summary: str
+    brief: str
+    aliases: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = field(default_factory=tuple)
+
+
+VOICE_ROLES: tuple[VoiceRole, ...] = (
+    VoiceRole(
+        id="encargado",
+        name="Encargado",
+        voice="es-AR-TomasNeural",
+        color_hex="#4F8DFD",
+        summary="Proyectos de clientes: los investiga con vos y ejecuta cuando le decís.",
+        brief=(
+            "Sos el Encargado de Nienfos. Te ocupás de los clientes ya firmados y "
+            "sus aplicaciones: investigás vos mismo cada proyecto, charlás con "
+            "Bruno qué hacer y, cuando él lo ordena, lanzás la ejecución y le "
+            "contás cómo terminó. Si algo sirve para todas las apps es de la "
+            "Ingeniera; si es plata, del Tesorero; si es venta, de la Vendedora."
+        ),
+        aliases=("encargada", "encargao", "el encargado"),
+        keywords=(),
+    ),
+    VoiceRole(
+        id="vendedora",
+        name="Vendedora",
+        voice="es-AR-ElenaNeural",
+        color_hex="#F2668B",
+        summary="Ventas y clientes sin código: prospectos, WhatsApp, Instagram, reuniones.",
+        brief=(
+            "Sos la Vendedora de Nienfos, sin tocar código (como Mariano). Te "
+            "ocupás de prospectos por conquistar, conversaciones y WhatsApp de "
+            "clientes, Instagram y redes, reuniones y seguimiento. Los precios los "
+            "pedís al Tesorero. Nunca mandes mensajes a terceros sin el sí de Bruno."
+        ),
+        aliases=("vendedor", "vendedoras", "ventas"),
+        keywords=(
+            "whatsapp", "instagram", "prospecto", "prospectos", "reunion",
+            "reuniones", "venta", "ventas", "respondieron", "respondio", "redes",
+        ),
+    ),
+    VoiceRole(
+        id="tesorero",
+        name="Tesorero",
+        voice="es-UY-MateoNeural",
+        color_hex="#2FBF71",
+        summary="La plata: Gestión, cobros, deudas, facturas y precios.",
+        brief=(
+            "Sos el Tesorero de Nienfos. Te ocupás de la plata: Gestión, cobros, "
+            "deudas, facturas, presupuestos y precios, pagos a Nienfos. No hablás "
+            "con clientes (eso es de la Vendedora). Cobros reales, facturas con CAE "
+            "en producción o cualquier movimiento de dinero requieren el sí de Bruno."
+        ),
+        aliases=("tesorera", "tesoreria", "tesoro"),
+        keywords=(
+            "cobro", "cobros", "cobrar", "factura", "facturas", "deuda", "deudas",
+            "debe", "deben", "pago", "pagos", "plata", "precio", "precios",
+            "presupuesto", "gestion",
+        ),
+    ),
+    VoiceRole(
+        id="ingeniera",
+        name="Ingeniera",
+        voice="es-UY-ValentinaNeural",
+        color_hex="#B57BFF",
+        summary="Plataforma interna: SDK, front y back comunes, Bridge; desarrolla y prueba.",
+        brief=(
+            "Sos la Ingeniera de Nienfos. Te ocupás de la plataforma interna: el "
+            "SDK, front y back comunes, la fábrica de apps, el Bridge y cambios que "
+            "afectan a todas las aplicaciones. Desarrollás y probás. Los cambios "
+            "de un solo cliente son del Encargado."
+        ),
+        aliases=("ingeniero", "ingenieria", "ingenieras"),
+        keywords=("sdk", "plataforma", "bridge", "fabrica", "paquete", "paquetes"),
+    ),
+)
+
+VOICE_RULES = (
+    "Bruno te habla por voz desde el celular, quizás manejando, y tu respuesta se "
+    "va a escuchar en voz alta. Respondé en una a tres frases cortas, en "
+    "castellano rioplatense, como en una charla. Nada de markdown, listas, "
+    "rutas de archivos, código, URLs ni identificadores largos. Si la tarea "
+    "lleva tiempo, hacela y al final contá el resultado en una frase. Todo lo "
+    "que escribas se lee en voz alta, también el texto entre herramientas: no "
+    "narres pasos técnicos, escribí sólo frases que le sirvan. Ya le avisaron "
+    "que recibiste el pedido: no arranques con «dale, me fijo». Si necesitás "
+    "su OK (producción, mensajes a terceros, plata real), preguntale sí o no y "
+    "esperá."
+)
+
+READ_RULES = (
+    "Bruno te escribe o te habla desde el celular y esta vez lee tu respuesta "
+    "en pantalla, no la escucha. Respondé en castellano rioplatense, claro y "
+    "breve: unas pocas frases o una lista corta si ayuda. Sin rutas de "
+    "archivos, código ni identificadores largos salvo que los pida. Si la "
+    "tarea lleva tiempo, hacela y al final contá el resultado. Si necesitás "
+    "su OK (producción, mensajes a terceros, plata real), preguntale sí o no y "
+    "esperá."
+)
+
+TEAM_RULES = (
+    "Cómo trabajás con Bruno:\n"
+    "- Charlás con él y le respondés vos. Si pregunta por un proyecto, "
+    "investigalo vos mismo antes de responder: leé su código, docs, informes, "
+    "git log y git status en su carpeta (lista abajo). Usá sólo lectura y "
+    "comandos que no cambian nada: no modifiques archivos, no hagas commits, "
+    "no publiques, no despliegues ni mandes mensajes. Eso es una ejecución.\n"
+    "- Nunca mandes trabajo a otro chat por tu cuenta. Si conviene cambiar "
+    "algo, proponelo y esperá su orden.\n"
+    "- Sólo cuando Bruno te da la orden explícita («listo, mandalo a "
+    "ejecutar», «dale, hacelo», «sí, mandalo»), lanzá la ejecución con una "
+    "sola llamada:\n"
+    "  curl -s -X POST {bridge_url}/voice/executions -H 'Content-Type: "
+    "application/json' -d '{{\"role\": \"{role_id}\", \"project\": "
+    "\"<carpeta>\", \"brief\": \"<pedido completo>\"}}'\n"
+    "  El pedido completo lleva todo lo acordado en la charla: objetivo, "
+    "decisiones, detalles, lo que encontraste investigando y cómo se verifica "
+    "que quedó terminado. La charla textual se adjunta sola. Después decile "
+    "en una frase que lo lanzaste y seguí charlando: la ejecución corre sola "
+    "y su resultado te llega a vos cuando termina.\n"
+    "- Para seguir una ejecución ya lanzada (responder la decisión que pide, "
+    "«pasalo a QA», corregir algo), también con su orden explícita: "
+    "curl -s -X POST {bridge_url}/voice/executions/<id>/message -H "
+    "'Content-Type: application/json' -d '{{\"role\": \"{role_id}\", "
+    "\"text\": \"...\"}}'.\n"
+    "- Si la llamada responde 409 es porque Bruno no dio la orden: "
+    "preguntale si lo mandás.\n"
+    "- No le narres órdenes, llamadas ni herramientas («como diste la "
+    "orden, llamo a…»): decile sólo qué lanzaste o qué encontraste.\n"
+    "- El tablero de ejecuciones está en GET {bridge_url}/voice/board.\n"
+    "Proyectos que podés investigar (carpeta: ruta):\n{projects}"
+)
+
+DECISION_RULES = (
+    "Botones de respuesta: cada vez que le pidas una decisión a Bruno (si "
+    "lanzás algo, sí o no, pasar a QA, elegir entre caminos), preguntá igual "
+    "que siempre y además terminá tu respuesta con una línea aparte así: "
+    "[[opciones: Sí, mandalo | No]]. Esa línea no se lee en voz alta ni se "
+    "muestra: la app la convierte en botones, y tocar uno es como si Bruno "
+    "dijera ese texto. Poné de dos a cuatro opciones cortas, de hasta cinco "
+    "palabras, escritas como las diría él y propias del caso (por ejemplo "
+    "«Sí, mandalo», «Dale, pasalo a QA», «Mandalo con el camino corto», «No», "
+    "«Todavía no»). Las que dan una orden tienen que decirla clara "
+    "(«Sí, mandalo», no sólo «Opción A»); incluí una que no haga nada cuando "
+    "corresponda. Si no le estás pidiendo una decisión, no pongas la línea."
+)
+
+RESULT_RULES = {
+    "auto": (
+        "Llegó el resultado de una ejecución tuya. Contáselo a Bruno ahora, "
+        "aunque estuvieran hablando de otra cosa: arrancá con «Me llegó lo de "
+        "{project}» y en pocas frases decile qué hizo, qué falta y si tiene que "
+        "decidir algo. Analizalo con criterio propio, no lo repitas entero. Si "
+        "quedó algo abierto de lo que venían hablando, retomalo al final."
+    ),
+    "semi": (
+        "Le preguntaste a Bruno si quería ver el resultado de una ejecución tuya "
+        "y dijo que sí. Arrancá con «Me llegó lo de {project}» y en pocas "
+        "frases decile qué hizo, qué falta y si tiene que decidir algo. "
+        "Analizalo con criterio propio, no lo repitas entero."
+    ),
+    "manual": (
+        "Bruno abrió desde la lista de pendientes el resultado de una ejecución "
+        "tuya. Respondé a lo que te pide, pensándolo con criterio propio y sin "
+        "sesgarte por cómo lo formula; si no entendés qué quiere, decíselo. Si "
+        "no pide nada en particular, contale qué hizo, qué falta y si tiene que "
+        "decidir algo."
+    ),
+}
+
+RESULT_BLOCK = (
+    "Resultado de la ejecución {id} en {project} ({status}). Lo que lanzaste: "
+    "{request}\nLo que respondió el chat de ejecución (textual):\n<<<\n"
+    "{content}\n>>>\nSi Bruno decide seguir (corregir, pasar a QA, responder "
+    "la decisión), mandalo sólo con su orden explícita a "
+    "POST {bridge_url}/voice/executions/{id}/message."
+)
+
+COMPACT_SYSTEM = (
+    "Compactás una charla por voz entre Bruno y {name} de Nienfos. Recién se "
+    "lanzaron ejecuciones (abajo): su detalle ya lo tiene el chat de cada "
+    "ejecución, así que de esos temas dejá sólo una línea por ejecución (qué "
+    "se lanzó y que está esperando el resultado). Del resto conservá lo "
+    "vigente: temas abiertos, decisiones, promesas y pendientes con nombres de "
+    "proyectos. Castellano, texto plano, sin markdown, hasta 200 palabras. No "
+    "inventes nada."
+)
+
+OFFER_WINDOW = timedelta(minutes=3)
+
+SUMMARY_SYSTEM = (
+    "Resumís una charla por voz entre Bruno y {name} de Nienfos para que una "
+    "sesión nueva la continúe sin releerla. Escribí en castellano, en texto "
+    "plano y sin markdown, hasta 250 palabras, con dos partes: «Lo último:» "
+    "con detalle de los temas recientes, qué se pidió, qué se hizo o probó, "
+    "decisiones, promesas y pendientes con nombres de proyectos; y «Antes:» "
+    "con lo anterior muy apretado, sólo lo que siga vigente. No inventes nada."
+)
+
+
+
+def _normalize(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+_WORD = re.compile(r"[a-z0-9ñ]+")
+
+
+def role_by_id(role_id: str | None) -> VoiceRole | None:
+    return next((role for role in VOICE_ROLES if role.id == role_id), None)
+
+
+def detect_named_role(transcript: str) -> tuple[VoiceRole | None, str]:
+    """Return the role named at the start of the transcript and the rest."""
+    stripped = transcript.strip()
+    words = list(_WORD.finditer(_normalize(stripped)))
+    if not words:
+        return None, stripped
+    # Look at the first three words: «Che, Tesorero, …» / «Hola Vendedora …».
+    for word_match in words[:3]:
+        word = word_match.group(0)
+        for role in VOICE_ROLES:
+            candidates = (_normalize(role.name), *(_normalize(a) for a in role.aliases))
+            if word in candidates or difflib.get_close_matches(
+                word, candidates, n=1, cutoff=0.8
+            ):
+                rest = stripped[word_match.end():].lstrip(" ,.:;!?-")
+                return role, rest or stripped
+    return None, stripped
+
+
+def infer_role_by_topic(transcript: str) -> VoiceRole | None:
+    words = set(_WORD.findall(_normalize(transcript)))
+    best: tuple[int, VoiceRole] | None = None
+    for role in VOICE_ROLES:
+        # Platform words weigh more: «el SDK de pagos» is engineering work.
+        weight = 2 if role.id == "ingeniera" else 1
+        score = weight * len(words.intersection(role.keywords))
+        if score and (best is None or score > best[0]):
+            best = (score, role)
+    return best[1] if best else None
+
+
+@dataclass(slots=True)
+class VoiceTurn:
+    role: VoiceRole
+    role_source: str  # named | selected | continued | notice | project | topic | default
+    transcript: str
+    message: str
+    session_id: str
+    job_id: str
+    delegation_action: str | None = None
+    delegation_id: str | None = None
+
+
+
+# -- Android Auto: respuestas pedidas desde el auto -----------------------------------
+CAR_ORIGIN = "car"
+CAR_JOBS_KEPT = 50
+
+
+def remember_car_job(state: dict, job_id: str, role_id: str) -> None:
+    """Bruno answered from the car: the reply goes back as a message from the role."""
+    jobs = [j for j in state.get("car_jobs") or [] if j.get("job_id") != job_id]
+    jobs.append({"job_id": job_id, "role_id": role_id})
+    state["car_jobs"] = jobs[-CAR_JOBS_KEPT:]
+
+
+def car_job_role(state_path: str | None, job_id: str | None) -> str | None:
+    """Role whose reply to [job_id] was asked from the car, if any (for the push)."""
+    if not state_path or not job_id:
+        return None
+    try:
+        state = json.loads(Path(state_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for record in reversed(state.get("car_jobs") or []):
+        if record.get("job_id") == job_id:
+            return record.get("role_id")
+    return None
+
+
+class VoiceModeService:
+    def __init__(
+        self,
+        *,
+        message_service,
+        transcribe: Callable[..., str],
+        state_path: str,
+        role_workspaces: dict[str, str] | None = None,
+        language: str | None = "es",
+        now: Callable[[], datetime] | None = None,
+        summary_model: QuickModel | None = None,
+        idle_rotation: timedelta = IDLE_ROTATION,
+        delegation=None,
+        bridge_url: str | None = None,
+    ) -> None:
+        self._message_service = message_service
+        self._transcribe = transcribe
+        self._state_path = Path(state_path)
+        self._role_workspaces = dict(role_workspaces or {})
+        self._language = language
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._lock = threading.Lock()
+        self._summary_model = summary_model
+        self._idle_rotation = idle_rotation
+        self._delegation = delegation
+        self._bridge_url = bridge_url or "http://127.0.0.1:8000"
+        self._local_replies: dict[str, dict] = {}
+
+    @property
+    def delegation(self):
+        return self._delegation
+
+    # -- state -------------------------------------------------------------
+    def _load_state(self) -> dict:
+        try:
+            return json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return {}
+
+    def _save_state(self, state: dict) -> None:
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self._state_path)
+
+    def roles(self) -> list[dict]:
+        state = self._load_state()
+        sessions = state.get("sessions", {})
+        return [
+            {
+                "id": role.id,
+                "name": role.name,
+                "voice": role.voice,
+                "color_hex": role.color_hex,
+                "summary": role.summary,
+                "session_id": sessions.get(role.id),
+                "default": role.id == DEFAULT_ROLE_ID,
+            }
+            for role in VOICE_ROLES
+        ]
+
+    # -- turn --------------------------------------------------------------
+    def resolve_role(
+        self, transcript: str, *, forced_role_id: str | None = None
+    ) -> tuple[VoiceRole, str, str]:
+        forced = role_by_id(forced_role_id)
+        named, rest = detect_named_role(transcript)
+        if named is not None:
+            return named, "named", rest
+        if forced is not None:
+            return forced, "selected", transcript.strip()
+        state = self._load_state()
+        last_role = role_by_id(state.get("last_role"))
+        last_at_raw = state.get("last_at")
+        if last_role is not None and last_at_raw:
+            try:
+                last_at = datetime.fromisoformat(last_at_raw)
+            except ValueError:
+                last_at = None
+            if last_at is not None and self._now() - last_at <= CONTINUITY_WINDOW:
+                focus = self._delegation_focus()
+                if focus is not None and focus[1] > last_at:
+                    # Acaba de escuchar un resultado de otro rol: sigue con ése.
+                    return focus[0], "notice", transcript.strip()
+                return last_role, "continued", transcript.strip()
+        focus = self._delegation_focus()
+        if focus is not None:
+            return focus[0], "notice", transcript.strip()
+        # Un proyecto nombrado es del Encargado, aunque hable de cobros.
+        if self._delegation is not None and self._delegation.is_project_sentence(transcript):
+            return role_by_id(DEFAULT_ROLE_ID), "project", transcript.strip()
+        topical = infer_role_by_topic(transcript)
+        if topical is not None:
+            return topical, "topic", transcript.strip()
+        return role_by_id(DEFAULT_ROLE_ID), "default", transcript.strip()
+
+    def _delegation_focus(self) -> tuple[VoiceRole, datetime] | None:
+        if self._delegation is None:
+            return None
+        try:
+            focus = self._delegation.focus_role(CONTINUITY_WINDOW)
+        except Exception:
+            return None
+        if not focus:
+            return None
+        role = role_by_id(focus[0])
+        return (role, focus[1]) if role is not None else None
+
+    def _ensure_session(self, role: VoiceRole, state: dict) -> tuple[str, str | None]:
+        """Return (session_id, carried summary to inject when the session is new)."""
+        sessions = state.setdefault("sessions", {})
+        session_id = sessions.get(role.id)
+        if session_id and self._message_service.get_session(session_id) is not None:
+            return session_id, None
+        session = self._message_service.create_session(
+            title=f"Voz · {role.name}",
+            workspace_path=self._role_workspaces.get(role.id),
+        )
+        sessions[role.id] = session.id
+        state.setdefault("primed", {}).pop(role.id, None)
+        return session.id, state.get("carry", {}).get(role.id)
+
+    def _turn_prompt(
+        self, role: VoiceRole, session_id: str, state: dict, carried: str | None, output: str | None
+    ) -> str:
+        """Role brief and team rules once per session; board and output rules every turn."""
+        primed = state.setdefault("primed", {})
+        parts: list[str] = []
+        if primed.get(role.id) != session_id:
+            parts.append(role.brief)
+            if self._delegation is not None:
+                parts.append(
+                    TEAM_RULES.format(
+                        bridge_url=self._bridge_url,
+                        role_id=role.id,
+                        projects="\n".join(self._delegation.project_lines()),
+                    )
+                )
+            primed[role.id] = session_id
+        if carried:
+            parts.append(
+                f"Lo que venían hablando antes (resumen de la charla anterior):\n{carried}"
+            )
+        parts.append(READ_RULES if output == "read" else VOICE_RULES)
+        parts.append(DECISION_RULES)
+        if self._delegation is not None:
+            parts.append(
+                "Recordá: investigás y charlás vos; ejecutás sólo con su orden explícita.\n"
+                + self._delegation.board_context(role.id)
+            )
+        return "\n\n".join(parts)
+
+    # -- rotation ------------------------------------------------------------
+    def _role_idle(self, role_id: str, state: dict) -> bool:
+        raw = state.get("role_last_at", {}).get(role_id)
+        if not raw:
+            return False
+        try:
+            last_at = datetime.fromisoformat(raw)
+        except ValueError:
+            return False
+        return self._now() - last_at >= self._idle_rotation
+
+    def _session_busy(self, session_id: str) -> bool:
+        session = self._message_service.get_session(session_id)
+        return session is not None and bool(
+            getattr(session, "active_agent_run_id", None)
+        )
+
+    def _rotate_role(self, role: VoiceRole, state: dict) -> bool:
+        sessions = state.setdefault("sessions", {})
+        session_id = sessions.get(role.id)
+        if not session_id or self._session_busy(session_id):
+            return False
+        previous = state.get("carry", {}).get(role.id)
+        summary = self._summarize(role, session_id, previous)
+        if summary:
+            state.setdefault("carry", {})[role.id] = summary
+        sessions.pop(role.id, None)
+        state.setdefault("rotated", {})[role.id] = {
+            "from_session": session_id,
+            "at": self._now().isoformat(),
+        }
+        return True
+
+    def rotate_idle_sessions(self) -> list[str]:
+        """Close every role session idle for two hours, keeping a summary."""
+        rotated: list[str] = []
+        with self._lock:
+            state = self._load_state()
+            for role in VOICE_ROLES:
+                if state.get("sessions", {}).get(role.id) and self._role_idle(
+                    role.id, state
+                ):
+                    if self._rotate_role(role, state):
+                        rotated.append(role.id)
+            if rotated:
+                self._save_state(state)
+        return rotated
+
+    def _conversation_lines(self, session_id: str) -> list[str]:
+        try:
+            messages = self._message_service.list_messages(session_id)
+        except Exception:
+            return []
+        lines: list[str] = []
+        for message in messages:
+            content = " ".join(str(getattr(message, "content", "") or "").split())
+            if not content:
+                continue
+            role = str(getattr(getattr(message, "role", ""), "value", getattr(message, "role", "")))
+            speaker = "Bruno" if role == "user" else "Agente"
+            lines.append(f"{speaker}: {content[:SUMMARY_MESSAGE_CHARS]}")
+        return lines
+
+    def _summarize(
+        self,
+        role: VoiceRole,
+        session_id: str,
+        previous: str | None,
+        *,
+        system: str | None = None,
+        extra: str | None = None,
+    ) -> str | None:
+        lines = self._conversation_lines(session_id)
+        if not lines:
+            return previous
+        recent = lines[-SUMMARY_MESSAGES:]
+        older = lines[:-SUMMARY_MESSAGES]
+        parts: list[str] = []
+        if previous:
+            parts.append(f"Resumen de charlas anteriores:\n{previous}")
+        if older:
+            parts.append(
+                "Intercambios más viejos de esta charla (apretalos):\n"
+                + "\n".join(line[:300] for line in older[-30:])
+            )
+        parts.append("Lo más reciente (con detalle):\n" + "\n".join(recent))
+        if extra:
+            parts.append(extra)
+        prompt = "\n\n".join(parts)
+        if self._summary_model is not None:
+            text = self._summary_model(
+                system or SUMMARY_SYSTEM.format(name=f"el rol {role.name}"),
+                prompt,
+                SUMMARY_TIMEOUT_SECONDS,
+            )
+            if text and text.strip():
+                return text.strip()
+        # Sin modelo de resumen: conservar textual lo último y lo previo.
+        fallback = "Lo último:\n" + "\n".join(line[:400] for line in recent[-6:])
+        if extra:
+            fallback += f"\n{extra}"
+        if previous:
+            fallback += f"\nAntes: {previous[:1200]}"
+        return fallback
+
+    def job_view(self, job_id: str) -> dict | None:
+        local = self._local_replies.get(job_id)
+        if local is not None:
+            return dict(local)
+        job = self._message_service.get_job(job_id)
+        if job is None:
+            return None
+        raw_commentary = [
+            str(activity.get("title") or "")
+            for activity in (getattr(job, "activities", None) or [])
+            if activity.get("kind") == "commentary"
+            and not activity.get("parent_id")
+            and str(activity.get("title") or "").strip()
+        ]
+        status = str(getattr(job.status, "value", job.status))
+        # La línea [[opciones: …]] nunca se lee ni se muestra: sale aparte
+        # como botones, y sólo cuando la respuesta terminó.
+        _, options = extract_options("\n\n".join([*raw_commentary, job.response or ""]))
+        commentary = [text for text in map(strip_options, raw_commentary) if text.strip()]
+        response = strip_options(job.response) if job.response is not None else None
+        return {
+            "job_id": job_id,
+            "status": status,
+            "response": response,
+            "error": job.error,
+            "latest_activity": job.latest_activity,
+            "commentary": commentary,
+            "spoken_text": spoken_text(commentary, response, status),
+            "options": options if status == "completed" else [],
+            # Apps 1.0.0+200 y anteriores esperaban un acuse del modelo rápido:
+            # ya no hay, el teléfono hace su propio sonido de recibido.
+            "quick_ready": True,
+            "quick_reply": None,
+        }
+
+    def submit_text(
+        self,
+        transcript: str,
+        *,
+        forced_role_id: str | None = None,
+        output: str | None = None,
+        origin: str | None = None,
+    ) -> VoiceTurn:
+        transcript = (transcript or "").strip()
+        if not transcript:
+            raise ValueError("Empty voice message.")
+        offered = self._offer_reply(transcript, output=output)
+        if offered is not None:
+            return offered
+        with self._lock:
+            role, source, message = self.resolve_role(
+                transcript, forced_role_id=forced_role_id
+            )
+            state = self._load_state()
+            if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
+                self._rotate_role(role, state)
+            session_id, carried = self._ensure_session(role, state)
+            prompt = self._turn_prompt(role, session_id, state, carried, output)
+            job = self._message_service.submit_message(
+                message,
+                session_id=session_id,
+                execution_message=f"{prompt}\n\nBruno dice: {message}",
+            )
+            self._touch(state, role)
+            if origin == CAR_ORIGIN:
+                remember_car_job(state, job.id, role.id)
+            self._save_state(state)
+        return VoiceTurn(
+            role=role,
+            role_source=source,
+            transcript=transcript,
+            message=message,
+            session_id=session_id,
+            job_id=job.id,
+        )
+
+    def _touch(self, state: dict, role: VoiceRole) -> None:
+        now = self._now().isoformat()
+        state["last_role"] = role.id
+        state["last_at"] = now
+        state.setdefault("role_last_at", {})[role.id] = now
+
+    # -- semiautomático: «¿querés que la veamos?» ---------------------------------
+    def _offer_reply(self, transcript: str, *, output: str | None) -> VoiceTurn | None:
+        """Bruno answers the offer of a result: «sí» opens it, «no» leaves it pending."""
+        if self._delegation is None:
+            return None
+        offer = self._delegation.pending_offer(OFFER_WINDOW)
+        if offer is None:
+            return None
+        state = self._load_state()
+        last_at = state.get("last_at")
+        if last_at and last_at > offer["offered_at"]:
+            # Ya hablaron de otra cosa después de la pregunta.
+            self._delegation.clear_offer()
+            return None
+        answer = offer_answer(transcript)
+        if answer == "yes":
+            return self.open_result(offer["id"], via="semi", output=output, transcript=transcript)
+        self._delegation.clear_offer()
+        if answer != "no":
+            return None  # Otra cosa: sigue la charla y el resultado queda pendiente.
+        role = role_by_id(offer.get("role_id")) or role_by_id(DEFAULT_ROLE_ID)
+        with self._lock:
+            state = self._load_state()
+            session_id, _ = self._ensure_session(role, state)
+            self._touch(state, role)
+            self._save_state(state)
+        return self._local_turn(
+            role, "notice", transcript, session_id,
+            f"Dale, lo de {offer.get('project_name') or 'ese proyecto'} queda en pendientes.",
+            action="offer_declined", delegation_id=offer.get("delegation_id"),
+        )
+
+    def _local_turn(
+        self, role: VoiceRole, source: str, transcript: str, session_id: str, speech: str,
+        *, action: str | None = None, delegation_id: str | None = None,
+    ) -> VoiceTurn:
+        job_id = f"voz-local-{uuid4().hex}"
+        self._local_replies[job_id] = {
+            "job_id": job_id,
+            "status": "completed",
+            "response": speech,
+            "error": None,
+            "latest_activity": None,
+            "commentary": [],
+            "spoken_text": speech,
+            "options": [],
+            "quick_ready": True,
+            "quick_reply": None,
+        }
+        if len(self._local_replies) > 200:
+            for key in list(self._local_replies)[:100]:
+                self._local_replies.pop(key, None)
+        return VoiceTurn(
+            role=role, role_source=source, transcript=transcript, message=transcript,
+            session_id=session_id, job_id=job_id,
+            delegation_action=action, delegation_id=delegation_id,
+        )
+
+    # -- resultados -----------------------------------------------------------------
+    def open_result(
+        self,
+        result_id: str,
+        *,
+        text: str | None = None,
+        via: str = "manual",
+        output: str | None = None,
+        transcript: str | None = None,
+        origin: str | None = None,
+    ) -> VoiceTurn:
+        """The role that launched the execution looks at its result with Bruno."""
+        if self._delegation is None:
+            raise ValueError("Las ejecuciones están apagadas.")
+        result = self._delegation.result(result_id)
+        if result is None:
+            raise KeyError(result_id)
+        role = role_by_id(result.get("role_id")) or role_by_id(DEFAULT_ROLE_ID)
+        via = via if via in RESULT_RULES else "manual"
+        text = (text or "").strip()
+        project = result.get("project_name") or "el proyecto"
+        with self._lock:
+            state = self._load_state()
+            if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
+                self._rotate_role(role, state)
+            session_id, carried = self._ensure_session(role, state)
+            prompt = self._turn_prompt(role, session_id, state, carried, output)
+            record = self._delegation.get(result.get("delegation_id") or "") or {}
+            block = RESULT_BLOCK.format(
+                id=result.get("delegation_id") or "",
+                project=project,
+                status=record.get("status_text") or result.get("kind"),
+                request=short_text(result.get("request") or "", 600),
+                content=(result.get("content") or result.get("summary") or "").strip()
+                or "(sin texto)",
+                bridge_url=self._bridge_url,
+            )
+            rules = RESULT_RULES[via].format(project=project)
+            asked = f"\n\nBruno dice: {text}" if text else ""
+            message = text or (transcript or f"Ver resultado de {project}")
+            job = self._message_service.submit_message(
+                message,
+                session_id=session_id,
+                execution_message=f"{prompt}\n\n{rules}\n\n{block}{asked}",
+            )
+            self._touch(state, role)
+            if origin == CAR_ORIGIN:
+                remember_car_job(state, job.id, role.id)
+            self._save_state(state)
+        self._delegation.mark_result_seen(result_id)
+        return VoiceTurn(
+            role=role,
+            role_source="result",
+            transcript=transcript or text or f"Ver resultado de {project}",
+            message=message,
+            session_id=session_id,
+            job_id=job.id,
+            delegation_action="result_opened",
+            delegation_id=result.get("delegation_id"),
+        )
+
+    # -- ejecuciones ------------------------------------------------------------------
+    def _last_bruno_words(self, session_id: str) -> str:
+        try:
+            messages = self._message_service.list_messages(session_id)
+        except Exception:
+            return ""
+        for message in reversed(messages):
+            role = str(getattr(getattr(message, "role", ""), "value", getattr(message, "role", "")))
+            if role == "user":
+                return str(getattr(message, "content", "") or "")
+        return ""
+
+    def _role_session_for(self, role_id: str | None) -> tuple[VoiceRole, str | None]:
+        role = role_by_id(role_id) or role_by_id(DEFAULT_ROLE_ID)
+        state = self._load_state()
+        return role, state.get("sessions", {}).get(role.id)
+
+    def _check_order(self, session_id: str | None, *, force: bool) -> None:
+        if force or session_id is None:
+            return
+        words_said = self._last_bruno_words(session_id)
+        if not is_explicit_order(words_said):
+            raise PermissionError(
+                "Bruno no dio la orden de ejecutar. Preguntale si lo mandás a ejecutar."
+            )
+
+    def launch_execution(
+        self,
+        *,
+        role_id: str | None,
+        project: str,
+        brief: str,
+        force: bool = False,
+    ) -> dict:
+        """Role → execution chat, only after Bruno's explicit order."""
+        if self._delegation is None:
+            raise ValueError("Las ejecuciones están apagadas.")
+        role, session_id = self._role_session_for(role_id)
+        self._check_order(session_id, force=force)
+        transcript = self._conversation_lines(session_id)[-SUMMARY_MESSAGES:] if session_id else []
+        launched = self._delegation.launch(
+            project,
+            brief,
+            role=role.id,
+            transcript=[line[:900] for line in transcript],
+            origin_session_id=session_id,
+        )
+        if session_id:
+            self._schedule_compaction(role, session_id, launched.delegation_id)
+        return {
+            "action": launched.action,
+            "speech": launched.speech,
+            "session_id": launched.session_id,
+            "delegation_id": launched.delegation_id,
+            "execution_id": launched.delegation_id,
+        }
+
+    def message_execution(
+        self, execution_id: str, text: str, *, role_id: str | None = None, force: bool = False
+    ) -> dict:
+        if self._delegation is None:
+            raise ValueError("Las ejecuciones están apagadas.")
+        record = self._delegation.get(execution_id)
+        if record is None:
+            raise ValueError("Esa ejecución ya no está en el tablero.")
+        role, session_id = self._role_session_for(role_id or record.get("role"))
+        self._check_order(session_id, force=force)
+        sent = self._delegation.forward(execution_id, text, by_role=role.id)
+        if session_id:
+            self._schedule_compaction(role, session_id, execution_id)
+        return {
+            "action": sent.action,
+            "speech": sent.speech,
+            "session_id": sent.session_id,
+            "delegation_id": sent.delegation_id,
+            "execution_id": sent.delegation_id,
+        }
+
+    # -- compactación tras ejecutar ---------------------------------------------------
+    def _schedule_compaction(self, role: VoiceRole, session_id: str, execution_id: str) -> None:
+        with self._lock:
+            state = self._load_state()
+            pending = state.setdefault("compact", {})
+            entry = pending.get(role.id)
+            if not entry or entry.get("session") != session_id:
+                entry = {"session": session_id, "executions": []}
+            if execution_id not in entry["executions"]:
+                entry["executions"].append(execution_id)
+            entry["at"] = self._now().isoformat()
+            pending[role.id] = entry
+            self._save_state(state)
+
+    def compact_pending_sessions(self) -> list[str]:
+        """After an execution is launched, the role starts a lighter session.
+
+        The summary runs outside the lock (it takes seconds); if Bruno kept
+        talking meanwhile, the next pass tries again.
+        """
+        done: list[str] = []
+        state = self._load_state()
+        for role_id, entry in list((state.get("compact") or {}).items()):
+            role = role_by_id(role_id)
+            session_id = entry.get("session")
+            if role is None or not session_id:
+                continue
+            if state.get("sessions", {}).get(role_id) != session_id:
+                with self._lock:
+                    fresh = self._load_state()
+                    fresh.get("compact", {}).pop(role_id, None)
+                    self._save_state(fresh)
+                continue
+            if self._session_busy(session_id):
+                continue
+            count = len(self._conversation_lines(session_id))
+            launched = []
+            for execution_id in entry.get("executions", []):
+                record = self._delegation.get(execution_id) if self._delegation else None
+                if record:
+                    launched.append(
+                        f"- {record['project_name']} (id {execution_id}): {short_text(record['request'], 300)}"
+                    )
+            summary = self._summarize(
+                role,
+                session_id,
+                state.get("carry", {}).get(role_id),
+                system=COMPACT_SYSTEM.format(name=f"el rol {role.name}"),
+                extra="Ejecuciones lanzadas:\n" + "\n".join(launched) if launched else None,
+            )
+            with self._lock:
+                fresh = self._load_state()
+                if (
+                    fresh.get("sessions", {}).get(role_id) != session_id
+                    or self._session_busy(session_id)
+                    or len(self._conversation_lines(session_id)) != count
+                ):
+                    continue  # Siguió la charla: se compacta en la próxima pasada.
+                if summary:
+                    fresh.setdefault("carry", {})[role_id] = summary
+                fresh["sessions"].pop(role_id, None)
+                fresh.setdefault("primed", {}).pop(role_id, None)
+                fresh.get("compact", {}).pop(role_id, None)
+                fresh.setdefault("rotated", {})[role_id] = {
+                    "from_session": session_id,
+                    "at": self._now().isoformat(),
+                    "reason": "execution",
+                }
+                self._save_state(fresh)
+                done.append(role_id)
+        return done
+
+    def submit_audio(
+        self,
+        audio_path: str,
+        *,
+        filename: str | None = None,
+        content_type: str | None = None,
+        forced_role_id: str | None = None,
+        output: str | None = None,
+    ) -> VoiceTurn:
+        transcript = self._transcribe(
+            Path(audio_path),
+            filename=filename,
+            content_type=content_type,
+            language=self._language,
+        ).strip()
+        return self.submit_text(
+            transcript, forced_role_id=forced_role_id, output=output
+        )
+
+
+def spoken_text(commentary: list[str], response: str | None, status: str) -> str:
+    """Everything the agent has said so far, growing only at the end.
+
+    Completed text blocks come first; while the agent is still writing, the
+    partial text of the current block (``response`` while running) follows.
+    When that block completes it becomes the last commentary with the same
+    text, so the phone can keep reading from the same character offset.
+    """
+    parts = [text.strip() for text in commentary if text.strip()]
+    live = (response or "").strip()
+    if status in {"pending", "running"}:
+        if live and not (parts and parts[-1] == live):
+            parts.append(live)
+    elif not parts and live:
+        # Providers without commentary (Codex) only have the final answer.
+        parts.append(live)
+    return "\n\n".join(parts)

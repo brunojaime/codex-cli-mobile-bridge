@@ -74,6 +74,9 @@ from backend.app.infrastructure.speech.base import SpeechSynthesizer
 from backend.app.infrastructure.speech.disabled_synthesizer import (
     DisabledSpeechSynthesizer,
 )
+from backend.app.infrastructure.speech.edge_synthesizer import (
+    EdgeSpeechSynthesizer,
+)
 from backend.app.infrastructure.speech.kokoro_synthesizer import (
     KokoroSpeechSynthesizer,
 )
@@ -469,6 +472,18 @@ def _build_audio_transcriber(settings: Settings) -> AudioTranscriber:
             default_language=settings.audio_transcription_language,
         )
 
+    if settings.audio_transcription_backend == "mlx_whisper":
+        from backend.app.infrastructure.transcription.mlx_whisper_transcriber import (
+            MlxWhisperAudioTranscriber,
+        )
+
+        return MlxWhisperAudioTranscriber(
+            mlx_model=settings.audio_transcription_mlx_model,
+            model=settings.audio_transcription_local_model,
+            device=settings.audio_transcription_local_device,
+            compute_type=settings.audio_transcription_local_compute_type,
+        )
+
     if settings.audio_transcription_backend == "faster_whisper":
         return FasterWhisperAudioTranscriber(
             model=settings.audio_transcription_local_model,
@@ -499,6 +514,13 @@ def _build_speech_synthesizer(settings: Settings) -> SpeechSynthesizer:
             split_pattern=settings.speech_synthesis_kokoro_split_pattern,
             sample_rate=settings.speech_synthesis_kokoro_sample_rate,
             response_format=settings.speech_synthesis_response_format,
+        )
+
+    if settings.speech_synthesis_backend == "edge":
+        return EdgeSpeechSynthesizer(
+            voice=settings.speech_synthesis_edge_voice,
+            rate=settings.speech_synthesis_edge_rate,
+            timeout_seconds=min(settings.speech_synthesis_timeout_seconds, 60),
         )
 
     return DisabledSpeechSynthesizer()

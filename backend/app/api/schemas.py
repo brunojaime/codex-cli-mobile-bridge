@@ -3128,6 +3128,7 @@ class SessionSummaryResponse(BaseModel):
     auto_max_turns: int = 0
     auto_reviewer_prompt: str | None = None
     auto_turn_index: int = 0
+    origin_role: str | None = None
     reviewer_state: ReviewerLifecycleState = ReviewerLifecycleState.OFF
     conversation_product: ConversationProductResponse
     topic_description: str | None = None
@@ -3197,6 +3198,7 @@ class SessionSummaryResponse(BaseModel):
             auto_max_turns=session.auto_max_turns,
             auto_reviewer_prompt=session.auto_reviewer_prompt,
             auto_turn_index=session.auto_turn_index,
+            origin_role=session.origin_role,
             reviewer_state=derive_reviewer_lifecycle_state(
                 session,
                 messages=messages,
@@ -3263,6 +3265,7 @@ class SessionDetailResponse(BaseModel):
     auto_max_turns: int = 0
     auto_reviewer_prompt: str | None = None
     auto_turn_index: int = 0
+    origin_role: str | None = None
     reviewer_state: ReviewerLifecycleState = ReviewerLifecycleState.OFF
     conversation_product: ConversationProductResponse
     topic_description: str | None = None
@@ -3328,6 +3331,7 @@ class SessionDetailResponse(BaseModel):
             auto_max_turns=session.auto_max_turns,
             auto_reviewer_prompt=session.auto_reviewer_prompt,
             auto_turn_index=session.auto_turn_index,
+            origin_role=session.origin_role,
             reviewer_state=derive_reviewer_lifecycle_state(
                 session,
                 messages=metadata_messages,
@@ -3840,3 +3844,95 @@ class ServerCapabilitiesResponse(BaseModel):
 
 class SpeechRequest(BaseModel):
     text: str
+    voice: str | None = None
+    rate: str | None = None
+
+
+class VoiceRoleResponse(BaseModel):
+    id: str
+    name: str
+    voice: str
+    color_hex: str
+    summary: str
+    session_id: str | None = None
+    default: bool = False
+
+
+class VoiceTextTurnRequest(BaseModel):
+    text: str
+    role_id: str | None = None
+    # «read»: Bruno lee la respuesta en pantalla (puede ser un poco más larga);
+    # «listen» o nada: se lee en voz alta.
+    output: str | None = None
+    # «car»: Bruno respondió un mensaje desde Android Auto; la respuesta del rol
+    # vuelve como mensaje que el auto lee en voz alta.
+    origin: str | None = None
+
+
+class VoiceJobResponse(BaseModel):
+    job_id: str
+    status: str
+    response: str | None = None
+    error: str | None = None
+    latest_activity: str | None = None
+    commentary: list[str] = Field(default_factory=list)
+    # Todo lo dicho por el agente hasta ahora (crece sólo al final): el
+    # teléfono lo lee en voz alta frase por frase mientras se genera.
+    spoken_text: str = ""
+    # Botones de respuesta rápida cuando el rol pidió una decisión (2 a 4,
+    # sólo con la respuesta terminada). Tocar uno = Bruno dice ese texto.
+    options: list[str] = Field(default_factory=list)
+    quick_ready: bool = False
+    quick_reply: str | None = None
+
+
+class VoiceTurnResponse(BaseModel):
+    role_id: str
+    role_name: str
+    role_source: str
+    voice: str
+    color_hex: str
+    transcript: str
+    message: str
+    session_id: str
+    job_id: str
+    delegation_action: str | None = None
+    delegation_id: str | None = None
+
+
+class VoiceDelegationRequest(BaseModel):
+    project: str
+    request: str
+    role: str | None = None
+    new_chat: bool | None = None
+
+
+class VoiceDelegationMessageRequest(BaseModel):
+    text: str
+    role: str | None = None
+
+
+class VoiceExecutionRequest(BaseModel):
+    role: str | None = None
+    project: str
+    brief: str
+
+
+class VoiceResultOpenRequest(BaseModel):
+    # Lo que Bruno escribe o dice sobre el resultado (vacío: «contame»).
+    text: str | None = None
+    # auto | semi | manual: cómo llegó a abrirlo.
+    via: str | None = None
+    output: str | None = None
+    origin: str | None = None
+
+
+class VoiceSettingsRequest(BaseModel):
+    notice_mode: str
+
+
+class VoiceDelegationReplyResponse(BaseModel):
+    action: str
+    speech: str
+    session_id: str | None = None
+    delegation_id: str | None = None

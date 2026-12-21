@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../services/work_client.dart';
+import '../utils/text_search.dart';
 
 class ProjectWorkSettingsScreen extends StatefulWidget {
   const ProjectWorkSettingsScreen(
@@ -101,7 +102,7 @@ class _ProjectWorkSettingsScreenState extends State<ProjectWorkSettingsScreen> {
                       prefixIcon: Icon(Icons.search),
                       border: OutlineInputBorder()),
                   onChanged: (value) =>
-                      setState(() => _query = value.trim().toLowerCase()),
+                      setState(() => _query = value),
                 )),
             if (_error != null)
               Padding(
@@ -114,7 +115,7 @@ class _ProjectWorkSettingsScreenState extends State<ProjectWorkSettingsScreen> {
             Expanded(
                 child: ListView(padding: const EdgeInsets.all(8), children: [
               for (final project in _projects.where(
-                  (p) => (p['name'] as String).toLowerCase().contains(_query)))
+                  (p) => matchesSearch(_query, p['name'] as String)))
                 Card(
                     child: SwitchListTile.adaptive(
                   title: Text(project['name'] as String),

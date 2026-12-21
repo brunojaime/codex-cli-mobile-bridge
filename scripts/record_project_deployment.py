@@ -32,6 +32,7 @@ def main():
         "--deployed-at", default=None, help="ISO-8601 with timezone; defaults to now"
     )
     parser.add_argument("--release")
+    parser.add_argument("--url")
     parser.add_argument("--commit")
     args = parser.parse_args()
     record_deployment(
@@ -42,6 +43,7 @@ def main():
             status=args.status,
             deployed_at=args.deployed_at or datetime.now(timezone.utc),
             release=args.release,
+            url=args.url,
             commit=args.commit,
         ),
     )
