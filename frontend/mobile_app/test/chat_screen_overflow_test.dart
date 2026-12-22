@@ -287,7 +287,7 @@ void main() {
 
     expect(
       apiClient.session.agentConfiguration.byId(AgentId.generator)?.model,
-      'claude-opus-5-5',
+      'claude-opus-5-6',
     );
 
     await tester.tap(find.byType(AgentStudioStatusButton));

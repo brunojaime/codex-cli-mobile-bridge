@@ -14211,7 +14211,7 @@ class _AgentStudioSheetState extends State<_AgentStudioSheet> {
             decoration: const InputDecoration(
               labelText: 'Model override',
               helperText:
-                  'Codex: empty uses the default. Claude: claude-opus-5-5, claude:sonnet or claude:haiku.',
+                  'Codex: empty uses the default. Claude: claude-opus-5-6, claude:sonnet or claude:haiku.',
             ),
           ),
           const SizedBox(height: 8),
@@ -14231,7 +14231,7 @@ class _AgentStudioSheetState extends State<_AgentStudioSheet> {
               if (engine == null) return;
               setState(() {
                 _modelControllers[agentId]!.text =
-                    engine == 'claude' ? 'claude-opus-5-5' : '';
+                    engine == 'claude' ? 'claude-opus-5-6' : '';
               });
             },
           ),
