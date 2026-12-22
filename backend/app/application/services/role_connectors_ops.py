@@ -12,14 +12,18 @@ Misma puerta y misma respuesta que ``role_connectors``. Dónde se corta la escri
 from __future__ import annotations
 
 import base64
+import html
+import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,12 +34,14 @@ from backend.app.application.services.role_connectors import (
     ConnectorError,
     Reading,
     _int,
+    _no_redirect,
     http_json,
     local,
     parse_at,
     read_access,
 )
 
+MAX_FILE = 15_000_000
 READ_ONLY = "sólo lectura"
 CLOSED_LIST = "lista cerrada de lecturas (la credencial también escribe)"
 ACCESS_DIR = "~/.private/nienfos-conectores"
@@ -110,6 +116,44 @@ def rejected(service: str, status: int) -> ConnectorError:
     if status == 429:
         return ConnectorError("rate_limited", f"{service} pidió esperar: demasiadas consultas seguidas.")
     return ConnectorError("servicio", f"{service} respondió con error ({status}).")
+
+
+def http_file(url: str, token: str) -> tuple[int, bytes]:
+    """Un archivo, sin seguir a otra dirección con el acceso puesto."""
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "User-Agent": "nienfos-bridge-conectores/1"})
+    try:
+        with _no_redirect().open(request, timeout=30) as response:
+            raw = response.read(MAX_FILE + 1)
+            if len(raw) > MAX_FILE:
+                raise ConnectorError("respuesta", "El archivo es demasiado grande para leerlo por acá.")
+            return response.status, raw
+    except urllib.error.HTTPError as exc:
+        return exc.code, b""
+    except (OSError, ValueError):
+        raise ConnectorError("sin_conexion", "No responde (red o servicio caído).") from None
+
+
+def word_text(raw: bytes) -> str:
+    """El texto de un .docx: párrafos y celdas en orden."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as box:
+        info = box.getinfo("word/document.xml")
+        if info.file_size > MAX_FILE:
+            raise ValueError("demasiado grande")
+        xml = box.read(info).decode("utf-8")
+    xml = re.sub(r"<w:(?:br|cr)\b[^>]*>|</w:p>", "\n", re.sub(r"<w:tab\b[^>]*/>", "\t", xml))
+    return html.unescape(re.sub(r"<[^>]+>", "", xml)).strip()
+
+
+def pdf_text(raw: bytes) -> str:
+    """El texto de un PDF, en otro proceso con tiempo máximo: el archivo es de afuera."""
+    tool = shutil.which("pdftotext") or "/opt/homebrew/bin/pdftotext"
+    try:
+        done = subprocess.run([tool, "-layout", "-enc", "UTF-8", "-", "-"], input=raw, capture_output=True, timeout=30, check=True)
+    except FileNotFoundError:
+        raise ConnectorError("configuracion", "En esta máquina falta la herramienta para leer PDF.") from None
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("PDF ilegible") from None
+    return done.stdout.decode("utf-8", "replace").strip()
 
 
 class PendingConnector:
@@ -1044,6 +1088,123 @@ print(json.dumps({"me":get("me",fields="username,media_count,followers_count,fol
                            for t in templates]})
 
 
+class DriveConnector:
+    """La cuenta de Drive de Bruno. Google da el permiso `drive.readonly`: con este acceso no se puede escribir."""
+
+    id, name = "drive", "Google Drive de Bruno"
+    params = frozenset({"ver", "buscar", "dias", "limite", "id", "desde"})
+    cache_seconds = 0.0  # Es personal: no queda ni en memoria.
+    permission = READ_ONLY
+    usage = ("drive: sólo si Bruno pide algo de su Drive. buscar=<palabras> (nombre o contenido; opcional dias= y limite=), "
+             "y ver=archivo con id=<id> para leer uno (desde=<letra> sigue). Es su cuenta personal: contale sólo lo que "
+             "preguntó y no copies su contenido a informes, archivos ni pedidos")
+    SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+    API = "https://www.googleapis.com/drive/v3"
+    FIELDS = "id,name,mimeType,modifiedTime,webViewLink"
+    CHUNK = 8000
+    _ID = re.compile(r"[A-Za-z0-9_-]{10,100}")
+    _KINDS = {"document": "documento", "spreadsheet": "planilla", "presentation": "presentación", "folder": "carpeta",
+              "form": "formulario", "shortcut": "acceso directo", "application/pdf": "PDF",
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "Word",
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "Excel"}
+    _READERS = {"application/pdf": pdf_text,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document": word_text}
+    _EXPORT = {"document": "text/plain", "spreadsheet": "text/csv", "presentation": "text/plain"}
+
+    def __init__(self, config: dict, http=http_json, form=http_form, text: Callable[[str, str], tuple[int, bytes]] = http_file,
+                 now: Callable[[], datetime] = utcnow) -> None:
+        self._file = config.get("acceso") or f"{ACCESS_DIR}/drive.json"
+        self._http, self._form, self._text, self._now = http, form, text, now
+
+    def access(self) -> dict[str, Any]:
+        return read_access(self._file) if os.path.lexists(Path(self._file).expanduser()) else {}
+
+    def probe(self) -> dict[str, str]:
+        return {"ver": "cuenta"}  # Comprueba el acceso sin mirar ningún archivo.
+
+    def _enter(self) -> tuple[str, str | None]:
+        own = read_access(self._file)
+        status, body = self._form("https://oauth2.googleapis.com/token", {
+            "grant_type": "refresh_token", "refresh_token": own["token"],
+            "client_id": str(own.get("client_id")), "client_secret": str(own.get("client_secret"))})
+        if status in (400, 401):
+            raise ConnectorError("acceso_rechazado", "Google no acepta el acceso a Drive: venció o fue revocado.")
+        if status != 200 or not isinstance(body, dict) or not body.get("access_token"):
+            raise rejected("Google", status if status != 200 else 502)
+        if set(str(body.get("scope", "")).split()) != {self.SCOPE}:
+            raise ConnectorError("permiso_excesivo", "El acceso a Drive permite más que leer: no lo uso.")
+        left = body.get("refresh_token_expires_in")
+        return body["access_token"], (self._now() + timedelta(seconds=left)).isoformat() if left else None
+
+    def _get(self, token: str, path: str, **query: Any) -> dict:
+        status, body = self._http("GET", f"{self.API}{path}?{urllib.parse.urlencode(query)}", token)
+        if status == 404:
+            raise BadQuery("Ese archivo no está en el Drive de Bruno.")
+        if status == 403 and "ratelimit" in json.dumps(body).casefold():
+            status = 429
+        if status != 200 or not isinstance(body, dict):
+            raise rejected("Google Drive", status if status != 200 else 502)
+        return body
+
+    def _row(self, f: dict) -> dict:
+        kind = f["mimeType"].removeprefix("application/vnd.google-apps.")
+        return {"id": f["id"], "nombre": f["name"], "tipo": self._KINDS.get(kind, kind),
+                "modificado": local(f.get("modifiedTime")), "enlace": f.get("webViewLink")}
+
+    def read(self, params: dict[str, str]) -> Reading:
+        what = view(params, ("buscar", "archivo", "cuenta"))
+        warnings: list[str] = []
+        words = (params.get("buscar") or "").strip()
+        limit, days = _int(params, "limite", 10, 1, 30), _int(params, "dias", 0, 0, 3650)
+        start = _int(params, "desde", 0, 0, 2_000_000)
+        if what == "buscar" and not words:
+            raise BadQuery("Falta «buscar» con lo que pidió Bruno.")
+        if what == "archivo" and not self._ID.fullmatch(params.get("id") or ""):
+            raise BadQuery("Falta «id» del archivo (sale en la búsqueda).")
+        token, expires = self._enter()
+        if what == "cuenta":
+            self._get(token, "/about", fields="kind")
+            data: dict[str, Any] = {"conectada": True}
+        elif what == "buscar":
+            quoted = words[:200].replace("\\", "\\\\").replace("'", "\\'")
+            q = f"trashed=false and (name contains '{quoted}' or fullText contains '{quoted}')"
+            if days:
+                q += f" and modifiedTime > '{(self._now() - timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%S')}'"
+            found = self._get(token, "/files", q=q, pageSize=limit, fields=f"nextPageToken,files({self.FIELDS})")
+            if found.get("nextPageToken"):
+                warnings.append(f"Hay más resultados: se muestran {limit}.")
+            data = {"buscado": words, "cantidad": len(found["files"]), "archivos": [self._row(f) for f in found["files"]]}
+        else:
+            data = self._content(token, params["id"], start, warnings)
+        return Reading(source="Google Drive de Bruno", data=data, warnings=warnings, expires_at=expires)
+
+    def _content(self, token: str, file_id: str, start: int, warnings: list[str]) -> dict:
+        meta = self._get(token, f"/files/{file_id}", fields=self.FIELDS)
+        kind = meta["mimeType"].removeprefix("application/vnd.google-apps.")
+        path = f"{self.API}/files/{file_id}"
+        if kind in self._EXPORT:
+            url = f"{path}/export?" + urllib.parse.urlencode({"mimeType": self._EXPORT[kind]})
+            if kind == "spreadsheet":
+                warnings.append("De una planilla se lee sólo la primera hoja.")
+        elif meta["mimeType"].startswith("text/") or meta["mimeType"] == "application/json" or meta["mimeType"] in self._READERS:
+            url = f"{path}?alt=media"
+        else:
+            warnings.append("De este tipo de archivo no se puede leer el contenido por acá: sólo nombre, fecha y enlace.")
+            return self._row(meta)
+        status, raw = self._text(url, token)
+        if status != 200:
+            raise rejected("Google Drive", status)
+        try:
+            text = self._READERS.get(meta["mimeType"], lambda b: b.decode("utf-8-sig", "replace"))(raw)
+        except (ValueError, KeyError, zipfile.BadZipFile):
+            raise ConnectorError("respuesta", "Ese archivo no se pudo abrir: puede estar dañado o con clave.") from None
+        if not text:
+            warnings.append("No tiene texto para leer: puede ser un escaneo.")
+        if start + self.CHUNK < len(text):
+            warnings.append(f"El texto sigue: pedí desde={start + self.CHUNK}.")
+        return self._row(meta) | {"letras": len(text), "desde": start, "texto": text[start:start + self.CHUNK]}
+
+
 # -- WhatsApp de Nienfos ---------------------------------------------------------------------------------------------
 
 class WhatsAppConnector(Keyed):
@@ -1116,7 +1277,7 @@ class WhatsAppConnector(Keyed):
 
 
 OPS_CONNECTORS = (AppsConnector, GitHubConnector, CloudflareConnector, ServicesConnector, ClaudeUsageConnector,
-                  StoresConnector, MetaConnector, WhatsAppConnector)
+                  StoresConnector, MetaConnector, WhatsAppConnector, DriveConnector)
 
 
 def build_ops(config: dict) -> list:
