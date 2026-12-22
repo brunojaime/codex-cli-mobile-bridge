@@ -8140,7 +8140,8 @@ from backend.app.api.message_outbox_routes import build_message_outbox_router
 router.include_router(build_message_outbox_router(get_container, _validate_codex_options))
 
 
-_VOICE_MODE_SERVICES: dict[int, VoiceModeService] = {}
+# With its container: while it is held here, its id() is not reused by another.
+_VOICE_MODE_SERVICES: dict[int, tuple[AppContainer, VoiceModeService]] = {}
 _VOICE_MODE_DEFAULT_PROJECTS = {
     "encargado": "nienfos-platform",
     "vendedora": "nienfos-platform",
@@ -8165,7 +8166,8 @@ def _voice_mode_role_workspaces(settings) -> dict[str, str]:
 def _voice_mode_service(container: AppContainer) -> VoiceModeService:
     if not container.settings.voice_mode_enabled:
         raise HTTPException(status_code=404, detail="Voice mode is disabled.")
-    service = _VOICE_MODE_SERVICES.get(id(container))
+    known = _VOICE_MODE_SERVICES.get(id(container))
+    service = known[1] if known is not None else None
     if service is None:
         settings = container.settings
         role_workspaces = _voice_mode_role_workspaces(settings)
@@ -8199,7 +8201,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
             configure_drop_log(
                 Path(settings.voice_mode_state_path).parent / "logs" / "voice-drops.jsonl"
             )
-        _VOICE_MODE_SERVICES[id(container)] = service
+        _VOICE_MODE_SERVICES[id(container)] = (container, service)
         _start_voice_rotation_loop(service)
         if delegation is not None:
             _start_voice_delegation_loop(service, delegation)
