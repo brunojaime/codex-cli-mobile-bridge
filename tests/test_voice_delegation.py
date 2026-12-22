@@ -830,8 +830,13 @@ def test_voice_stream_api_submits_the_turn(tmp_path: Path, monkeypatch) -> None:
     sid = opened.json()["stream_id"]
     service = next(iter(routes._VOICE_STREAMS.values()))
     monkeypatch.setattr(service, "_transcribe", lambda path, **_: "Tesorero, hola")
-    assert client.post(f"/voice/stream/{sid}/audio", content=b"\x00" * 3200).status_code == 200
-    turn = client.post(f"/voice/stream/{sid}/finish", content=b"\x00" * 3200)
+    # Real voice (the Bridge checks there is a human voice before sending).
+    import wave
+
+    with wave.open("frontend/mobile_app/test/fixtures/voice_vad/speech_silence.wav") as wav:
+        speech = wav.readframes(wav.getnframes())
+    assert client.post(f"/voice/stream/{sid}/audio", content=speech[:64000]).status_code == 200
+    turn = client.post(f"/voice/stream/{sid}/finish", content=speech[64000:])
     assert turn.status_code == 202, turn.text
     assert turn.json()["role_id"] == "tesorero" and turn.json()["message"] == "hola"
     assert client.post(f"/voice/stream/{sid}/audio", content=b"\x00").status_code == 404

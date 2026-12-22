@@ -3869,6 +3869,27 @@ class VoiceTextTurnRequest(BaseModel):
     origin: str | None = None
     # Continuación de un turno cortado en una pausa (job del turno anterior).
     continues: str | None = None
+    # La app muestra una charla por rol: lo dicho es sólo para role_id y no
+    # contesta la pregunta que otro rol dejó abierta en su propia charla.
+    own_chat: bool = False
+
+
+class VoiceHistoryItem(BaseModel):
+    """Una línea de la charla de un rol (texto limpio, sin instrucciones)."""
+
+    role_id: str
+    from_bruno: bool
+    text: str
+    at: str
+    status: str  # completed | pending | failed | cancelled
+    job_id: str | None = None
+    message_id: str | None = None
+    notice_id: str | None = None
+    options: list[str] = Field(default_factory=list)
+
+
+class VoiceHistoryResponse(BaseModel):
+    roles: dict[str, list[VoiceHistoryItem]]
 
 
 class VoiceDropReport(BaseModel):
