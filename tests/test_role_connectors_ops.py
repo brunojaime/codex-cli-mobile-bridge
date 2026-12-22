@@ -312,6 +312,7 @@ def test_google_quota_is_not_a_missing_permission_and_keeps_the_last_good_readin
     tracks = lambda: [u for _, u, *_ in http.calls if "/tracks/" in u]  # noqa: E731
     assert [a["app"] for a in c.read({"tienda": "google", "app": "com.x"}).data["google"]] == ["com.x"]
     assert len(tracks()) == 4  # sólo la app preguntada
+    assert c.probe() == {"app": "com.x"}
     c.read({"tienda": "google", "app": "com.x"})
     assert len(tracks()) == 4  # dentro de la hora no se gasta cupo
     clock[0] += timedelta(hours=2)
