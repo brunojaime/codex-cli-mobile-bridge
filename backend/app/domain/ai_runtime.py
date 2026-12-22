@@ -31,7 +31,7 @@ class AiRuntimePolicy:
         if self.model:
             return self.model
         if self.provider == "claude":
-            return "claude-opus-5-5"
+            return "claude-opus-5-6"
         return requested if not is_claude_model(requested) else None
 
     @property
