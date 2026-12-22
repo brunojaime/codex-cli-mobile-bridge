@@ -678,6 +678,7 @@ class VoiceModeController extends ChangeNotifier {
     for (final line in _chat(roleId).reversed) {
       final key = line.key;
       if (key == null || line.fromBruno || line.jobId == null) continue;
+      if (_halfWritten.contains(key)) continue;
       if (_pending.any((p) => p.turn.jobId == line.jobId)) continue;
       return key;
     }
@@ -688,15 +689,12 @@ class VoiceModeController extends ChangeNotifier {
   /// device). The first time on this phone everything counts as seen.
   void _checkRead(String roleId) {
     final read = _readKeys;
-    if (read == null || roleId == currentRoleId || _awaiting.contains(roleId)) {
-      return;
-    }
-    final latest = _lastReplyKey(roleId);
-    if (latest == null) return;
+    if (read == null || roleId == currentRoleId) return;
+    final latest = _lastReplyKey(roleId) ?? '';
     if (!read.containsKey(roleId)) {
       read[roleId] = latest;
       _saveRead();
-    } else if (read[roleId] != latest) {
+    } else if (latest.isNotEmpty && read[roleId] != latest) {
       _unread.add(roleId);
     }
   }
@@ -707,7 +705,7 @@ class VoiceModeController extends ChangeNotifier {
     if (!separateChats || roleId == null) return;
     _unread.remove(roleId);
     final read = _readKeys;
-    if (read == null || _awaiting.contains(roleId)) return;
+    if (read == null) return;
     final latest = _lastReplyKey(roleId);
     if (latest == null || read[roleId] == latest) return;
     read[roleId] = latest;
