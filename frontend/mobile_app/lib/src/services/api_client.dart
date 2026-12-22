@@ -2547,6 +2547,28 @@ class ApiClient {
   }
 
   /// Next unspoken notice of the Encargado's board, or null when none.
+  /// Last lines of each role's chat (or only [roleId]'s). Null: this Bridge
+  /// does not keep them (older backend).
+  Future<Map<String, List<VoiceHistoryItem>>?> listVoiceHistory(
+      {String? roleId}) async {
+    final uri = Uri.parse('$baseUrl/voice/history').replace(
+        queryParameters:
+            roleId == null ? null : <String, String>{'role': roleId});
+    final response = await _client.get(uri);
+    if (response.statusCode == 404 || response.statusCode == 405) return null;
+    if (response.statusCode != 200) {
+      throw Exception('Failed to fetch voice history: ${response.statusCode}');
+    }
+    final payload = jsonDecode(response.body) as Map<String, dynamic>;
+    final roles = payload['roles'] as Map<String, dynamic>? ??
+        const <String, dynamic>{};
+    return roles.map((role, items) => MapEntry(
+        role,
+        (items as List<dynamic>)
+            .map((i) => VoiceHistoryItem.fromJson(i as Map<String, dynamic>))
+            .toList()));
+  }
+
   Future<Map<String, dynamic>?> nextVoiceNotice() async {
     final response =
         await _client.get(Uri.parse('$baseUrl/voice/notices/next'));
@@ -2653,12 +2675,17 @@ class ApiClient {
   }
 
   Future<VoiceTurn> finishVoiceStream(String streamId, Uint8List pcm,
-      {String? roleId, String? output, String? continues, int? voicedMs}) async {
+      {String? roleId,
+      String? output,
+      String? continues,
+      int? voicedMs,
+      bool ownChat = false}) async {
     final query = <String, String>{
       if (roleId != null) 'role_id': roleId,
       if (output != null) 'output': output,
       if (continues != null) 'continues': continues,
       if (voicedMs != null) 'voiced_ms': '$voicedMs',
+      if (ownChat) 'own_chat': 'true',
     };
     final uri = Uri.parse(
             '$baseUrl/voice/stream/${Uri.encodeComponent(streamId)}/finish')
@@ -2690,14 +2717,15 @@ class ApiClient {
   }
 
   Future<VoiceTurn> sendVoiceTextTurn(String text,
-      {String? roleId, String? output}) async {
+      {String? roleId, String? output, bool ownChat = false}) async {
     final response = await _client.post(
       Uri.parse('$baseUrl/voice/turn/text'),
       headers: const <String, String>{'Content-Type': 'application/json'},
-      body: jsonEncode(<String, String>{
+      body: jsonEncode(<String, Object>{
         'text': text,
         if (roleId != null) 'role_id': roleId,
         if (output != null) 'output': output,
+        if (ownChat) 'own_chat': true,
       }),
     );
     if (response.statusCode != 202) {
@@ -2707,13 +2735,18 @@ class ApiClient {
   }
 
   Future<VoiceTurn> sendVoiceTurn(XFile audioFile,
-      {String? roleId, String? output, String? continues, int? voicedMs}) async {
+      {String? roleId,
+      String? output,
+      String? continues,
+      int? voicedMs,
+      bool ownChat = false}) async {
     final request = http.MultipartRequest(
       'POST',
       Uri.parse('$baseUrl/voice/turn'),
     );
     if (continues != null) request.fields['continues'] = continues;
     if (voicedMs != null) request.fields['voiced_ms'] = '$voicedMs';
+    if (ownChat) request.fields['own_chat'] = 'true';
     if (roleId != null) {
       request.fields['role_id'] = roleId;
     }

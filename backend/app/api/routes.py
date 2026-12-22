@@ -181,6 +181,7 @@ from backend.app.api.schemas import (
     VoiceExecutionRequest,
     VoiceResultOpenRequest,
     VoiceSettingsRequest,
+    VoiceHistoryResponse,
     VoiceJobResponse,
     VoiceTurnResponse,
     SddActivityResponse,
@@ -353,6 +354,7 @@ from backend.app.application.services.voice_stream_service import (
 )
 from backend.app.application.services.voice_mode_service import (
     VoiceModeService,
+    role_by_id,
 )
 from backend.app.infrastructure.speech.edge_synthesizer import (
     EdgeSpeechSynthesizer,
@@ -408,6 +410,7 @@ _BACKEND_FEATURES = {
     "voice_delegation_v1": True,
     "voice_executions_v1": True,
     "voice_stream_v1": True,
+    "voice_history_v1": True,
     "video_preview_v1": True,
     "video_transcription_v1": True,
     "project_factory": True,
@@ -8233,6 +8236,20 @@ async def list_voice_roles(
     return [VoiceRoleResponse(**role) for role in roles]
 
 
+@router.get("/voice/history", response_model=VoiceHistoryResponse)
+async def get_voice_history(
+    role: str | None = None,
+    limit: int = Query(default=40, ge=1, le=80),
+    container: AppContainer = Depends(get_container),
+) -> VoiceHistoryResponse:
+    """The last lines of each role's chat (or only [role]'s), newest last."""
+    service = _voice_mode_service(container)
+    if role is not None and role_by_id(role) is None:
+        raise HTTPException(status_code=422, detail="Rol desconocido.")
+    chats = await run_in_threadpool(lambda: service.history(role_id=role, limit=limit))
+    return VoiceHistoryResponse(roles=chats)
+
+
 @router.post("/voice/turn", response_model=VoiceTurnResponse, status_code=202)
 async def post_voice_turn(
     audio: UploadFile = File(...),
@@ -8240,6 +8257,7 @@ async def post_voice_turn(
     output: str | None = Form(default=None),
     continues: str | None = Form(default=None),
     voiced_ms: int | None = Form(default=None),
+    own_chat: bool = Form(default=False),
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     service = _voice_mode_service(container)
@@ -8257,6 +8275,7 @@ async def post_voice_turn(
             output=output,
             continues=continues,
             client_voiced_ms=voiced_ms,
+            own_chat=own_chat,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -8332,6 +8351,7 @@ async def finish_voice_stream(
     output: str | None = None,
     continues: str | None = None,
     voiced_ms: int | None = None,
+    own_chat: bool = False,
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     voice = _voice_mode_service(container)
@@ -8343,7 +8363,8 @@ async def finish_voice_stream(
         )
         turn = await run_in_threadpool(
             lambda: voice.submit_text(
-                transcript, forced_role_id=role_id, output=output, continues=continues
+                transcript, forced_role_id=role_id, output=output, continues=continues,
+                own_chat=own_chat,
             )
         )
     except KeyError as exc:
@@ -8392,6 +8413,7 @@ async def post_voice_turn_text(
             output=payload.output,
             origin=payload.origin,
             continues=payload.continues,
+            own_chat=payload.own_chat,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
