@@ -98,7 +98,7 @@ de instalación/login de Codex; no es un ejecutor de tareas conversacionales.
 
 Referencia: [CLI de Claude Code](https://code.claude.com/docs/en/cli-reference),
 [permisos](https://code.claude.com/docs/en/permissions) y
-[Opus 5.5](https://platform.claude.com/docs/en/models/opus-5-5/overview).
+[Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/overview).
 
 ## Historial y sesiones
 
