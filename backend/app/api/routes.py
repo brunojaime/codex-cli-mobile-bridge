@@ -348,6 +348,11 @@ from backend.app.application.services.voice_speech_guard import (
     drop_log_path,
     log_drop,
 )
+from backend.app.application.services.role_connectors import (
+    BadQuery,
+    RoleConnectors,
+    build_connectors,
+)
 from backend.app.application.services.voice_team_home import (
     TeamSourceSync,
     team_declaration,
@@ -8187,6 +8192,13 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
                 platform_workspace=role_workspaces.get("ingeniera"),
                 quick_model=summary_model,
             )
+        team_sync: list[TeamSourceSync] = []
+        connectors = build_connectors(
+            delegation=delegation,
+            state_dir=Path(settings.voice_mode_state_path).parent,
+            board_path=settings.voice_mode_delegation_state_path,
+            sources=lambda: team_sync[0].health() if team_sync else [],
+        )
         service = VoiceModeService(
             message_service=container.message_service,
             transcribe=container.audio_transcriber.transcribe,
@@ -8198,6 +8210,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
                 minutes=settings.voice_mode_idle_rotation_minutes
             ),
             delegation=delegation,
+            connectors=connectors,
             bridge_url=f"http://127.0.0.1:{settings.api_port}",
             speech_detector=(
                 analyze_audio_file if settings.voice_mode_speech_guard else None
@@ -8211,7 +8224,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
         _start_voice_rotation_loop(service)
         if delegation is not None:
             _start_voice_delegation_loop(service, delegation)
-            _start_team_source_loop(service, delegation)
+            team_sync.append(_start_team_source_loop(service, delegation))
     return service
 
 
@@ -8260,7 +8273,7 @@ def _start_voice_delegation_loop(
 
 def _start_team_source_loop(
     service: VoiceModeService, delegation: DelegationService
-) -> None:
+) -> TeamSourceSync:
     """Equipo vive en un solo Bridge: ése trae los pendientes de los otros."""
     sync = TeamSourceSync(delegation=delegation, voice=service)
 
@@ -8273,6 +8286,7 @@ def _start_team_source_loop(
                 logging.getLogger(__name__).exception("team sources sync failed")
 
     Thread(target=loop, name="voice-team-sources", daemon=True).start()
+    return sync
 
 
 def start_team_home(container: AppContainer) -> None:
@@ -8630,6 +8644,42 @@ async def get_voice_board(
     delegation = _voice_delegation(container)
     items = await run_in_threadpool(delegation.board)
     return {"items": items}
+
+
+def _role_connectors(container: AppContainer) -> RoleConnectors:
+    connectors = _voice_mode_service(container).connectors
+    if connectors is None:
+        raise HTTPException(status_code=404, detail="Los conectores no están configurados en esta máquina.")
+    return connectors
+
+
+@router.get("/voice/connectors")
+async def list_role_connectors(
+    probar: str | None = None,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    """Read-only data sources of the roles: works, fails or about to expire, and why."""
+    connectors = _role_connectors(container)
+    items = await run_in_threadpool(connectors.check if probar == "si" else connectors.status)
+    return {"conectores": items}
+
+
+@router.get("/voice/connectors/{connector_id}")
+async def read_role_connector(
+    connector_id: str,
+    request: Request,
+    container: AppContainer = Depends(get_container),
+) -> JSONResponse:
+    """One read. 503 with the reason when it could not be read, never an empty list."""
+    connectors = _role_connectors(container)
+    if connector_id not in connectors.ids:
+        raise HTTPException(status_code=404, detail=f"Conectores: {', '.join(connectors.ids)}.")
+    try:
+        answer = await run_in_threadpool(connectors.read, connector_id, dict(request.query_params))
+    except BadQuery as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return JSONResponse(answer, status_code=200 if answer["ok"] else 503,
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/voice/notices/next")
