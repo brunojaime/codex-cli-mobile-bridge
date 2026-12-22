@@ -22,6 +22,12 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
+from backend.app.application.services.voice_speech_guard import (
+    check_speech,
+    check_transcript,
+    is_noise_transcript,
+)
+
 SAMPLE_RATE = 16_000
 BYTES_PER_SECOND = SAMPLE_RATE * 2  # PCM16 mono
 PARTIAL_EVERY_SECONDS = 0.8
@@ -61,8 +67,10 @@ class VoiceStreamService:
         language: str | None = "es",
         run_in_background: Callable[[Callable[[], None]], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        speech_detector: Callable[[bytes], object] | None = None,
     ) -> None:
         self._transcribe = transcribe
+        self._speech_detector = speech_detector
         self._language = language
         self._background = run_in_background or _start_daemon
         self._clock = clock
@@ -100,7 +108,9 @@ class VoiceStreamService:
             self._background(lambda: self._run_partial(stream))
         return view
 
-    def finish(self, stream_id: str, pcm: bytes) -> str:
+    def finish(
+        self, stream_id: str, pcm: bytes, *, client_voiced_ms: int | None = None
+    ) -> str:
         """Close the stream and return the transcript of the whole utterance."""
         with self._lock:
             stream = self._get(stream_id)
@@ -110,7 +120,13 @@ class VoiceStreamService:
             audio = bytes(stream.audio)
         if not audio:
             raise ValueError("Empty voice stream.")
-        return self._transcribe_pcm(audio).strip()
+        report = check_speech(
+            self._speech_detector, audio,
+            client_voiced_ms=client_voiced_ms, route="stream",
+        )
+        return check_transcript(
+            self._transcribe_pcm(audio).strip(), report=report, route="stream"
+        )
 
     def cancel(self, stream_id: str) -> None:
         with self._lock:
@@ -153,7 +169,7 @@ class VoiceStreamService:
                 logger.info("partial transcription failed: %s", type(exc).__name__)
                 text = None
             with self._lock:
-                if text:
+                if text and not is_noise_transcript(text):
                     stream.partial = text
                 stream.partial_bytes = len(audio)
         finally:

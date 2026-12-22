@@ -3867,6 +3867,43 @@ class VoiceTextTurnRequest(BaseModel):
     # «car»: Bruno respondió un mensaje desde Android Auto; la respuesta del rol
     # vuelve como mensaje que el auto lee en voz alta.
     origin: str | None = None
+    # Continuación de un turno cortado en una pausa (job del turno anterior).
+    continues: str | None = None
+    # La app muestra una charla por rol: lo dicho es sólo para role_id y no
+    # contesta la pregunta que otro rol dejó abierta en su propia charla.
+    own_chat: bool = False
+
+
+class VoiceHistoryItem(BaseModel):
+    """Una línea de la charla de un rol (texto limpio, sin instrucciones)."""
+
+    role_id: str
+    from_bruno: bool
+    text: str
+    at: str
+    status: str  # completed | pending | failed | cancelled
+    job_id: str | None = None
+    message_id: str | None = None
+    notice_id: str | None = None
+    options: list[str] = Field(default_factory=list)
+
+
+class VoiceHistoryResponse(BaseModel):
+    roles: dict[str, list[VoiceHistoryItem]]
+
+
+class VoiceDropReport(BaseModel):
+    """Algo que Bruno dijo y el teléfono descartó o perdió (sólo métricas)."""
+
+    reason: str = Field(max_length=40)
+    dropped: bool = True
+    recorded_ms: int | None = Field(default=None, ge=0, le=600_000)
+    voiced_ms: int | None = Field(default=None, ge=0, le=600_000)
+    level_db: float | None = Field(default=None, ge=-200, le=20)
+    noise_floor_db: float | None = Field(default=None, ge=-200, le=20)
+    app_build: int | None = None
+    mode: str | None = Field(default=None, max_length=20)
+    detail: str | None = Field(default=None, max_length=40)
 
 
 class VoiceJobResponse(BaseModel):
@@ -3898,6 +3935,8 @@ class VoiceTurnResponse(BaseModel):
     job_id: str
     delegation_action: str | None = None
     delegation_id: str | None = None
+    # Continuación: la respuesta de este job ya no va (se unió con este turno).
+    replaces_job_id: str | None = None
 
 
 class VoiceDelegationRequest(BaseModel):

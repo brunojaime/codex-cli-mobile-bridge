@@ -1140,16 +1140,9 @@ class DelegationService:
                 if not n.get("seen_at") and self._role_of(n) == role
             ]
             out = self._public_result(notice)
-            name = notice.get("project_name") or "un proyecto"
             role_name = ROLE_NAMES.get(role, "")
-            intro = f"Te habla {role_name}. " if role_name else ""
-            if mode == "semi":
-                what = "una decisión que te pide" if notice.get("kind") == "decision" else "la respuesta de"
-                speech = f"{intro}Me llegó {what} {name}. ¿Querés que la veamos?"
-            else:
-                speech = intro + (notice.get("speech") or f"Llegó la respuesta de {name}.")
             out.update({
-                "speech": speech,
+                "speech": self._announcement(notice, mode),
                 "mode": mode,
                 "pending": len(pending),
                 "pending_all": sum(1 for n in data["notices"] if not n.get("seen_at")),
@@ -1157,6 +1150,29 @@ class DelegationService:
                 "role_label": ROLE_LABELS.get(role, ""),
             })
             return out
+
+    def _announcement(self, notice: dict, mode: str) -> str:
+        name = notice.get("project_name") or "un proyecto"
+        role_name = ROLE_NAMES.get(self._role_of(notice), "")
+        intro = f"Te habla {role_name}. " if role_name else ""
+        if mode == "semi":
+            what = "una decisión que te pide" if notice.get("kind") == "decision" else "la respuesta de"
+            return f"{intro}Me llegó {what} {name}. ¿Querés que la veamos?"
+        return intro + (notice.get("speech") or f"Llegó la respuesta de {name}.")
+
+    def open_announcements(self) -> list[dict]:
+        """Results Bruno was asked about and has not opened yet (for the chats)."""
+        with self._lock:
+            return [
+                {
+                    "id": n["id"],
+                    "role_id": self._role_of(n),
+                    "announced_at": n["announced_at"],
+                    "speech": self._announcement(n, "semi"),
+                }
+                for n in self._load()["notices"]
+                if n.get("announced_at") and not n.get("seen_at")
+            ]
 
     def ack_notice(self, notice_id: str) -> bool:
         """The phone said (or showed) the announcement of this result."""

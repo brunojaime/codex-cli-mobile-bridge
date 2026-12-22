@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 import re
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -33,12 +35,20 @@ from uuid import uuid4
 DEFAULT_ROLE_ID = "encargado"
 CONTINUITY_WINDOW = timedelta(minutes=15)
 IDLE_ROTATION = timedelta(hours=2)
+# Una continuación sólo une turnos recientes (un corte en una pausa).
+CONTINUATION_MAX_SECONDS = 90
+logger = logging.getLogger(__name__)
 SUMMARY_MESSAGES = 16
 SUMMARY_MESSAGE_CHARS = 1500
 SUMMARY_TIMEOUT_SECONDS = 45.0
 
 QuickModel = Callable[[str, str, float], str | None]
 
+from backend.app.application.services.voice_speech_guard import (  # noqa: E402
+    check_speech,
+    check_transcript,
+)
+from backend.app.application.services import voice_chat_history  # noqa: E402
 from backend.app.application.services.voice_decision_options import (  # noqa: E402
     extract_options,
     strip_options,
@@ -314,6 +324,8 @@ class VoiceTurn:
     job_id: str
     delegation_action: str | None = None
     delegation_id: str | None = None
+    # Continuación: este turno reemplaza al anterior (cortado en una pausa).
+    replaces_job_id: str | None = None
 
 
 
@@ -357,9 +369,12 @@ class VoiceModeService:
         idle_rotation: timedelta = IDLE_ROTATION,
         delegation=None,
         bridge_url: str | None = None,
+        speech_detector: Callable[[Path], bool | None] | None = None,
     ) -> None:
         self._message_service = message_service
         self._transcribe = transcribe
+        # Silero sobre el audio subido: sin voz humana no hay turno.
+        self._speech_detector = speech_detector
         self._state_path = Path(state_path)
         self._role_workspaces = dict(role_workspaces or {})
         self._language = language
@@ -370,6 +385,11 @@ class VoiceModeService:
         self._delegation = delegation
         self._bridge_url = bridge_url or "http://127.0.0.1:8000"
         self._local_replies: dict[str, dict] = {}
+        # Últimos turnos hablados: un turno cortado en una pausa se une con lo
+        # que Bruno sigue diciendo (continuación) en vez de quedar suelto.
+        self._recent_turns: dict[str, dict] = {}
+        # Sesiones de cada rol anteriores al registro de `history_sessions`.
+        self._found_sessions: dict[str, list[str]] | None = None
 
     @property
     def delegation(self):
@@ -458,10 +478,11 @@ class VoiceModeService:
         if session_id and self._message_service.get_session(session_id) is not None:
             return session_id, None
         session = self._message_service.create_session(
-            title=f"Voz · {role.name}",
+            title=voice_chat_history.session_title(role.name),
             workspace_path=self._role_workspaces.get(role.id),
         )
         sessions[role.id] = session.id
+        voice_chat_history.remember_session(state, role.id, session.id)
         state.setdefault("primed", {}).pop(role.id, None)
         return session.id, state.get("carry", {}).get(role.id)
 
@@ -605,8 +626,10 @@ class VoiceModeService:
         if local is not None:
             return dict(local)
         job = self._message_service.get_job(job_id)
-        if job is None:
-            return None
+        return self._view_of_job(job) if job is not None else None
+
+    @staticmethod
+    def _view_of_job(job) -> dict:
         raw_commentary = [
             str(activity.get("title") or "")
             for activity in (getattr(job, "activities", None) or [])
@@ -621,7 +644,7 @@ class VoiceModeService:
         commentary = [text for text in map(strip_options, raw_commentary) if text.strip()]
         response = strip_options(job.response) if job.response is not None else None
         return {
-            "job_id": job_id,
+            "job_id": job.id,
             "status": status,
             "response": response,
             "error": job.error,
@@ -635,6 +658,52 @@ class VoiceModeService:
             "quick_reply": None,
         }
 
+    # -- charla de cada rol ------------------------------------------------------
+    def _role_sessions(self, role: VoiceRole, state: dict) -> list[str]:
+        """Every session this role talked in, oldest first."""
+        if self._found_sessions is None:
+            # Una vez por arranque: las que se crearon antes del registro.
+            titles = {voice_chat_history.session_title(r.name): r.id for r in VOICE_ROLES}
+            found: dict[str, list[str]] = {}
+            for session in sorted(
+                self._message_service.list_sessions(), key=lambda s: s.created_at
+            ):
+                role_id = titles.get(session.title or "")
+                if role_id:
+                    found.setdefault(role_id, []).append(session.id)
+            self._found_sessions = found
+        known = [
+            *self._found_sessions.get(role.id, []),
+            *(state.get("history_sessions") or {}).get(role.id, []),
+        ]
+        current = state.get("sessions", {}).get(role.id)
+        if current:
+            known.append(current)
+        return list(dict.fromkeys(known))
+
+    def history(
+        self, *, role_id: str | None = None, limit: int = voice_chat_history.DEFAULT_LIMIT
+    ) -> dict[str, list[dict]]:
+        """What Bruno and each role said last, across session rotations."""
+        state = self._load_state()
+        roles = [role for role in VOICE_ROLES if role_id in (None, role.id)]
+        notices: list[dict] = []
+        if self._delegation is not None:
+            notices = self._delegation.open_announcements()
+        return {
+            role.id: voice_chat_history.role_history(
+                role.id,
+                session_ids=self._role_sessions(role, state),
+                message_service=self._message_service,
+                state=state,
+                notices=[n for n in notices if n["role_id"] == role.id],
+                job_view=self.job_view,
+                stored_view=self._view_of_job,
+                limit=limit,
+            )
+            for role in roles
+        }
+
     def submit_text(
         self,
         transcript: str,
@@ -642,13 +711,27 @@ class VoiceModeService:
         forced_role_id: str | None = None,
         output: str | None = None,
         origin: str | None = None,
+        continues: str | None = None,
+        own_chat: bool = False,
     ) -> VoiceTurn:
+        """[own_chat]: Bruno only sees the chat of the role he picked, so his
+        words never answer an offer that is waiting in another role's chat."""
         transcript = (transcript or "").strip()
         if not transcript:
             raise ValueError("Empty voice message.")
-        offered = self._offer_reply(transcript, output=output)
-        if offered is not None:
-            return offered
+        previous = self._take_continuation(continues)
+        if previous is not None:
+            # Lo anterior se cortó en una pausa: un solo pedido con todo junto.
+            transcript = f"{previous['transcript'].rstrip()} {transcript}".strip()
+            forced_role_id = previous["role_id"]
+        else:
+            offered = self._offer_reply(
+                transcript,
+                output=output,
+                only_role=forced_role_id if own_chat else None,
+            )
+            if offered is not None:
+                return offered
         with self._lock:
             role, source, message = self.resolve_role(
                 transcript, forced_role_id=forced_role_id
@@ -666,7 +749,12 @@ class VoiceModeService:
             self._touch(state, role)
             if origin == CAR_ORIGIN:
                 remember_car_job(state, job.id, role.id)
+            if previous is not None:
+                voice_chat_history.mark_turn(
+                    state, previous["job_id"], voice_chat_history.SUPERSEDED
+                )
             self._save_state(state)
+            self._remember_turn(job.id, role.id, transcript)
         return VoiceTurn(
             role=role,
             role_source=source,
@@ -674,7 +762,34 @@ class VoiceModeService:
             message=message,
             session_id=session_id,
             job_id=job.id,
+            replaces_job_id=previous["job_id"] if previous is not None else None,
         )
+
+    # -- continuación de un turno cortado ---------------------------------------
+    def _remember_turn(self, job_id: str, role_id: str, transcript: str) -> None:
+        self._recent_turns[job_id] = {
+            "job_id": job_id,
+            "role_id": role_id,
+            "transcript": transcript,
+            "at": time.monotonic(),
+        }
+        if len(self._recent_turns) > 40:
+            for key in list(self._recent_turns)[:20]:
+                self._recent_turns.pop(key, None)
+
+    def _take_continuation(self, job_id: str | None) -> dict | None:
+        """The turn [job_id] continues, its reply cancelled if still running."""
+        if not job_id:
+            return None
+        previous = self._recent_turns.get(job_id)
+        if previous is None or time.monotonic() - previous["at"] > CONTINUATION_MAX_SECONDS:
+            return None
+        self._recent_turns.pop(job_id, None)
+        try:
+            self._message_service.cancel_job(job_id)
+        except Exception:  # Already done or not cancellable: the new turn still goes.
+            logger.info("continuation: could not cancel job %s", job_id)
+        return previous
 
     def _touch(self, state: dict, role: VoiceRole) -> None:
         now = self._now().isoformat()
@@ -683,13 +798,17 @@ class VoiceModeService:
         state.setdefault("role_last_at", {})[role.id] = now
 
     # -- semiautomático: «¿querés que la veamos?» ---------------------------------
-    def _offer_reply(self, transcript: str, *, output: str | None) -> VoiceTurn | None:
+    def _offer_reply(
+        self, transcript: str, *, output: str | None, only_role: str | None = None
+    ) -> VoiceTurn | None:
         """Bruno answers the offer of a result: «sí» opens it, «no» leaves it pending."""
         if self._delegation is None:
             return None
         offer = self._delegation.pending_offer(OFFER_WINDOW)
         if offer is None:
             return None
+        if only_role is not None and offer.get("role_id") != only_role:
+            return None  # La pregunta quedó abierta en la charla de otro rol.
         state = self._load_state()
         last_at = state.get("last_at")
         if last_at and last_at > offer["offered_at"]:
@@ -707,12 +826,17 @@ class VoiceModeService:
             state = self._load_state()
             session_id, _ = self._ensure_session(role, state)
             self._touch(state, role)
+            turn = self._local_turn(
+                role, "notice", transcript, session_id,
+                f"Dale, lo de {offer.get('project_name') or 'ese proyecto'} queda en pendientes.",
+                action="offer_declined", delegation_id=offer.get("delegation_id"),
+            )
+            voice_chat_history.remember_local_turn(
+                state, role.id, job_id=turn.job_id, said=transcript,
+                reply=self._local_replies[turn.job_id]["response"], at=self._now().isoformat(),
+            )
             self._save_state(state)
-        return self._local_turn(
-            role, "notice", transcript, session_id,
-            f"Dale, lo de {offer.get('project_name') or 'ese proyecto'} queda en pendientes.",
-            action="offer_declined", delegation_id=offer.get("delegation_id"),
-        )
+        return turn
 
     def _local_turn(
         self, role: VoiceRole, source: str, transcript: str, session_id: str, speech: str,
@@ -788,6 +912,8 @@ class VoiceModeService:
             self._touch(state, role)
             if origin == CAR_ORIGIN:
                 remember_car_job(state, job.id, role.id)
+            if via == "auto":
+                voice_chat_history.mark_turn(state, job.id, voice_chat_history.SILENT)
             self._save_state(state)
         self._delegation.mark_result_seen(result_id)
         return VoiceTurn(
@@ -959,15 +1085,25 @@ class VoiceModeService:
         content_type: str | None = None,
         forced_role_id: str | None = None,
         output: str | None = None,
+        continues: str | None = None,
+        client_voiced_ms: int | None = None,
+        own_chat: bool = False,
     ) -> VoiceTurn:
+        report = check_speech(
+            self._speech_detector, Path(audio_path),
+            client_voiced_ms=client_voiced_ms, route="turn",
+        )
         transcript = self._transcribe(
             Path(audio_path),
             filename=filename,
             content_type=content_type,
             language=self._language,
         ).strip()
+        # «Gracias.» y compañía inventados por Whisper con ruido: no van al rol.
+        check_transcript(transcript, report=report, route="turn")
         return self.submit_text(
-            transcript, forced_role_id=forced_role_id, output=output
+            transcript, forced_role_id=forced_role_id, output=output,
+            continues=continues, own_chat=own_chat,
         )
 
 
