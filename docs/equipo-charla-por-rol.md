@@ -1,5 +1,8 @@
 # Equipo: una charla por rol (22/12/2026, app 1.0.0+214)
 
+Desde la 1.0.0+215 usa las burbujas y el cuadro de escritura del chat de agentes:
+[Equipo con el chat de los agentes](equipo-chat-reutilizado.md).
+
 Pedido de Bruno: al pasar de Ingeniera a Encargado se veían los mensajes de todos
 juntos y no se sabía qué fue lo último que dijo cada uno.
 
