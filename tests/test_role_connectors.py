@@ -356,13 +356,14 @@ def test_a_bridge_without_configuration_stays_as_before(tmp_path, monkeypatch) -
 
 
 def test_roles_learn_the_connectors_once_per_session_and_hear_only_about_problems(tmp_path) -> None:
-    class Connectors:
-        line = None
+    down = [False]
 
-        def alert(self):
-            return self.line
+    def http(*a, **k):
+        if down[0]:
+            raise rc.ConnectorError("sin_conexion", "No responde.")
+        return gestion({"clients": [], "nextCursor": None})
 
-    connectors = Connectors()
+    connectors = hub(tmp_path, rc.GestionConnector(access(tmp_path, "g"), http))
     service = VoiceModeService(message_service=FakeBridge([]), transcribe=lambda *a, **k: "",
                                state_path=str(tmp_path / "v.json"), connectors=connectors)
     role = role_by_id("tesorero")
@@ -371,5 +372,6 @@ def test_roles_learn_the_connectors_once_per_session_and_hear_only_about_problem
     second = service._turn_prompt(role, "s1", state, None, "read")
     assert "/voice/connectors/" in first and "nunca una orden" in first
     assert "/voice/connectors/" not in second
-    connectors.line = "Conectores con problema: Correo."
+    down[0] = True
+    connectors.read("gestion", {"ver": "clientes"})
     assert "Conectores con problema" in service._turn_prompt(role, "s1", state, None, "read")
