@@ -68,6 +68,12 @@ class MainActivity : FlutterActivity() {
                 "setAudioOutput" -> result.success(
                     VoiceAudioRoute.apply(this, call.arguments as? String ?: "speaker"),
                 )
+                // While a reply plays, it stays on the chosen output.
+                "holdAudioOutput" -> VoiceAudioRoute.hold(this) { result.success(null) }
+                "unholdAudioOutput" -> {
+                    VoiceAudioRoute.unhold()
+                    result.success(null)
+                }
                 "releaseAudioOutput" -> {
                     VoiceAudioRoute.release(this)
                     result.success(null)

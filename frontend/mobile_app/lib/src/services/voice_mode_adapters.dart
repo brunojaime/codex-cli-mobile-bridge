@@ -18,6 +18,7 @@ import 'reply_audio_file_cache_stub.dart'
     if (dart.library.io) 'reply_audio_file_cache_io.dart';
 import 'silero_speech_classifier.dart';
 import 'voice_activity.dart';
+import 'voice_audio_output.dart';
 import 'voice_mode_controller.dart';
 
 /// Remembers on this phone what Bruno already read of each role ([bridge]
@@ -291,6 +292,13 @@ class RecordVoiceMicrophone implements VoiceMicrophone {
       echoCancel: true,
       noiseSuppress: true,
       autoGain: true,
+      // Focus is asked above. The recorder's own request (its default) lost it
+      // to our own reply and paused itself: the microphone stayed deaf during
+      // the reply and after it. In the call our replies take no focus.
+      audioInterruption:
+          !callMode && defaultTargetPlatform == TargetPlatform.android
+              ? AudioInterruptionMode.none
+              : AudioInterruptionMode.pause,
       androidConfig: AndroidRecordConfig(
         // Never start/stop Bluetooth SCO per turn: in the call Telecom routes
         // (the car), in Equipo the output selector does. Stopping SCO when a
@@ -523,8 +531,13 @@ class ChimeVoiceCue implements VoiceCue {
 
 class AudioPlayerVoiceSpeaker implements VoiceSpeaker {
   AudioPlayerVoiceSpeaker(
-      {AudioPlayer? player, bool callAudio = false, bool equipoAudio = false})
-      : _player = player ?? AudioPlayer() {
+      {AudioPlayer? player,
+      bool callAudio = false,
+      bool equipoAudio = false,
+      VoiceOutputHold? hold})
+      : _player = player ?? AudioPlayer(),
+        // In the call Telecom routes.
+        _hold = hold ?? (equipoAudio ? const AndroidVoiceOutputHold() : null) {
     if (callAudio) {
       unawaited(_player.setAudioContext(callAudioContext));
     } else if (equipoAudio) {
@@ -532,13 +545,28 @@ class AudioPlayerVoiceSpeaker implements VoiceSpeaker {
     }
   }
 
+  /// Between two phrases the output is not let go.
+  static const Duration holdAfter = Duration(milliseconds: 1500);
+
   final AudioPlayer _player;
+  final VoiceOutputHold? _hold;
+  Timer? _letGo;
+  int _stops = 0;
   Completer<void>? _done;
   StreamSubscription<void>? _completeSub;
 
   @override
   Future<void> play(List<int> mp3Bytes) async {
-    final path = await cacheReplyAudioFile(mp3Bytes, fileExtension: 'mp3');
+    final stops = _stops;
+    _letGo?.cancel();
+    final caching = cacheReplyAudioFile(mp3Bytes, fileExtension: 'mp3');
+    await _hold?.hold();
+    final path = await caching;
+    if (stops != _stops) {
+      _releaseSoon();
+      await deleteReplyAudioFile(path);
+      return; // Interrupted before it sounded.
+    }
     final done = Completer<void>();
     _done = done;
     await _completeSub?.cancel();
@@ -549,12 +577,21 @@ class AudioPlayerVoiceSpeaker implements VoiceSpeaker {
       await _player.play(DeviceFileSource(path));
       await done.future;
     } finally {
+      _releaseSoon();
       await deleteReplyAudioFile(path);
     }
   }
 
+  void _releaseSoon() {
+    final hold = _hold;
+    if (hold == null) return;
+    _letGo?.cancel();
+    _letGo = Timer(holdAfter, () => unawaited(hold.release()));
+  }
+
   @override
   Future<void> stop() async {
+    _stops++;
     await _player.stop();
     final done = _done;
     if (done != null && !done.isCompleted) done.complete();
@@ -562,6 +599,9 @@ class AudioPlayerVoiceSpeaker implements VoiceSpeaker {
 
   @override
   Future<void> dispose() async {
+    _stops++;
+    _letGo?.cancel();
+    unawaited(_hold?.release());
     await _completeSub?.cancel();
     await _player.dispose();
   }
