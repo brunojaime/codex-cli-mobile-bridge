@@ -44,6 +44,7 @@ import '../models/workspace.dart';
 import '../services/voice_mode_adapters.dart';
 import '../services/car_call.dart';
 import '../services/voice_mode_controller.dart';
+import 'team_screen.dart';
 import 'voice_mode_screen.dart';
 import '../services/delegated_notice_preference.dart';
 import '../services/api_client.dart';
@@ -58,6 +59,7 @@ import '../services/chat_notification_service.dart';
 import 'notification_settings_screen.dart';
 import '../services/reply_playback_service.dart';
 import '../services/server_profile_store.dart';
+import '../services/team_bridges.dart';
 import '../state/chat_controller.dart';
 import '../utils/chat_timestamp_formatter.dart';
 import '../utils/chat_message_visibility.dart';
@@ -478,6 +480,7 @@ class ChatScreen extends StatefulWidget {
     this.codexMcpAppInstallerOverride,
     this.onActiveServerBaseUrlChanged,
     this.audioRecorderFactoryOverride,
+    this.teamBridgesOverride,
     this.projectFactoryClientOverride,
     this.devHandoffClientOverride,
     this.initialServerHealthOverride,
@@ -510,6 +513,7 @@ class ChatScreen extends StatefulWidget {
   final ValueChanged<String>? onActiveServerBaseUrlChanged;
   @visibleForTesting
   final AudioNoteRecorder Function()? audioRecorderFactoryOverride;
+  final TeamBridges? teamBridgesOverride;
   @visibleForTesting
   final ApiClient? projectFactoryClientOverride;
   @visibleForTesting
@@ -628,23 +632,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return service is DelegatedNoticeNavigation ? service as DelegatedNoticeNavigation : null;
   }
 
-  /// «Escuchar» (or a plain tap with the voice preference): open the voice
-  /// mode on the notice's Bridge so the role says it right away.
+  /// «Escuchar» (or a plain tap with the voice preference): open Equipo so the
+  /// role says it right away.
   Future<void> _openPendingVoiceNotification() async {
     if (!_notificationsReady || !mounted) return;
     final target = _delegatedNavigation?.takePendingVoice();
     if (target == null) return;
     if (_voiceModeOpen) return; // The open voice mode says pending notices.
-    final activeUrl = _activeServer?.baseUrl ?? widget.initialApiBaseUrl;
-    if (target.server != activeUrl) {
-      final profiles = _serverProfiles.where((p) => p.baseUrl == target.server);
-      if (profiles.isEmpty) {
-        _showNotificationNotice('El servidor de esta notificación ya no está configurado.');
-        return;
-      }
-      if (!await _switchToServer(profiles.first)) return;
-    }
-    if (!mounted) return;
+    // Whatever machine it came from, Equipo has it: the server stays as it is.
     await _openVoiceMode(announceNotices: true);
   }
 
@@ -1034,6 +1029,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _teamBridges.close();
     _fleetTimer?.cancel();
     HardwareKeyboard.instance.removeHandler(_handleGlobalShortcut);
     _runsMonitor?.dispose();
@@ -4691,6 +4687,9 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
     });
     await _replyPlaybackService.setPlaybackSpeed(audioReplyPlaybackSpeed);
 
+    if (widget.enableServerBootstrap) {
+      unawaited(_teamBridges.learn().catchError((_) {}));
+    }
     final didConnect = await _switchToServer(
       resolvedActiveProfile,
       initialize: true,
@@ -5673,15 +5672,41 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
   Future<void> _openVoiceMode({bool announceNotices = false}) async {
     if (_voiceModeOpen) return;
     _voiceModeOpen = true;
-    final api = await _voiceModeApi();
-    if (!mounted) {
-      _voiceModeOpen = false;
-      return;
-    }
     try {
       await Navigator.of(context).push<void>(MaterialPageRoute(
         fullscreenDialog: true,
-        builder: (_) => VoiceModeScreen(
+        builder: (_) => TeamScreen(
+          bridges: _teamBridges,
+          builder: (_, place, header) => _buildVoiceMode(place, header,
+              announceNotices: announceNotices && place.home),
+        ),
+      ));
+    } finally {
+      _voiceModeOpen = false;
+    }
+    if (mounted) {
+      unawaited(_chatController.refreshSessions());
+    }
+  }
+
+  late final TeamBridges _teamBridges = widget.teamBridgesOverride ??
+      TeamBridges(
+        servers: () => _serverProfiles.isNotEmpty
+            ? _serverProfiles
+            : <ServerProfile>[
+                _activeServer ??
+                    ServerProfile(
+                        id: 'default-server',
+                        name: 'Local',
+                        baseUrl: widget.initialApiBaseUrl),
+              ],
+      );
+
+  Widget _buildVoiceMode(TeamPlace place, Widget header,
+      {required bool announceNotices}) {
+    final api = ApiClient(baseUrl: place.url);
+    return VoiceModeScreen(
+          header: header,
           forceListen: announceNotices,
           attachmentBaseUrl: api.baseUrl,
           onLinkTap: (target, sessionId) =>
@@ -5691,7 +5716,8 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
           drafts: _teamDrafts,
           onStartCall: CarCall.supported
               ? (roleId, roleLabel) =>
-                  CarCall.start(roleId: roleId, roleLabel: roleLabel)
+                  CarCall.start(
+                      roleId: roleId, roleLabel: roleLabel, place: place)
               : null,
           noticePreference: _delegatedNavigation?.noticePreference ??
               const SharedPrefsDelegatedNoticePreference(),
@@ -5708,40 +5734,7 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
             // Talking over the reply cuts it (Android: echo-cancelled mic).
             bargeIn: !kIsWeb && defaultTargetPlatform == TargetPlatform.android,
           )..dropMode = 'equipo',
-        ),
-      ));
-    } finally {
-      _voiceModeOpen = false;
-    }
-    if (mounted) {
-      unawaited(_chatController.refreshSessions());
-    }
-  }
-
-  /// Voice mode lives on Bridges that have it (today the Mac): use the active
-  /// one if it answers /voice/roles, otherwise the first saved Bridge that does.
-  Future<ApiClient> _voiceModeApi() async {
-    final active = _activeServer?.baseUrl ?? widget.initialApiBaseUrl;
-    final candidates = <String>[
-      active,
-      for (final profile in _serverProfiles)
-        if (_normalizeUrl(profile.baseUrl) != _normalizeUrl(active)) profile.baseUrl,
-    ];
-    for (final url in candidates) {
-      final api = ApiClient(baseUrl: url);
-      try {
-        final roles =
-            await api.listVoiceRoles().timeout(const Duration(seconds: 3));
-        if (roles.isNotEmpty) {
-          // Android Auto calls and the car screen use this same Bridge.
-          unawaited(CarCall.rememberBridge(url));
-          return api;
-        }
-      } catch (_) {
-        // This Bridge has no voice mode (or is offline): try the next one.
-      }
-    }
-    return ApiClient(baseUrl: active);
+    );
   }
 
   Future<void> _openObjectiveTeam() async {

@@ -996,6 +996,7 @@ void main() {
       final mic = FakeMic();
       String? usedBridge;
       final session = CarCallSession(
+        reachable: (_) async => true,
         channel: channel,
         controllerFactory: (bridge, role) {
           usedBridge = bridge;
@@ -1022,6 +1023,7 @@ void main() {
       final backend = FakeBackend();
       final mic = ActivityMic(tail: (true, -12)); // Bruno still talking
       final session = CarCallSession(
+        reachable: (_) async => true,
         channel: channel,
         controllerFactory: (bridge, role) => VoiceModeController(
           backend: backend,
@@ -1057,6 +1059,7 @@ void main() {
     test('without a Bridge the call ends saying why', () async {
       args = {'role_id': 'tesorero'};
       final session = CarCallSession(
+        reachable: (_) async => true,
         channel: channel,
         controllerFactory: (_, __) => fail('no controller without a Bridge'),
       );
@@ -1068,6 +1071,7 @@ void main() {
     test('an unreachable Bridge ends the call with the reason', () async {
       final mic = FakeMic()..granted = false;
       final session = CarCallSession(
+        reachable: (_) async => true,
         channel: channel,
         controllerFactory: (_, role) => _controller(FakeBackend(), mic, FakeSpeaker(), initialRoleId: role),
       );

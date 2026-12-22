@@ -84,3 +84,7 @@ muestra en una sola lista los chats de los tres, con la etiqueta del equipo dond
 - Los chats de Codex se retoman con resumen (no hay transcripción nativa que copiar).
 - Los cambios de archivos llegan por Syncthing: lo último que la Lenovo no llegó a enviar se
   sincroniza cuando vuelve (el vigilante de conflictos avisa si chocan).
+
+## Dónde vive Equipo
+
+`fleet.team_host` y `fleet.team_sources`: ver [equipo-unico.md](equipo-unico.md).

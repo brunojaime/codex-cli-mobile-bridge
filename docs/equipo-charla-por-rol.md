@@ -1,5 +1,7 @@
 # Equipo: una charla por rol (22/12/2026, app 1.0.0+214)
 
+> Qué máquina atiende: [equipo-unico.md](equipo-unico.md).
+
 Desde la 1.0.0+215 usa las burbujas y el cuadro de escritura del chat de agentes:
 [Equipo con el chat de los agentes](equipo-chat-reutilizado.md).
 

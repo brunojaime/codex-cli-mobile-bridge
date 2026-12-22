@@ -14,6 +14,7 @@ import 'package:http/http.dart' as http;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import 'car_messages.dart';
+import 'team_bridges.dart';
 import 'chat_notification_service.dart';
 import 'delegated_notice_preference.dart';
 import 'proposal_notification.dart';
@@ -391,7 +392,8 @@ class _LocalChatNotificationService
       // Message from a role: a conversation that Android Auto reads aloud and
       // answers by voice (the phone keeps «Escuchar» / «Leer» for results).
       final conversation = await const CarConversationStore().receive(
-        server: target.server,
+        // One conversation per role, on the machine where Equipo lives.
+        server: (await TeamMemory.home())?.url ?? target.server,
         roleId: car.roleId,
         roleLabel: car.roleLabel,
         text: car.text,

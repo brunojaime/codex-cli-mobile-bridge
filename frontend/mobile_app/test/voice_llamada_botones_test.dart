@@ -179,6 +179,7 @@ void main() {
       final backend = FakeBackend();
       final mic = FakeMic()..levels.addAll(<double>[...speech(4), ...silence(8)]);
       final session = CarCallSession(
+        reachable: (_) async => true,
         channel: channel,
         controllerFactory: (bridge, role) => controllerFor(backend, mic),
       );

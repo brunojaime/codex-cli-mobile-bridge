@@ -348,6 +348,11 @@ from backend.app.application.services.voice_speech_guard import (
     drop_log_path,
     log_drop,
 )
+from backend.app.application.services.voice_team_home import (
+    TeamSourceSync,
+    team_declaration,
+    team_sources,
+)
 from backend.app.application.services.voice_stream_service import (
     SAMPLE_RATE as VOICE_STREAM_SAMPLE_RATE,
     VoiceStreamService,
@@ -413,6 +418,7 @@ _BACKEND_FEATURES = {
     "voice_executions_v1": True,
     "voice_stream_v1": True,
     "voice_history_v1": True,
+    "voice_team_home_v1": True,
     "video_preview_v1": True,
     "video_transcription_v1": True,
     "project_factory": True,
@@ -8205,6 +8211,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
         _start_voice_rotation_loop(service)
         if delegation is not None:
             _start_voice_delegation_loop(service, delegation)
+            _start_team_source_loop(service, delegation)
     return service
 
 
@@ -8251,6 +8258,30 @@ def _start_voice_delegation_loop(
     Thread(target=loop, name="voice-delegations", daemon=True).start()
 
 
+def _start_team_source_loop(
+    service: VoiceModeService, delegation: DelegationService
+) -> None:
+    """Equipo vive en un solo Bridge: ése trae los pendientes de los otros."""
+    sync = TeamSourceSync(delegation=delegation, voice=service)
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(10)
+            try:
+                sync.run()
+            except Exception:
+                logging.getLogger(__name__).exception("team sources sync failed")
+
+    Thread(target=loop, name="voice-team-sources", daemon=True).start()
+
+
+def start_team_home(container: AppContainer) -> None:
+    """The home of Equipo brings what other machines have pending from the start,
+    before anybody opens the app. Elsewhere voice mode starts on first use."""
+    if container.settings.voice_mode_enabled and team_sources():
+        _voice_mode_service(container)
+
+
 def _voice_delegation(container: AppContainer) -> DelegationService:
     delegation = _voice_mode_service(container).delegation
     if delegation is None:
@@ -8276,6 +8307,14 @@ def _voice_turn_response(turn) -> VoiceTurnResponse:
         message_id=turn.message_id,
         attachments=turn.attachments,
     )
+
+
+@router.get("/voice/team")
+async def get_voice_team(container: AppContainer = Depends(get_container)) -> dict:
+    """Whether Equipo lives on this Bridge, and which machine this is."""
+    if not container.settings.voice_mode_enabled:
+        raise HTTPException(status_code=404, detail="Voice mode is disabled.")
+    return await run_in_threadpool(team_declaration)
 
 
 @router.get("/voice/roles", response_model=list[VoiceRoleResponse])
