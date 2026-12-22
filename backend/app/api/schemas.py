@@ -3856,6 +3856,9 @@ class VoiceRoleResponse(BaseModel):
     summary: str
     session_id: str | None = None
     default: bool = False
+    # Lo que este Bridge acepta desde la charla de Equipo (los viejos no lo
+    # mandan): attachments, steering, rich.
+    features: list[str] = Field(default_factory=list)
 
 
 class VoiceTextTurnRequest(BaseModel):
@@ -3872,6 +3875,13 @@ class VoiceTextTurnRequest(BaseModel):
     # La app muestra una charla por rol: lo dicho es sólo para role_id y no
     # contesta la pregunta que otro rol dejó abierta en su propia charla.
     own_chat: bool = False
+    # La app muestra Markdown y enlaces como el chat de los agentes.
+    rich: bool = False
+    # Si el rol está trabajando, entra en la tarea en curso; si no se puede,
+    # sale como mensaje siguiente.
+    steer: bool = False
+    # El mismo envío otra vez (reintento) no se repite.
+    client_id: str | None = Field(default=None, max_length=200)
 
 
 class VoiceHistoryItem(BaseModel):
@@ -3886,6 +3896,16 @@ class VoiceHistoryItem(BaseModel):
     message_id: str | None = None
     notice_id: str | None = None
     options: list[str] = Field(default_factory=list)
+    # Bruno lo dijo mientras el rol trabajaba: entró en esa tarea.
+    steered: bool = False
+    attachments: list[ChatMessageAttachmentResponse] = Field(default_factory=list)
+    # Con ``rich``: lo que pinta la burbuja del chat de los agentes.
+    session_id: str | None = None
+    phase: str | None = None
+    elapsed_seconds: int | None = None
+    reply: str | None = None
+    activities: list[dict] | None = None
+    activities_version: str | None = None
 
 
 class VoiceHistoryResponse(BaseModel):
@@ -3921,6 +3941,13 @@ class VoiceJobResponse(BaseModel):
     options: list[str] = Field(default_factory=list)
     quick_ready: bool = False
     quick_reply: str | None = None
+    # Con ``rich``: lo que pinta la burbuja del chat de los agentes.
+    session_id: str | None = None
+    phase: str | None = None
+    elapsed_seconds: int | None = None
+    reply: str | None = None
+    activities: list[dict] | None = None
+    activities_version: str | None = None
 
 
 class VoiceTurnResponse(BaseModel):
@@ -3937,6 +3964,10 @@ class VoiceTurnResponse(BaseModel):
     delegation_id: str | None = None
     # Continuación: la respuesta de este job ya no va (se unió con este turno).
     replaces_job_id: str | None = None
+    # Entró en la tarea en curso (job_id): la respuesta es la de esa tarea.
+    steered: bool = False
+    message_id: str | None = None
+    attachments: list[ChatMessageAttachmentResponse] = Field(default_factory=list)
 
 
 class VoiceDelegationRequest(BaseModel):
@@ -3964,6 +3995,7 @@ class VoiceResultOpenRequest(BaseModel):
     via: str | None = None
     output: str | None = None
     origin: str | None = None
+    rich: bool = False
 
 
 class VoiceSettingsRequest(BaseModel):
