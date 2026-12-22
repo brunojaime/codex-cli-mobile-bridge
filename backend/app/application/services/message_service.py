@@ -372,6 +372,25 @@ class AttachmentInput:
 
 
 @dataclass(slots=True, frozen=True)
+class PreparedAttachments:
+    """Attachments already read: what the chat shows and what the agent gets."""
+
+    display_message: str
+    execution_message: str
+    image_paths: list[str]
+    video_paths: list[str]
+    cleanup_paths: list[str]
+
+    def submit_files(self) -> dict:
+        """File arguments of ``submit_message``."""
+        return {
+            "image_paths": self.image_paths or None,
+            "video_paths": self.video_paths,
+            "cleanup_paths": self.cleanup_paths,
+        }
+
+
+@dataclass(slots=True, frozen=True)
 class JobAttachmentFile:
     path: Path
     media_type: str
@@ -1838,6 +1857,29 @@ class MessageService:
         language: str | None = None,
         codex_options: CodexRunOptions | None = None,
     ) -> Job:
+        prepared = self.prepare_attachments(
+            attachments, message=message, language=language
+        )
+        return self.submit_message(
+            prepared.display_message,
+            session_id=session_id,
+            workspace_path=workspace_path,
+            execution_message=prepared.execution_message,
+            codex_options=codex_options,
+            **prepared.submit_files(),
+        )
+
+    def prepare_attachments(
+        self,
+        attachments: list[AttachmentInput],
+        *,
+        message: str | None = None,
+        language: str | None = None,
+    ) -> PreparedAttachments:
+        """Read every attachment and build what the chat shows and the agent gets.
+
+        Slow (documents, transcriptions): nothing is submitted here.
+        """
         if not attachments:
             raise ValueError("At least one attachment is required.")
 
@@ -1983,15 +2025,12 @@ class MessageService:
             attachment_details=attachment_details,
             image_count=len(image_paths),
         )
-        return self.submit_message(
-            display_message,
-            session_id=session_id,
-            workspace_path=workspace_path,
-            image_paths=image_paths or None,
+        return PreparedAttachments(
+            display_message=display_message,
+            execution_message=execution_message,
+            image_paths=image_paths,
             video_paths=video_paths,
             cleanup_paths=cleanup_paths,
-            execution_message=execution_message,
-            codex_options=codex_options,
         )
 
     def cancel_job(self, job_id: str) -> Job:

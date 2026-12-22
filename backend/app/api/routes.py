@@ -21,7 +21,7 @@ from pathlib import Path
 from threading import Thread
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field
 from fastapi import (
@@ -352,7 +352,9 @@ from backend.app.application.services.voice_stream_service import (
     SAMPLE_RATE as VOICE_STREAM_SAMPLE_RATE,
     VoiceStreamService,
 )
+from backend.app.application.services.voice_chat_history import session_title
 from backend.app.application.services.voice_mode_service import (
+    VOICE_ROLES,
     VoiceModeService,
     role_by_id,
 )
@@ -7151,6 +7153,37 @@ async def _session_file_workspace(session_id: str, service: MessageService) -> s
     return session.workspace_path
 
 
+def _linked_file_workspace(
+    session_id: str, targets: list[str | None], service: MessageService
+) -> tuple[str, bool]:
+    """Workspace of the file a chat links to and whether it is another project.
+
+    The roles of Equipo investigate every project of the Bridge, so their
+    replies may link a report of any of them (absolute path). Every other chat
+    only opens files of its own project.
+    """
+    session = service.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Chat no encontrado.")
+    own = session.workspace_path
+    if (session.title or "") not in {session_title(role.name) for role in VOICE_ROLES}:
+        return own, False
+    for target in targets:
+        # The document on screen decides; then the link itself.
+        path = unquote(urlsplit(target).path) if target else ""
+        if not path.startswith("/"):
+            continue
+        owners = [
+            root
+            for root in (own, *(w.path for w in service.list_workspaces()))
+            if Path(path).is_relative_to(root)
+        ]
+        if owners:
+            root = max(owners, key=len)
+            return root, root != own
+    return own, False
+
+
 @router.get("/sessions/{session_id}/permissions")
 async def get_session_permissions(
     session_id: str,
@@ -7245,9 +7278,20 @@ async def get_session_file(
     relative_to: str | None = None,
     service: MessageService = Depends(get_message_service),
 ) -> dict:
-    workspace = await _session_file_workspace(session_id, service)
+    workspace, other = await run_in_threadpool(
+        _linked_file_workspace, session_id, [relative_to, path], service
+    )
     try:
-        return await run_in_threadpool(session_file_metadata, workspace, path, relative_to)
+        metadata = await run_in_threadpool(
+            session_file_metadata, workspace, path, relative_to
+        )
+        if other:
+            # Outside the chat's own project a relative path means nothing.
+            root = Path(workspace)
+            metadata["path"] = str(root / metadata["path"])
+            for entry in metadata["entries"]:
+                entry["path"] = str(root / entry["path"])
+        return metadata
     except SessionFileError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
@@ -7259,7 +7303,9 @@ async def download_session_file(
     relative_to: str | None = None,
     service: MessageService = Depends(get_message_service),
 ) -> FileResponse:
-    workspace = await _session_file_workspace(session_id, service)
+    workspace, _ = await run_in_threadpool(
+        _linked_file_workspace, session_id, [relative_to, path], service
+    )
     try:
         file = await run_in_threadpool(resolve_session_file, workspace, path, relative_to)
         if file.is_dir():
@@ -8224,6 +8270,9 @@ def _voice_turn_response(turn) -> VoiceTurnResponse:
         delegation_action=turn.delegation_action,
         delegation_id=turn.delegation_id,
         replaces_job_id=getattr(turn, "replaces_job_id", None),
+        steered=turn.steered,
+        message_id=turn.message_id,
+        attachments=turn.attachments,
     )
 
 
@@ -8233,20 +8282,24 @@ async def list_voice_roles(
 ) -> list[VoiceRoleResponse]:
     service = _voice_mode_service(container)
     roles = await run_in_threadpool(service.roles)
-    return [VoiceRoleResponse(**role) for role in roles]
+    return [
+        VoiceRoleResponse(**role, features=["attachments", "steering", "rich"])
+        for role in roles
+    ]
 
 
 @router.get("/voice/history", response_model=VoiceHistoryResponse)
 async def get_voice_history(
     role: str | None = None,
     limit: int = Query(default=40, ge=1, le=80),
+    rich: bool = False,
     container: AppContainer = Depends(get_container),
 ) -> VoiceHistoryResponse:
     """The last lines of each role's chat (or only [role]'s), newest last."""
     service = _voice_mode_service(container)
     if role is not None and role_by_id(role) is None:
         raise HTTPException(status_code=422, detail="Rol desconocido.")
-    chats = await run_in_threadpool(lambda: service.history(role_id=role, limit=limit))
+    chats = await run_in_threadpool(lambda: service.history(role_id=role, limit=limit, rich=rich))
     return VoiceHistoryResponse(roles=chats)
 
 
@@ -8258,6 +8311,7 @@ async def post_voice_turn(
     continues: str | None = Form(default=None),
     voiced_ms: int | None = Form(default=None),
     own_chat: bool = Form(default=False),
+    rich: bool = Form(default=False),
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     service = _voice_mode_service(container)
@@ -8276,6 +8330,7 @@ async def post_voice_turn(
             continues=continues,
             client_voiced_ms=voiced_ms,
             own_chat=own_chat,
+            rich=rich,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -8286,6 +8341,83 @@ async def post_voice_turn(
     finally:
         temp_path.unlink(missing_ok=True)
         await audio.close()
+    return _voice_turn_response(turn)
+
+
+@router.post(
+    "/voice/turn/attachments", response_model=VoiceTurnResponse, status_code=202
+)
+async def post_voice_turn_attachments(
+    attachments: list[UploadFile] = File(default=[]),
+    voice_note: UploadFile | None = File(default=None),
+    text: str | None = Form(default=None),
+    role_id: str | None = Form(default=None),
+    output: str | None = Form(default=None),
+    own_chat: bool = Form(default=False),
+    rich: bool = Form(default=False),
+    steer: bool = Form(default=False),
+    client_id: str | None = Form(default=None, max_length=200),
+    container: AppContainer = Depends(get_container),
+) -> VoiceTurnResponse:
+    """What Bruno sends from the composer of a role's chat: photos, files and a
+    voice note. The note is Bruno talking; an audio among [attachments] is only
+    a file (its words are never an order)."""
+    service = _voice_mode_service(container)
+    settings = container.settings
+    stored: list[_StoredUpload] = []
+    note_path: Path | None = None
+    options = {
+        "forced_role_id": role_id,
+        "output": output,
+        "own_chat": own_chat,
+        "rich": rich,
+        "steer": steer,
+        "client_id": client_id,
+    }
+    try:
+        if attachments:
+            stored = await _store_uploaded_files(
+                attachments,
+                max_bytes=settings.document_max_upload_bytes,
+                default_filename="attachment-upload.bin",
+                size_limit_label="Attachment",
+            )
+        files = [
+            AttachmentInput(
+                path=str(item.path), filename=item.filename, content_type=item.content_type
+            )
+            for item in stored
+        ]
+        if voice_note is not None:
+            note_path = await _store_uploaded_audio(
+                voice_note, max_bytes=settings.audio_max_upload_bytes
+            )
+            turn = await run_in_threadpool(
+                service.submit_audio,
+                str(note_path),
+                filename=voice_note.filename or note_path.name,
+                content_type=voice_note.content_type,
+                text=text,
+                attachments=files,
+                **options,
+            )
+        else:
+            turn = await run_in_threadpool(
+                service.submit_text, text or "", attachments=files, **options
+            )
+    except UnsupportedDocumentError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
+    except AudioTranscriptionUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (AudioTranscriptionError, DocumentProcessingError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        if note_path is not None:
+            note_path.unlink(missing_ok=True)
+        # The turn keeps its own copies (they stay readable in the history).
+        _cleanup_stored_uploads(stored)
+        for upload in [*attachments, *([voice_note] if voice_note else [])]:
+            await upload.close()
     return _voice_turn_response(turn)
 
 
@@ -8352,6 +8484,7 @@ async def finish_voice_stream(
     continues: str | None = None,
     voiced_ms: int | None = None,
     own_chat: bool = False,
+    rich: bool = False,
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     voice = _voice_mode_service(container)
@@ -8364,7 +8497,7 @@ async def finish_voice_stream(
         turn = await run_in_threadpool(
             lambda: voice.submit_text(
                 transcript, forced_role_id=role_id, output=output, continues=continues,
-                own_chat=own_chat,
+                own_chat=own_chat, rich=rich,
             )
         )
     except KeyError as exc:
@@ -8390,10 +8523,14 @@ async def cancel_voice_stream(
 @router.get("/voice/jobs/{job_id}", response_model=VoiceJobResponse)
 async def get_voice_job(
     job_id: str,
+    rich: bool = False,
+    known_activities: str | None = None,
     container: AppContainer = Depends(get_container),
 ) -> VoiceJobResponse:
     service = _voice_mode_service(container)
-    view = await run_in_threadpool(service.job_view, job_id)
+    view = await run_in_threadpool(
+        lambda: service.job_view(job_id, rich=rich, known_activities=known_activities)
+    )
     if view is None:
         raise HTTPException(status_code=404, detail="Job not found.")
     return VoiceJobResponse(**view)
@@ -8414,6 +8551,9 @@ async def post_voice_turn_text(
             origin=payload.origin,
             continues=payload.continues,
             own_chat=payload.own_chat,
+            rich=payload.rich,
+            steer=payload.steer,
+            client_id=payload.client_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -8549,6 +8689,7 @@ async def open_voice_result(
                 via=payload.via or "manual",
                 output=payload.output,
                 origin=payload.origin,
+                rich=payload.rich,
             )
         )
     except KeyError as exc:

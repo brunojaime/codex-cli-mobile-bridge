@@ -2549,11 +2549,15 @@ class ApiClient {
   /// Next unspoken notice of the Encargado's board, or null when none.
   /// Last lines of each role's chat (or only [roleId]'s). Null: this Bridge
   /// does not keep them (older backend).
+  /// [rich]: with the live activity of each reply, like the agents' chat.
   Future<Map<String, List<VoiceHistoryItem>>?> listVoiceHistory(
-      {String? roleId}) async {
-    final uri = Uri.parse('$baseUrl/voice/history').replace(
-        queryParameters:
-            roleId == null ? null : <String, String>{'role': roleId});
+      {String? roleId, bool rich = false}) async {
+    final query = <String, String>{
+      if (roleId != null) 'role': roleId,
+      if (rich) 'rich': 'true',
+    };
+    final uri = Uri.parse('$baseUrl/voice/history')
+        .replace(queryParameters: query.isEmpty ? null : query);
     final response = await _client.get(uri);
     if (response.statusCode == 404 || response.statusCode == 405) return null;
     if (response.statusCode != 200) {
@@ -2617,15 +2621,16 @@ class ApiClient {
 
   /// The role that launched the execution looks at its result with Bruno.
   Future<VoiceTurn> openVoiceResult(String resultId,
-      {String? text, String? via, String? output}) async {
+      {String? text, String? via, String? output, bool rich = false}) async {
     final response = await _client.post(
       Uri.parse(
           '$baseUrl/voice/results/${Uri.encodeComponent(resultId)}/open'),
       headers: const <String, String>{'Content-Type': 'application/json'},
-      body: jsonEncode(<String, String>{
+      body: jsonEncode(<String, Object>{
         if (text != null && text.trim().isNotEmpty) 'text': text.trim(),
         if (via != null) 'via': via,
         if (output != null) 'output': output,
+        if (rich) 'rich': true,
       }),
     );
     if (response.statusCode != 202) {
@@ -2639,9 +2644,16 @@ class ApiClient {
         '$baseUrl/voice/results/${Uri.encodeComponent(resultId)}/seen'));
   }
 
-  Future<Map<String, dynamic>> getVoiceJob(String jobId) async {
+  /// [knownActivities]: version already here, so they do not travel again.
+  Future<Map<String, dynamic>> getVoiceJob(String jobId,
+      {bool rich = false, String? knownActivities}) async {
+    final query = <String, String>{
+      if (rich) 'rich': 'true',
+      if (rich && knownActivities != null) 'known_activities': knownActivities,
+    };
     final response = await _client.get(
-      Uri.parse('$baseUrl/voice/jobs/${Uri.encodeComponent(jobId)}'),
+      Uri.parse('$baseUrl/voice/jobs/${Uri.encodeComponent(jobId)}')
+          .replace(queryParameters: query.isEmpty ? null : query),
     );
     if (response.statusCode != 200) {
       throw Exception('Failed to fetch voice job: ${response.statusCode}');
@@ -2679,13 +2691,15 @@ class ApiClient {
       String? output,
       String? continues,
       int? voicedMs,
-      bool ownChat = false}) async {
+      bool ownChat = false,
+      bool rich = false}) async {
     final query = <String, String>{
       if (roleId != null) 'role_id': roleId,
       if (output != null) 'output': output,
       if (continues != null) 'continues': continues,
       if (voicedMs != null) 'voiced_ms': '$voicedMs',
       if (ownChat) 'own_chat': 'true',
+      if (rich) 'rich': 'true',
     };
     final uri = Uri.parse(
             '$baseUrl/voice/stream/${Uri.encodeComponent(streamId)}/finish')
@@ -2717,7 +2731,12 @@ class ApiClient {
   }
 
   Future<VoiceTurn> sendVoiceTextTurn(String text,
-      {String? roleId, String? output, bool ownChat = false}) async {
+      {String? roleId,
+      String? output,
+      bool ownChat = false,
+      bool rich = false,
+      bool steer = false,
+      String? clientId}) async {
     final response = await _client.post(
       Uri.parse('$baseUrl/voice/turn/text'),
       headers: const <String, String>{'Content-Type': 'application/json'},
@@ -2726,8 +2745,47 @@ class ApiClient {
         if (roleId != null) 'role_id': roleId,
         if (output != null) 'output': output,
         if (ownChat) 'own_chat': true,
+        if (rich) 'rich': true,
+        if (steer) 'steer': true,
+        if (clientId != null) 'client_id': clientId,
       }),
     );
+    if (response.statusCode != 202) {
+      throw VoiceTurnException(response.statusCode, response.body);
+    }
+    return VoiceTurn.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  /// Photos, files and a voice note for the chat of a role.
+  Future<VoiceTurn> sendVoiceAttachmentsTurn(List<XFile> files,
+      {XFile? voiceNote,
+      String? text,
+      String? roleId,
+      String? output,
+      bool ownChat = false,
+      bool rich = false,
+      bool steer = false,
+      String? clientId}) async {
+    final request = http.MultipartRequest(
+        'POST', Uri.parse('$baseUrl/voice/turn/attachments'));
+    request.fields.addAll(<String, String>{
+      if (text != null && text.trim().isNotEmpty) 'text': text.trim(),
+      if (roleId != null) 'role_id': roleId,
+      if (output != null) 'output': output,
+      if (ownChat) 'own_chat': 'true',
+      if (rich) 'rich': 'true',
+      if (steer) 'steer': 'true',
+      if (clientId != null) 'client_id': clientId,
+    });
+    for (final file in files) {
+      request.files.add(await _multipartFileFromXFile('attachments', file));
+    }
+    if (voiceNote != null) {
+      request.files.add(await _multipartFileFromXFile('voice_note', voiceNote,
+          fallbackName: 'voice-note.m4a'));
+    }
+    final response =
+        await http.Response.fromStream(await _client.send(request));
     if (response.statusCode != 202) {
       throw VoiceTurnException(response.statusCode, response.body);
     }
@@ -2739,7 +2797,8 @@ class ApiClient {
       String? output,
       String? continues,
       int? voicedMs,
-      bool ownChat = false}) async {
+      bool ownChat = false,
+      bool rich = false}) async {
     final request = http.MultipartRequest(
       'POST',
       Uri.parse('$baseUrl/voice/turn'),
@@ -2747,6 +2806,7 @@ class ApiClient {
     if (continues != null) request.fields['continues'] = continues;
     if (voicedMs != null) request.fields['voiced_ms'] = '$voicedMs';
     if (ownChat) request.fields['own_chat'] = 'true';
+    if (rich) request.fields['rich'] = 'true';
     if (roleId != null) {
       request.fields['role_id'] = roleId;
     }

@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:cross_file/cross_file.dart';
 import 'package:flutter/foundation.dart';
 
+import '../models/chat_message.dart';
 import '../models/voice_mode.dart';
 import 'reply_speech_player.dart' show sanitizeTextForSpeech;
 import 'voice_activity.dart';
@@ -25,7 +27,15 @@ class VoiceLine {
       this.roleId,
       this.jobId,
       this.noticeId,
-      this.key});
+      this.key,
+      DateTime? createdAt,
+      this.sessionId})
+      : createdAt = createdAt ?? DateTime.now();
+
+  static int _created = 0;
+
+  /// The same line on screen, whatever happens around it.
+  final int id = _created++;
 
   /// «Vos» or the role name.
   final String speaker;
@@ -44,8 +54,66 @@ class VoiceLine {
   /// buttons under the reply). Emptied once Bruno answers in any way.
   List<String> options = const <String>[];
 
+  /// What the bubble of the agents' chat also shows.
+  DateTime createdAt;
+  String? sessionId;
+  List<ChatMessageAttachment> attachments = const <ChatMessageAttachment>[];
+
+  /// Bruno's: on its way to the Bridge.
+  bool sending = false;
+
+  /// Bruno's: it joined the task in progress.
+  bool steered = false;
+
+  /// pending | running | completed | failed | cancelled of its task (null: no
+  /// task to tell about).
+  String? jobStatus;
+  String? activity;
+  VoiceBubble? bubble;
+
   bool get fromBruno => roleId == null;
+  bool get working => jobStatus == 'pending' || jobStatus == 'running';
 }
+
+/// What Bruno writes, attaches or records in the chat of a role.
+class VoiceMessage {
+  const VoiceMessage({
+    this.text = '',
+    this.files = const <XFile>[],
+    this.voiceNote,
+    this.roleId,
+    this.output,
+    this.ownChat = false,
+    this.steer = false,
+    this.clientId,
+  });
+
+  final String text;
+  final List<XFile> files;
+
+  /// Bruno talking (the Bridge transcribes it), not one more file.
+  final XFile? voiceNote;
+  final String? roleId;
+  final String? output;
+  final bool ownChat;
+
+  /// If the role is working, it joins that task; else it is the next turn.
+  final bool steer;
+
+  /// The same submission again (a retry) is not sent twice.
+  final String? clientId;
+}
+
+/// The Bridge said no: trying again would be the same.
+class VoiceMessageRejected implements Exception {
+  const VoiceMessageRejected(this.reason);
+  final String reason;
+  @override
+  String toString() => reason;
+}
+
+const String voiceAttachmentsUnsupported =
+    'Este Bridge todavía no acepta adjuntos en Equipo. Hay que actualizarlo.';
 
 /// Microphone access the controller needs: record to a file and report level.
 abstract class VoiceMicrophone {
@@ -125,6 +193,20 @@ abstract class VoiceBackend {
           {String? roleId, String? output, bool ownChat = false}) =>
       Future<VoiceTurn>.error(UnsupportedError('voice text turn'));
 
+  /// The composer of a role's chat: text, photos, files and voice notes.
+  Future<VoiceTurn> sendMessage(VoiceMessage message) =>
+      message.files.isEmpty && message.voiceNote == null
+          ? sendText(message.text,
+              roleId: message.roleId,
+              output: message.output,
+              ownChat: message.ownChat)
+          : Future<VoiceTurn>.error(
+              const VoiceMessageRejected(voiceAttachmentsUnsupported));
+
+  /// Stop a task in progress.
+  Future<void> cancelTask(String jobId) =>
+      Future<void>.error(UnsupportedError('cancel task'));
+
   /// The last lines of each role's chat (or only [roleId]'s), newest last.
   /// Null: this Bridge does not keep them.
   Future<Map<String, List<VoiceHistoryItem>>?> history({String? roleId}) async =>
@@ -185,7 +267,11 @@ class VoiceJobState {
     this.commentary = const <String>[],
     this.spokenText,
     this.options = const <String>[],
+    this.bubble,
   });
+
+  /// Live activity for the bubble (null on older Bridges).
+  final VoiceBubble? bubble;
 
   final String status;
   final String? response;
@@ -268,6 +354,10 @@ bool voiceBargeTick(VoiceActivityTracker a, VoiceVadSettings vad) =>
 
 class _PendingReply {
   _PendingReply(this.turn, this.sentAt, [this.seq = 0]);
+
+  /// A task of an earlier visit Bruno just wrote to: what it had already said
+  /// is not said again.
+  bool resumed = false;
 
   /// Turn number (of its chat) when sent: buttons only if no newer turn
   /// started there since.
@@ -520,6 +610,15 @@ class VoiceModeController extends ChangeNotifier {
 
   int get pendingCount => _pending.length;
 
+  /// What the Bridge takes in these chats (nothing on older ones).
+  bool supports(String feature) =>
+      roles.any((r) => r.features.contains(feature));
+
+  /// [roleId] is working on something right now.
+  bool isWorking(String? roleId) =>
+      _pending.any((p) => p.turn.roleId == roleId) ||
+      _awaiting.contains(roleId);
+
   Future<void> start() async {
     try {
       roles = await _backend.roles();
@@ -611,7 +710,7 @@ class VoiceModeController extends ChangeNotifier {
       if (item.pending && !waiting) awaiting = true;
       var line = live[item.key];
       if (line == null) {
-        if (item.text.isEmpty) continue;
+        if (item.text.isEmpty && item.bubble == null) continue;
         line = VoiceLine(
           speaker: item.fromBruno ? 'Vos' : speaker,
           text: item.text,
@@ -625,6 +724,17 @@ class VoiceModeController extends ChangeNotifier {
           !_replyLines.containsKey(jobId) &&
           item.text.isNotEmpty) {
         line.text = item.text; // It was brought half written.
+      }
+      line
+        ..createdAt = item.at ?? line.createdAt
+        ..sessionId = item.sessionId ?? line.sessionId
+        ..steered = item.steered || line.steered;
+      if (item.attachments.isNotEmpty) line.attachments = item.attachments;
+      if (!item.fromBruno && jobId != null && !waiting) {
+        line
+          ..jobStatus = item.status
+          ..activity = null
+          ..bubble = item.bubble ?? line.bubble;
       }
       final fresh = !live.containsKey(item.key) ||
           (_halfWritten.contains(item.key) && !item.pending);
@@ -874,6 +984,7 @@ class VoiceModeController extends ChangeNotifier {
   Future<void> chooseOption(VoiceLine line, String option) async {
     if (_disposed || !line.options.contains(option)) return;
     final asking = line.roleId;
+    final offered = line.options;
     _clearOptions(asking);
     if (_speaking) {
       _interrupted = true;
@@ -901,7 +1012,13 @@ class VoiceModeController extends ChangeNotifier {
       await _listen();
       return;
     }
-    await sendText(option, roleId: asking ?? selectedRoleId);
+    // An answer, never a remark on what the role is doing now.
+    if (!await sendText(option,
+            roleId: asking ?? selectedRoleId, steer: false) &&
+        !_disposed) {
+      line.options = offered; // It did not go: he can tap it again.
+      _notify();
+    }
   }
 
   /// Quick answers to «¿Querés que la veamos?».
@@ -915,26 +1032,160 @@ class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  /// Send a typed message to the team.
-  Future<void> sendText(String raw, {String? roleId}) async {
+  /// Submissions that failed: the same one again keeps its id, so if the
+  /// Bridge had got it after all it is not repeated.
+  final Map<String, String> _unsent = <String, String>{};
+  final math.Random _random = math.Random();
+
+  String _clientId(String what) => _unsent.putIfAbsent(
+      what,
+      () => 'equipo-${DateTime.now().microsecondsSinceEpoch}-'
+          '${_random.nextInt(1 << 32)}');
+
+  /// One automatic retry when this Bridge recognises a repeated submission.
+  Future<VoiceTurn> _deliver(VoiceMessage message) async {
+    try {
+      return await _backend.sendMessage(message);
+    } on VoiceMessageRejected {
+      rethrow;
+    } on VoiceNothingHeard {
+      rethrow;
+    } catch (_) {
+      if (!supports('steering')) rethrow;
+      await Future<void>.delayed(retryDelay);
+      if (_disposed) rethrow;
+      return _backend.sendMessage(message);
+    }
+  }
+
+  /// Send photos, files or a voice note. Null when it went; otherwise why not
+  /// (the composer keeps the draft).
+  Future<String?> sendFiles(
+      {String text = '',
+      List<XFile> files = const <XFile>[],
+      XFile? voiceNote}) async {
+    if (_disposed) return 'Se cerró Equipo';
+    final from = selectedRoleId;
+    final ownChat = separateChats && from != null;
+    final what = <String>[
+      from ?? '',
+      text.trim(),
+      for (final file in files) '${file.path}/${file.name}',
+      if (voiceNote != null) voiceNote.path,
+    ].join('|');
+    phase = VoicePhase.sending;
+    statusText = 'Mandando…';
+    _notify();
+    String? problem;
+    try {
+      final turn = files.isEmpty &&
+              voiceNote != null &&
+              text.trim().isEmpty &&
+              !supports('attachments')
+          ? await _backend.sendTurn(voiceNote,
+              roleId: from, output: _output, ownChat: ownChat)
+          : await _deliver(VoiceMessage(
+              text: text.trim(),
+              files: files,
+              voiceNote: voiceNote,
+              roleId: from,
+              output: _output,
+              ownChat: ownChat,
+              steer: separateChats,
+              clientId: _clientId(what)));
+      _unsent.remove(what);
+      if (_disposed) return null;
+      final said = files.isEmpty ? turn.transcript : turn.message;
+      _accept(turn,
+          said: VoiceLine(speaker: 'Vos', text: said.trim()), from: from);
+    } on VoiceNothingHeard {
+      _unsent.remove(what);
+      problem = 'No escuché nada';
+    } on VoiceMessageRejected catch (error) {
+      _unsent.remove(what);
+      problem = error.reason;
+    } catch (_) {
+      problem = 'No pude mandarlo, probá de nuevo';
+    }
+    if (_disposed) return problem;
+    await _listen();
+    if (problem != null) {
+      statusText = problem;
+      _notify();
+    }
+    return problem;
+  }
+
+  /// Bruno is recording a voice note: nobody talks over it.
+  Future<void> beginNote() async {
+    _holdSpeech++;
+    if (_speaking) {
+      _interrupted = true;
+      _queue.clear();
+      await _speaker.stop();
+    }
+  }
+
+  void endNote() {
+    if (_holdSpeech > 0) _holdSpeech--;
+    if (!_disposed && _queue.isNotEmpty && !_speaking && !_speechDetected) {
+      unawaited(_drainSpeech());
+    }
+  }
+
+  final Set<String> _stopped = <String>{};
+
+  /// «Cancelar» on the bubble of a task in progress.
+  Future<void> cancelTask(String jobId) async {
+    _stopped.add(jobId);
+    try {
+      await _backend.cancelTask(jobId);
+    } catch (_) {
+      _stopped.remove(jobId);
+      statusText = 'No pude frenarlo, probá de nuevo';
+      _notify();
+    }
+  }
+
+  /// Send a typed message to the team. False when it did not go (the text
+  /// goes back to the composer). [steer]: if the role is working, it joins
+  /// the task in progress.
+  Future<bool> sendText(String raw, {String? roleId, bool steer = true}) async {
     final text = raw.trim();
-    if (text.isEmpty || _disposed) return;
+    if (text.isEmpty || _disposed) return false;
     phase = VoicePhase.sending;
     statusText = 'Mandando…';
     final from = selectedRoleId;
     final to = roleId ?? from;
-    final line = VoiceLine(speaker: 'Vos', text: text);
+    final line = VoiceLine(speaker: 'Vos', text: text)..sending = true;
+    final what = '${to ?? ''}|$text';
+    var sent = true;
     // On screen at once; if the Bridge gives it to another role it moves.
     _addLine(line, to ?? currentRoleId);
     _notify();
     try {
-      final turn = await _backend.sendText(text,
-          roleId: to, output: _output, ownChat: separateChats && to != null);
+      final turn = await _deliver(VoiceMessage(
+          text: text,
+          roleId: to,
+          output: _output,
+          ownChat: separateChats && to != null,
+          steer: steer && separateChats,
+          clientId: _clientId(what)));
+      _unsent.remove(what);
+      if (_disposed) return true;
       _accept(turn, said: line, from: from);
-    } catch (_) {
-      statusText = 'No pude mandarlo, probá de nuevo';
+    } catch (error) {
+      sent = false;
+      if (error is VoiceMessageRejected) _unsent.remove(what);
+      if (_disposed) return false;
+      _removeLine(line);
     }
     await _listen();
+    if (!sent) {
+      statusText = 'No pude mandarlo, probá de nuevo';
+      _notify();
+    }
+    return sent;
   }
 
   void _addLine(VoiceLine line, String? roleId) {
@@ -952,6 +1203,10 @@ class VoiceModeController extends ChangeNotifier {
   /// [said] is Bruno's line of this turn (null: the role talks on its own)
   /// and [from] the role he had picked when he sent it.
   void _accept(VoiceTurn turn, {VoiceLine? said, String? from}) {
+    if (turn.steered) {
+      _acceptSteer(turn, said, from);
+      return;
+    }
     // Bruno answered (or a new turn started): the open question's buttons go.
     _clearOptions(turn.roleId);
     final chat = _chatKey(turn.roleId);
@@ -960,43 +1215,104 @@ class VoiceModeController extends ChangeNotifier {
     lastHeard = turn.transcript;
     activeRole = _roleFor(turn);
     if (said != null) {
+      said
+        ..sending = false
+        ..sessionId = turn.sessionId
+        ..attachments = turn.attachments;
       _settleLine(
           said, turn.roleId, voiceTurnKey(turn.jobId, fromBruno: true));
       // He named another role («Tesorero, …») or answered its question: his
       // words are in that chat, so the screen goes there with him.
-      if (separateChats &&
-          from != null &&
-          from == selectedRoleId &&
-          turn.roleId != from) {
-        selectedRoleId = turn.roleId;
-      }
+      _followTurn(turn, from);
     }
-    _pending.add(_PendingReply(turn, DateTime.now(), seq));
+    if (_pending.any((p) => p.turn.jobId == turn.jobId)) return;
+    final pending = _PendingReply(turn, DateTime.now(), seq);
+    _pending.add(pending);
+    statusText = _thinkingText();
+    if (separateChats && supports('rich')) {
+      // Its bubble at once, with what it is doing.
+      _writeReply(pending, activeRole!, '',
+          state: const VoiceJobState(status: 'pending', bubble: VoiceBubble()));
+    }
+  }
+
+  void _followTurn(VoiceTurn turn, String? from) {
+    if (separateChats &&
+        from != null &&
+        from == selectedRoleId &&
+        turn.roleId != from) {
+      selectedRoleId = turn.roleId;
+    }
+  }
+
+  /// What Bruno said joined the task in progress: its reply (one bubble) goes
+  /// on below his words.
+  void _acceptSteer(VoiceTurn turn, VoiceLine? said, String? from) {
+    _clearOptions(turn.roleId);
+    lastHeard = turn.transcript;
+    activeRole = _roleFor(turn);
+    if (said != null) {
+      said
+        ..sending = false
+        ..steered = true
+        ..sessionId = turn.sessionId;
+      _settleLine(said, turn.roleId,
+          'm:${turn.messageId ?? '${turn.jobId}-${said.id}'}');
+      _followTurn(turn, from);
+    }
+    final chat = _chat(turn.roleId);
+    final key = voiceTurnKey(turn.jobId, fromBruno: false);
+    final reply = chat.where((l) => l.key == key).firstOrNull;
+    if (reply != null) {
+      chat
+        ..remove(reply)
+        ..add(reply);
+    }
+    if (!_pending.any((p) => p.turn.jobId == turn.jobId)) {
+      // Asked in an earlier visit to the screen: wait for it here from now on.
+      _pending.add(_PendingReply(
+          turn, DateTime.now(), _turnSeq[_chatKey(turn.roleId)] ?? 0)
+        ..resumed = true
+        ..announcedLong = true);
+      _awaiting.remove(turn.roleId);
+    }
     statusText = _thinkingText();
   }
 
   /// Keep the written reply of a job up to date (all the agent said so far).
-  void _writeReply(_PendingReply pending, VoiceRole role, String text) {
+  void _writeReply(_PendingReply pending, VoiceRole role, String text,
+      {VoiceJobState? state}) {
     final clean = text.trim();
-    if (clean.isEmpty) return;
+    final bubble = separateChats ? state?.bubble : null;
+    if (clean.isEmpty && bubble == null) return;
     final jobId = pending.turn.jobId;
     final key = voiceTurnKey(jobId, fromBruno: false);
-    final line = _replyLines[jobId] ??
+    var line = _replyLines[jobId] ??
         _chat(role.id).where((l) => l.key == key).firstOrNull;
     if (line == null) {
-      final created = VoiceLine(
+      line = VoiceLine(
           speaker: role.name,
-          text: clean,
+          text: '',
           roleId: role.id,
           jobId: jobId,
-          key: key);
-      _replyLines[jobId] = created;
-      _addLine(created, role.id);
-      _markNew(role.id);
-    } else {
-      _replyLines[jobId] = line;
-      line.text = clean;
+          key: key,
+          sessionId: pending.turn.sessionId);
+      _addLine(line, role.id);
     }
+    _replyLines[jobId] = line;
+    if (state != null) {
+      line
+        ..jobStatus = state.status
+        ..activity = state.activity
+        ..bubble = bubble ?? line.bubble;
+      final asked = voiceTurnKey(jobId, fromBruno: true);
+      for (final said in _chat(role.id).where((l) => l.key == asked)) {
+        said.jobStatus = state.isTerminal || !separateChats ? null : state.status;
+      }
+    }
+    if (clean.isEmpty) return;
+    if (line.text.isEmpty) _markNew(role.id);
+    line.text = clean;
     if (reading) lastReply = clean;
   }
 
@@ -1588,7 +1904,9 @@ class VoiceModeController extends ChangeNotifier {
     );
   }
 
-  String _pausedText() => _pending.isEmpty
+  String _pausedText() => typing
+      ? (_pending.isEmpty ? 'Escribí tu mensaje' : _thinkingText())
+      : _pending.isEmpty
       ? 'Micrófono apagado · tocá Activar para hablar'
       : 'Micrófono apagado · ${_thinkingText()}';
 
@@ -1681,13 +1999,20 @@ class VoiceModeController extends ChangeNotifier {
         // Replaced by a continuation meanwhile: its reply never goes.
         if (!_pending.contains(pending)) continue;
         final role = _roleFor(pending.turn);
+        if (pending.resumed) {
+          pending
+            ..resumed = false
+            ..streamOffset = state.spokenText?.length ?? 0
+            ..commentaryHeard = state.commentary.length;
+          if (state.isTerminal) pending.streamedSentences = 1;
+        }
         if (state.isTerminal) {
           _pending.remove(pending);
           _finish(pending, role, state);
           continue;
         }
         if (state.spokenText != null) {
-          _writeReply(pending, role, state.spokenText!);
+          _writeReply(pending, role, state.spokenText!, state: state);
           _streamSentences(pending, role, state.spokenText!, flush: false);
         } else if (state.commentary.length > pending.commentaryHeard) {
           for (final text in state.commentary.skip(pending.commentaryHeard)) {
@@ -1763,7 +2088,10 @@ class VoiceModeController extends ChangeNotifier {
     _writeReply(
         pending,
         role,
-        state.status != 'completed'
+        state: state,
+        state.status == 'cancelled'
+            ? 'Se frenó antes de terminar.'
+        : state.status != 'completed'
             ? 'No pude terminarlo. ${state.error ?? ''}'
             : (state.spokenText?.trim().isNotEmpty ?? false)
                 ? state.spokenText!
@@ -1786,6 +2114,7 @@ class VoiceModeController extends ChangeNotifier {
       }
       return;
     }
+    if (_stopped.remove(jobId)) return; // Bruno did it: nothing to tell.
     if (state.status != 'completed') {
       _queue.add(_Utterance(
           role, 'No pude terminarlo. ${state.error ?? ''}'.trim(),

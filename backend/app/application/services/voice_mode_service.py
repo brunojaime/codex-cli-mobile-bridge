@@ -26,7 +26,7 @@ import re
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -38,6 +38,8 @@ IDLE_ROTATION = timedelta(hours=2)
 # Una continuación sólo une turnos recientes (un corte en una pausa).
 CONTINUATION_MAX_SECONDS = 90
 logger = logging.getLogger(__name__)
+# Envíos recordados para no repetir uno que el teléfono reintenta.
+SUBMISSIONS_KEPT = 100
 SUMMARY_MESSAGES = 16
 SUMMARY_MESSAGE_CHARS = 1500
 SUMMARY_TIMEOUT_SECONDS = 45.0
@@ -170,6 +172,19 @@ READ_RULES = (
     "esperá."
 )
 
+# La pantalla nueva pinta lo mismo que el chat de los agentes.
+RICH_READ_RULES = (
+    "Bruno te escribe o te habla desde el celular y esta vez lee tu respuesta "
+    "en pantalla, con el mismo formato que el chat de los agentes. Respondé en "
+    "castellano rioplatense, claro y breve. Podés usar Markdown cuando ayude: "
+    "negritas, listas cortas y tablas chicas. Si hay un informe, captura o "
+    "archivo que le sirva y existe, enlazalo con su ruta absoluta, así: "
+    "[Informe](/ruta/informe.md); fuera de esos enlaces, sin rutas, código "
+    "ni identificadores largos salvo que los pida. Si la tarea lleva tiempo, "
+    "hacela y al final contá el resultado. Si necesitás su OK (producción, "
+    "mensajes a terceros, plata real), preguntale sí o no y esperá."
+)
+
 TEAM_RULES = (
     "Cómo trabajás con Bruno:\n"
     "- Charlás con él y le respondés vos. Si pregunta por un proyecto, "
@@ -197,6 +212,9 @@ TEAM_RULES = (
     "\"text\": \"...\"}}'.\n"
     "- Si la llamada responde 409 es porque Bruno no dio la orden: "
     "preguntale si lo mandás.\n"
+    "- Bruno puede escribirte mientras trabajás: lo último que diga manda. Si "
+    "te corrige, seguí con la corrección; si dice «pará» o «no», no lances ni "
+    "sigas nada y respondele.\n"
     "- No le narres órdenes, llamadas ni herramientas («como diste la "
     "orden, llamo a…»): decile sólo qué lanzaste o qué encontraste.\n"
     "- El tablero de ejecuciones está en GET {bridge_url}/voice/board.\n"
@@ -279,6 +297,10 @@ def _normalize(text: str) -> str:
 _WORD = re.compile(r"[a-z0-9ñ]+")
 
 
+def _job_status(job) -> str:
+    return str(getattr(job.status, "value", job.status))
+
+
 def role_by_id(role_id: str | None) -> VoiceRole | None:
     return next((role for role in VOICE_ROLES if role.id == role_id), None)
 
@@ -326,6 +348,10 @@ class VoiceTurn:
     delegation_id: str | None = None
     # Continuación: este turno reemplaza al anterior (cortado en una pausa).
     replaces_job_id: str | None = None
+    # Entró en la tarea en curso ([job_id]): no hay respuesta aparte.
+    steered: bool = False
+    message_id: str | None = None
+    attachments: list[dict] = field(default_factory=list)
 
 
 
@@ -388,6 +414,11 @@ class VoiceModeService:
         # Últimos turnos hablados: un turno cortado en una pausa se une con lo
         # que Bruno sigue diciendo (continuación) en vez de quedar suelto.
         self._recent_turns: dict[str, dict] = {}
+        # Lo que Bruno está agregando a una tarea en curso: cuenta como lo último
+        # que dijo desde que llega, aunque el agente todavía no lo confirmó.
+        self._steering: dict[str, str] = {}
+        # Un envío por vez con el mismo ``client_id`` (reintentos del teléfono).
+        self._submissions: dict[str, threading.Lock] = {}
         # Sesiones de cada rol anteriores al registro de `history_sessions`.
         self._found_sessions: dict[str, list[str]] | None = None
 
@@ -487,7 +518,8 @@ class VoiceModeService:
         return session.id, state.get("carry", {}).get(role.id)
 
     def _turn_prompt(
-        self, role: VoiceRole, session_id: str, state: dict, carried: str | None, output: str | None
+        self, role: VoiceRole, session_id: str, state: dict, carried: str | None,
+        output: str | None, rich: bool = False,
     ) -> str:
         """Role brief and team rules once per session; board and output rules every turn."""
         primed = state.setdefault("primed", {})
@@ -507,7 +539,10 @@ class VoiceModeService:
             parts.append(
                 f"Lo que venían hablando antes (resumen de la charla anterior):\n{carried}"
             )
-        parts.append(READ_RULES if output == "read" else VOICE_RULES)
+        if output == "read":
+            parts.append(RICH_READ_RULES if rich else READ_RULES)
+        else:
+            parts.append(VOICE_RULES)
         parts.append(DECISION_RULES)
         if self._delegation is not None:
             parts.append(
@@ -621,18 +656,30 @@ class VoiceModeService:
             fallback += f"\nAntes: {previous[:1200]}"
         return fallback
 
-    def job_view(self, job_id: str) -> dict | None:
+    def job_view(
+        self, job_id: str, *, rich: bool = False, known_activities: str | None = None
+    ) -> dict | None:
+        """[rich]: also what the reply bubble of the agents' chat shows; the
+        activities only travel when they differ from [known_activities]."""
         local = self._local_replies.get(job_id)
         if local is not None:
             return dict(local)
         job = self._message_service.get_job(job_id)
-        return self._view_of_job(job) if job is not None else None
+        if job is None:
+            return None
+        view = self._view_of_job(job)
+        if rich:
+            view.update(voice_chat_history.bubble_view(job))
+            if view["activities_version"] == known_activities:
+                view["activities"] = None
+        return view
 
     @staticmethod
     def _view_of_job(job) -> dict:
+        activities = getattr(job, "activities", None) or []
         raw_commentary = [
             str(activity.get("title") or "")
-            for activity in (getattr(job, "activities", None) or [])
+            for activity in activities
             if activity.get("kind") == "commentary"
             and not activity.get("parent_id")
             and str(activity.get("title") or "").strip()
@@ -640,7 +687,12 @@ class VoiceModeService:
         status = str(getattr(job.status, "value", job.status))
         # La línea [[opciones: …]] nunca se lee ni se muestra: sale aparte
         # como botones, y sólo cuando la respuesta terminó.
-        _, options = extract_options("\n\n".join([*raw_commentary, job.response or ""]))
+        blocks = [*raw_commentary, job.response or ""]
+        if any(activity.get("kind") == "steer" for activity in activities):
+            # Bruno agregó algo en el medio: vale sólo la pregunta del final,
+            # no una que ya contestó.
+            blocks = (raw_commentary or blocks)[-1:]
+        _, options = extract_options("\n\n".join(blocks))
         commentary = [text for text in map(strip_options, raw_commentary) if text.strip()]
         response = strip_options(job.response) if job.response is not None else None
         return {
@@ -682,7 +734,11 @@ class VoiceModeService:
         return list(dict.fromkeys(known))
 
     def history(
-        self, *, role_id: str | None = None, limit: int = voice_chat_history.DEFAULT_LIMIT
+        self,
+        *,
+        role_id: str | None = None,
+        limit: int = voice_chat_history.DEFAULT_LIMIT,
+        rich: bool = False,
     ) -> dict[str, list[dict]]:
         """What Bruno and each role said last, across session rotations."""
         state = self._load_state()
@@ -700,9 +756,71 @@ class VoiceModeService:
                 job_view=self.job_view,
                 stored_view=self._view_of_job,
                 limit=limit,
+                rich=rich,
             )
             for role in roles
         }
+
+    # -- envíos -------------------------------------------------------------------
+    def _once(self, client_id: str | None, submit: Callable[[], VoiceTurn]) -> VoiceTurn:
+        """Run [submit] once per [client_id]: a retry gets the same turn back."""
+        if not client_id:
+            return submit()
+        with self._lock:
+            gate = self._submissions.setdefault(client_id, threading.Lock())
+        with gate:
+            for record in reversed(self._load_state().get("submissions") or []):
+                if record["client_id"] == client_id:
+                    turn = dict(record["turn"])
+                    return VoiceTurn(role=role_by_id(turn.pop("role")), **turn)
+            turn = submit()
+            stored = {f.name: getattr(turn, f.name) for f in fields(turn)}
+            stored["role"] = turn.role.id
+            with self._lock:
+                state = self._load_state()
+                kept = state.setdefault("submissions", [])
+                kept.append({"client_id": client_id, "turn": stored})
+                del kept[:-SUBMISSIONS_KEPT]
+                self._save_state(state)
+                for key in list(self._submissions)[:-SUBMISSIONS_KEPT]:
+                    if not self._submissions[key].locked():
+                        self._submissions.pop(key, None)
+            return turn
+
+    def _running_job(self, session_id: str | None):
+        """The task of this session that is executing right now (not queued)."""
+        if not session_id:
+            return None
+        for stored in self._message_service.list_stored_jobs_for_session(session_id):
+            if _job_status(stored) not in {"pending", "running"}:
+                continue
+            job = self._message_service.get_job(stored.id)
+            if job is not None and _job_status(job) == "running":
+                return job
+        return None
+
+    def _steer(self, session_id: str | None, message: str, client_id: str | None):
+        """Put [message] into the task in progress: (job, message id) or None.
+
+        None: nobody is working or the agent cannot take it now, so it must go
+        as the next turn. The running task is never cancelled.
+        """
+        job = self._running_job(session_id)
+        if job is None:
+            return None
+        extra = {"client_submission_id": client_id} if client_id else {}
+        self._steering[session_id] = message
+        try:
+            steered = self._message_service.steer_job(job.id, message, **extra)
+        except ValueError:
+            steered = None
+        finally:
+            self._steering.pop(session_id, None)
+        if steered is None:
+            return None
+        # Ya no se puede unir como «frase cortada»: perdería lo agregado.
+        self._recent_turns.pop(job.id, None)
+        return job, steered.id
 
     def submit_text(
         self,
@@ -713,38 +831,110 @@ class VoiceModeService:
         origin: str | None = None,
         continues: str | None = None,
         own_chat: bool = False,
+        rich: bool = False,
+        steer: bool = False,
+        client_id: str | None = None,
+        attachments: list | None = None,
     ) -> VoiceTurn:
         """[own_chat]: Bruno only sees the chat of the role he picked, so his
-        words never answer an offer that is waiting in another role's chat."""
+        words never answer an offer that is waiting in another role's chat.
+        [steer]: if that role is working, what he says joins the task in
+        progress; when it cannot, it is the next turn. [client_id]: the same
+        submission again (a retry) is never sent twice.
+        [attachments]: files that go with the message (always a turn)."""
+        return self._once(
+            client_id,
+            lambda: self._submit_turn(
+                transcript,
+                forced_role_id=forced_role_id,
+                output=output,
+                origin=origin,
+                continues=continues,
+                own_chat=own_chat,
+                rich=rich,
+                steer=steer,
+                client_id=client_id,
+                attachments=attachments,
+            ),
+        )
+
+    def _submit_turn(
+        self,
+        transcript: str,
+        *,
+        forced_role_id: str | None,
+        output: str | None,
+        origin: str | None,
+        continues: str | None,
+        own_chat: bool,
+        rich: bool,
+        steer: bool,
+        client_id: str | None,
+        attachments: list | None,
+    ) -> VoiceTurn:
         transcript = (transcript or "").strip()
-        if not transcript:
+        if not transcript and not attachments:
             raise ValueError("Empty voice message.")
         previous = self._take_continuation(continues)
         if previous is not None:
             # Lo anterior se cortó en una pausa: un solo pedido con todo junto.
             transcript = f"{previous['transcript'].rstrip()} {transcript}".strip()
             forced_role_id = previous["role_id"]
-        else:
+        elif not attachments:
             offered = self._offer_reply(
                 transcript,
                 output=output,
                 only_role=forced_role_id if own_chat else None,
+                rich=rich,
             )
             if offered is not None:
                 return offered
+        prepared = None
+        if attachments:
+            # Leer documentos o transcribir lleva tiempo: antes del candado.
+            named, rest = detect_named_role(transcript)
+            prepared = self._message_service.prepare_attachments(
+                attachments,
+                message=(rest if named is not None else transcript) or None,
+                language=self._language,
+            )
         with self._lock:
             role, source, message = self.resolve_role(
                 transcript, forced_role_id=forced_role_id
             )
             state = self._load_state()
+            if steer and previous is None and prepared is None:
+                joined = self._steer(
+                    state.get("sessions", {}).get(role.id), message, client_id
+                )
+                if joined is not None:
+                    job, message_id = joined
+                    self._touch(state, role)
+                    self._save_state(state)
+                    return VoiceTurn(
+                        role=role,
+                        role_source=source,
+                        transcript=transcript,
+                        message=message,
+                        session_id=job.session_id,
+                        job_id=job.id,
+                        steered=True,
+                        message_id=message_id,
+                    )
             if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
                 self._rotate_role(role, state)
             session_id, carried = self._ensure_session(role, state)
-            prompt = self._turn_prompt(role, session_id, state, carried, output)
+            prompt = self._turn_prompt(role, session_id, state, carried, output, rich)
+            extra: dict = {"client_submission_id": client_id} if client_id else {}
+            asked = message
+            if prepared is not None:
+                message, asked = prepared.display_message, prepared.execution_message
+                extra.update(prepared.submit_files())
             job = self._message_service.submit_message(
                 message,
                 session_id=session_id,
-                execution_message=f"{prompt}\n\nBruno dice: {message}",
+                execution_message=f"{prompt}\n\nBruno dice: {asked}",
+                **extra,
             )
             self._touch(state, role)
             if origin == CAR_ORIGIN:
@@ -754,7 +944,8 @@ class VoiceModeService:
                     state, previous["job_id"], voice_chat_history.SUPERSEDED
                 )
             self._save_state(state)
-            self._remember_turn(job.id, role.id, transcript)
+            if prepared is None:
+                self._remember_turn(job.id, role.id, transcript)
         return VoiceTurn(
             role=role,
             role_source=source,
@@ -763,6 +954,8 @@ class VoiceModeService:
             session_id=session_id,
             job_id=job.id,
             replaces_job_id=previous["job_id"] if previous is not None else None,
+            message_id=getattr(job, "user_message_id", None),
+            attachments=voice_chat_history.attachments_of(job),
         )
 
     # -- continuación de un turno cortado ---------------------------------------
@@ -799,7 +992,8 @@ class VoiceModeService:
 
     # -- semiautomático: «¿querés que la veamos?» ---------------------------------
     def _offer_reply(
-        self, transcript: str, *, output: str | None, only_role: str | None = None
+        self, transcript: str, *, output: str | None, only_role: str | None = None,
+        rich: bool = False,
     ) -> VoiceTurn | None:
         """Bruno answers the offer of a result: «sí» opens it, «no» leaves it pending."""
         if self._delegation is None:
@@ -817,7 +1011,8 @@ class VoiceModeService:
             return None
         answer = offer_answer(transcript)
         if answer == "yes":
-            return self.open_result(offer["id"], via="semi", output=output, transcript=transcript)
+            return self.open_result(offer["id"], via="semi", output=output,
+                                    transcript=transcript, rich=rich)
         self._delegation.clear_offer()
         if answer != "no":
             return None  # Otra cosa: sigue la charla y el resultado queda pendiente.
@@ -874,6 +1069,7 @@ class VoiceModeService:
         output: str | None = None,
         transcript: str | None = None,
         origin: str | None = None,
+        rich: bool = False,
     ) -> VoiceTurn:
         """The role that launched the execution looks at its result with Bruno."""
         if self._delegation is None:
@@ -890,7 +1086,7 @@ class VoiceModeService:
             if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
                 self._rotate_role(role, state)
             session_id, carried = self._ensure_session(role, state)
-            prompt = self._turn_prompt(role, session_id, state, carried, output)
+            prompt = self._turn_prompt(role, session_id, state, carried, output, rich)
             record = self._delegation.get(result.get("delegation_id") or "") or {}
             block = RESULT_BLOCK.format(
                 id=result.get("delegation_id") or "",
@@ -929,6 +1125,9 @@ class VoiceModeService:
 
     # -- ejecuciones ------------------------------------------------------------------
     def _last_bruno_words(self, session_id: str) -> str:
+        arriving = self._steering.get(session_id)
+        if arriving is not None:
+            return arriving  # Está entrando en la tarea en curso.
         try:
             messages = self._message_service.list_messages(session_id)
         except Exception:
@@ -936,7 +1135,8 @@ class VoiceModeService:
         for message in reversed(messages):
             role = str(getattr(getattr(message, "role", ""), "value", getattr(message, "role", "")))
             if role == "user":
-                return str(getattr(message, "content", "") or "")
+                # Un archivo llamado «mandalo.pdf» no es una orden.
+                return voice_chat_history.bruno_words(getattr(message, "content", ""))
         return ""
 
     def _role_session_for(self, role_id: str | None) -> tuple[VoiceRole, str | None]:
@@ -953,6 +1153,20 @@ class VoiceModeService:
                 "Bruno no dio la orden de ejecutar. Preguntale si lo mandás a ejecutar."
             )
 
+    def _attached_files(self, session_id: str | None) -> list[str]:
+        """Photos and videos of this chat: the execution can open them too."""
+        if not session_id:
+            return []
+        paths = [
+            path
+            for job in self._message_service.list_stored_jobs_for_session(session_id)
+            for path in [
+                *(getattr(job, "image_paths", None) or []),
+                *(getattr(job, "video_paths", None) or []),
+            ]
+        ]
+        return [f"Archivo que adjuntó Bruno en la charla: {path}" for path in paths[-12:]]
+
     def launch_execution(
         self,
         *,
@@ -967,6 +1181,7 @@ class VoiceModeService:
         role, session_id = self._role_session_for(role_id)
         self._check_order(session_id, force=force)
         transcript = self._conversation_lines(session_id)[-SUMMARY_MESSAGES:] if session_id else []
+        transcript += self._attached_files(session_id)
         launched = self._delegation.launch(
             project,
             brief,
@@ -1088,23 +1303,36 @@ class VoiceModeService:
         continues: str | None = None,
         client_voiced_ms: int | None = None,
         own_chat: bool = False,
+        rich: bool = False,
+        steer: bool = False,
+        client_id: str | None = None,
+        text: str | None = None,
+        attachments: list | None = None,
     ) -> VoiceTurn:
-        report = check_speech(
-            self._speech_detector, Path(audio_path),
-            client_voiced_ms=client_voiced_ms, route="turn",
-        )
-        transcript = self._transcribe(
-            Path(audio_path),
-            filename=filename,
-            content_type=content_type,
-            language=self._language,
-        ).strip()
-        # «Gracias.» y compañía inventados por Whisper con ruido: no van al rol.
-        check_transcript(transcript, report=report, route="turn")
-        return self.submit_text(
-            transcript, forced_role_id=forced_role_id, output=output,
-            continues=continues, own_chat=own_chat,
-        )
+        """A voice note; [text] typed with it and [attachments] go together."""
+
+        def submit() -> VoiceTurn:
+            report = check_speech(
+                self._speech_detector, Path(audio_path),
+                client_voiced_ms=client_voiced_ms, route="turn",
+            )
+            transcript = self._transcribe(
+                Path(audio_path),
+                filename=filename,
+                content_type=content_type,
+                language=self._language,
+            ).strip()
+            # «Gracias.» y compañía inventados por Whisper con ruido: no van al rol.
+            check_transcript(transcript, report=report, route="turn")
+            typed = (text or "").strip()
+            return self._submit_turn(
+                f"{typed}\n\n{transcript}" if typed else transcript,
+                forced_role_id=forced_role_id, output=output, origin=None,
+                continues=continues, own_chat=own_chat, rich=rich, steer=steer,
+                client_id=client_id, attachments=attachments,
+            )
+
+        return self._once(client_id, submit)
 
 
 def spoken_text(commentary: list[str], response: str | None, status: str) -> str:
@@ -1118,6 +1346,11 @@ def spoken_text(commentary: list[str], response: str | None, status: str) -> str
     parts = [text.strip() for text in commentary if text.strip()]
     live = (response or "").strip()
     if status in {"pending", "running"}:
+        # Tras una indicación en el medio, el texto vivo arranca con lo que ya
+        # respondió: no se dice dos veces.
+        for part in parts:
+            if live.startswith(part) and live[len(part):len(part) + 1] in {"", "\n"}:
+                live = live[len(part):].lstrip()
         if live and not (parts and parts[-1] == live):
             parts.append(live)
     elif not parts and live:

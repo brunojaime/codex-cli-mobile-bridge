@@ -313,16 +313,18 @@ void main() {
     c.dispose();
   });
 
-  test('a message that could not be sent stays after what was said', () async {
+  test('a message that could not be sent is not left as if it had gone',
+      () async {
     final backend = TeamBackend()
       ..kept = <String, List<VoiceHistoryItem>>{
         'encargado': <VoiceHistoryItem>[_said('a', 'uno'), _reply('a', 'Dos.')],
       };
     final c = await _open(backend);
     backend.failTurns = 1;
-    await c.sendText('tres');
+    expect(await c.sendText('tres'), isFalse, reason: 'back to the composer');
     await c.refreshChat();
-    expect(_texts(c), <String>['Vos: uno', 'Encargado: Dos.', 'Vos: tres']);
+    expect(_texts(c), <String>['Vos: uno', 'Encargado: Dos.']);
+    expect(c.statusText, contains('No pude mandarlo'));
     c.dispose();
   });
 

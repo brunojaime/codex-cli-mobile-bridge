@@ -45,9 +45,17 @@ class SharedPrefsVoiceReadStore implements VoiceReadStore {
 }
 
 class ApiVoiceBackend implements VoiceBackend {
-  ApiVoiceBackend(this._api);
+  ApiVoiceBackend(this._api, {this.rich = false});
 
   final ApiClient _api;
+
+  /// The screen shows the same bubbles as the agents' chat (Markdown, live
+  /// activity). Off in the car call, which only speaks. Older Bridges ignore
+  /// it.
+  final bool rich;
+
+  /// Last activity received of each task still running.
+  final Map<String, VoiceBubble> _bubbles = <String, VoiceBubble>{};
 
   @override
   Future<List<VoiceRole>> roles() => _api.listVoiceRoles();
@@ -64,7 +72,8 @@ class ApiVoiceBackend implements VoiceBackend {
           output: output,
           continues: continues,
           voicedMs: voicedMs,
-          ownChat: ownChat));
+          ownChat: ownChat,
+          rich: rich));
 
   /// «Only noise» from the Bridge becomes [VoiceNothingHeard].
   static Future<VoiceTurn> _heard(Future<VoiceTurn> Function() send) async {
@@ -80,17 +89,71 @@ class ApiVoiceBackend implements VoiceBackend {
   Future<VoiceTurn> sendText(String text,
           {String? roleId, String? output, bool ownChat = false}) =>
       _api.sendVoiceTextTurn(text,
-          roleId: roleId, output: output, ownChat: ownChat);
+          roleId: roleId, output: output, ownChat: ownChat, rich: rich);
+
+  @override
+  Future<VoiceTurn> sendMessage(VoiceMessage message) async {
+    final attaching = message.files.isNotEmpty || message.voiceNote != null;
+    try {
+      if (!attaching) {
+        return await _api.sendVoiceTextTurn(message.text,
+            roleId: message.roleId,
+            output: message.output,
+            ownChat: message.ownChat,
+            rich: rich,
+            steer: message.steer,
+            clientId: message.clientId);
+      }
+      return await _heard(() => _api.sendVoiceAttachmentsTurn(message.files,
+          voiceNote: message.voiceNote,
+          text: message.text,
+          roleId: message.roleId,
+          output: message.output,
+          ownChat: message.ownChat,
+          rich: rich,
+          steer: message.steer,
+          clientId: message.clientId));
+    } on VoiceTurnException catch (error) {
+      final code = error.statusCode;
+      if (attaching && (code == 404 || code == 405)) {
+        throw const VoiceMessageRejected(voiceAttachmentsUnsupported);
+      }
+      if (code >= 400 && code < 500) {
+        throw VoiceMessageRejected(_detailOf(error.body));
+      }
+      rethrow;
+    }
+  }
+
+  static String _detailOf(String body) {
+    try {
+      final detail = (jsonDecode(body) as Map<String, dynamic>)['detail'];
+      if (detail is String && detail.trim().isNotEmpty) return detail.trim();
+    } catch (_) {}
+    return 'El Bridge no lo aceptó';
+  }
+
+  @override
+  Future<void> cancelTask(String jobId) async {
+    await _api.cancelJob(jobId);
+  }
 
   @override
   Future<Map<String, List<VoiceHistoryItem>>?> history({String? roleId}) =>
-      _api.listVoiceHistory(roleId: roleId);
+      _api.listVoiceHistory(roleId: roleId, rich: rich);
 
   @override
   Future<VoiceJobState> job(String jobId) async {
-    final json = await _api.getVoiceJob(jobId);
+    final known = _bubbles[jobId];
+    final json = await _api.getVoiceJob(jobId,
+        rich: rich, knownActivities: known?.version);
+    final bubble = VoiceBubble.fromJson(json, known: known);
+    final status = json['status'] as String? ?? 'running';
+    if (bubble != null) _bubbles[jobId] = bubble;
+    if (status != 'running' && status != 'pending') _bubbles.remove(jobId);
     return VoiceJobState(
-      status: json['status'] as String? ?? 'running',
+      status: status,
+      bubble: bubble,
       response: json['response'] as String?,
       activity: json['latest_activity'] as String?,
       error: json['error'] as String?,
@@ -124,7 +187,8 @@ class ApiVoiceBackend implements VoiceBackend {
           output: output,
           continues: continues,
           voicedMs: voicedMs,
-          ownChat: ownChat));
+          ownChat: ownChat,
+          rich: rich));
 
   @override
   Future<void> reportDrop(Map<String, Object?> metrics) =>
@@ -154,7 +218,8 @@ class ApiVoiceBackend implements VoiceBackend {
   @override
   Future<VoiceTurn> openResult(String resultId,
           {String? text, String? via, String? output}) =>
-      _api.openVoiceResult(resultId, text: text, via: via, output: output);
+      _api.openVoiceResult(resultId,
+          text: text, via: via, output: output, rich: rich);
 
   @override
   Future<void> markResultSeen(String resultId) => _api.markVoiceResultSeen(resultId);

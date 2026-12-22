@@ -20,7 +20,7 @@ const _roles = <VoiceRole>[
   VoiceRole(id: 'tesorero', name: 'Tesorero', voice: 'es-UY-MateoNeural', colorHex: '#2FBF71', summary: ''),
 ];
 
-class FakeBackend implements VoiceBackend {
+class FakeBackend extends VoiceBackend {
   final List<String?> sentRoles = <String?>[];
   final List<(String, String)> spoken = <(String, String)>[];
   final Map<String, VoiceJobState> jobs = <String, VoiceJobState>{};
@@ -1200,6 +1200,7 @@ void main() {
     expect(preference.mode, DelegatedNoticeMode.text);
 
     await tester.enterText(find.byKey(const ValueKey('voice-text-input')), 'Tesorero, cuánto nos deben');
+    await tester.pump();
     await tester.tap(find.byKey(const ValueKey('voice-text-send')));
     await tester.pump(const Duration(milliseconds: 50));
     expect(backend.texts, <String>['Tesorero, cuánto nos deben']);

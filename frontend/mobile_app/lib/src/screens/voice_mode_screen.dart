@@ -1,16 +1,22 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:cross_file/cross_file.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/slash_command.dart';
 import '../models/voice_mode.dart';
 import '../services/android_audio_focus_controller.dart';
+import '../services/audio_note_recorder.dart';
 import '../services/delegated_notice_preference.dart';
 import '../services/voice_audio_output.dart';
 import '../services/voice_mode_controller.dart';
+import '../ui/app_theme.dart';
+import '../widgets/chat_composer.dart';
+import '../widgets/team_conversation.dart';
 
 /// Remembers whether Bruno last talked or typed to the team.
 abstract class VoiceInputModeStore {
@@ -107,6 +113,10 @@ class VoiceModeScreen extends StatefulWidget {
     this.forceListen = false,
     this.onStartCall,
     this.audioRouter = const AndroidVoiceAudioRouter(),
+    this.attachmentBaseUrl,
+    this.onLinkTap,
+    this.audioRecorderFactory = AudioNoteRecorder.new,
+    this.drafts,
   });
 
   final VoiceModeController Function() controllerFactory;
@@ -132,6 +142,20 @@ class VoiceModeScreen extends StatefulWidget {
   /// Where the replies sound outside the call (Altavoz, Auricular, Bluetooth).
   final VoiceAudioRouter audioRouter;
 
+  /// Bridge of this chat: its photos are loaded from there.
+  final String? attachmentBaseUrl;
+
+  /// A link in a reply (a report opens in the file viewer). [sessionId]: the
+  /// chat session it belongs to.
+  final Future<void> Function(String target, String? sessionId)? onLinkTap;
+
+  /// Voice notes of the composer.
+  final AudioNoteRecorder Function() audioRecorderFactory;
+
+  /// What Bruno left half written to each role; whoever opens the screen may
+  /// keep it so it is still there next time.
+  final Map<String, ComposerDraft>? drafts;
+
   @override
   State<VoiceModeScreen> createState() => _VoiceModeScreenState();
 }
@@ -141,6 +165,8 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
   late final VoiceModeController _controller;
   late final AnimationController _pulse;
   final TextEditingController _text = TextEditingController();
+  late final Map<String, ComposerDraft> _drafts =
+      widget.drafts ?? <String, ComposerDraft>{};
   Timer? _bluetoothTimer;
   bool _bluetooth = false;
 
@@ -327,11 +353,95 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     );
   }
 
-  void _send() {
+  /// Send what is written. If it does not go, it comes back to the composer.
+  Future<bool> _send(String roleKey) async {
     final text = _text.text;
-    if (text.trim().isEmpty) return;
+    if (text.trim().isEmpty) return false;
+    _drafts[roleKey] = const ComposerDraft();
     _text.clear();
-    unawaited(_controller.sendText(text));
+    final sent = await _controller.sendText(text);
+    if (sent) return true;
+    final left = _drafts[roleKey] ?? const ComposerDraft();
+    final back = left.text.trim().isEmpty ? text : '$text\n${left.text}';
+    _drafts[roleKey] = ComposerDraft(text: back, attachments: left.attachments);
+    if (!mounted) return false;
+    if (_roleKey == roleKey) {
+      _text.value = TextEditingValue(
+          text: back, selection: TextSelection.collapsed(offset: back.length));
+    }
+    _tell('No pude mandarlo. Lo dejé escrito para que lo reintentes.');
+    return false;
+  }
+
+  String get _roleKey => _controller.currentRoleId ?? '';
+
+  void _tell(String message) =>
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(content: Text(message), duration: const Duration(seconds: 4)));
+
+  /// Photos, files and voice notes. The composer keeps the draft if it fails.
+  Future<bool> _sendFiles(String roleKey,
+      {String? text,
+      List<PendingAttachmentDraft> attachments =
+          const <PendingAttachmentDraft>[],
+      XFile? note}) async {
+    // A note recorded before and not sent travels as Bruno's voice too.
+    final notes = attachments.where((a) => a.isVoiceNote).toList();
+    final voice = note ?? notes.lastOrNull?.file;
+    final problem = await _controller.sendFiles(
+      text: text ?? '',
+      files: <XFile>[
+        for (final a in attachments)
+          if (!identical(a.file, voice)) a.file,
+      ],
+      voiceNote: voice,
+    );
+    if (problem == null) {
+      _drafts[roleKey] = const ComposerDraft();
+      return true;
+    }
+    if (mounted) _tell(problem);
+    return false;
+  }
+
+  /// The composer of the agents' chat, writing to the role on screen.
+  Widget _composer(VoiceModeController c) {
+    final roleKey = _roleKey;
+    final name = c.currentRole?.name ?? 'el equipo';
+    final attachments = c.supports('attachments');
+    final working = c.isWorking(c.currentRoleId);
+    return ChatComposer(
+      sessionId: roleKey,
+      controller: _text,
+      draft: _drafts[roleKey] ?? const ComposerDraft(),
+      onDraftChanged: (draft) => _drafts[roleKey] = draft,
+      onBackgroundDraftChanged: (draft) => _drafts[roleKey] = draft,
+      onSend: () => _send(roleKey),
+      onSendAudio: (file, {message}) =>
+          _sendFiles(roleKey, text: message, note: file),
+      onSendAttachments: (files, {prompt}) =>
+          _sendFiles(roleKey, text: prompt, attachments: files),
+      onBeginRecording: () async {},
+      audioRecorderFactory: () =>
+          _TeamNoteRecorder(widget.audioRecorderFactory, c),
+      slashCommandsEnabled: false,
+      onSlashCommand: (_, __) async => false,
+      slashCommandContext: const SlashCommandContext(),
+      activeJobCount: working ? 1 : 0,
+      activeJobLabel: c.supports('steering')
+          ? '$name está en eso · lo que escribas entra en la tarea'
+          : '$name está en eso · lo que escribas va después',
+      hintText: 'Escribile a $name',
+      inputKey: const ValueKey('voice-text-input'),
+      sendButtonKey: const ValueKey('voice-text-send'),
+      isBusy: false,
+      voiceEnabled: true,
+      imageAttachmentsEnabled: attachments,
+      fileAttachmentsEnabled: attachments,
+      attachmentsUnavailableText: voiceAttachmentsUnsupported,
+      voiceStatusText: '',
+      isProjectFactoryIntake: false,
+    );
   }
 
   /// Talk/type, listen/read, notices: inside the folded panel.
@@ -372,10 +482,10 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.light,
       child: Scaffold(
-        backgroundColor: const Color(0xFF0B0F1A),
+        backgroundColor: AppPalette.background,
         resizeToAvoidBottomInset: true,
         body: AnimatedBuilder(
-          animation: Listenable.merge(<Listenable>[_controller, _pulse]),
+          animation: _controller,
           builder: (context, _) {
             final c = _controller;
             final role = c.currentRole;
@@ -386,7 +496,21 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                 child: Column(
                   children: <Widget>[
                     SizedBox(height: c.reading ? 4 : 8),
-                    _RoleChips(controller: c, carMode: _bluetooth),
+                    Row(
+                      children: <Widget>[
+                        // Writing, the composer takes the whole bottom.
+                        if (c.typing)
+                          IconButton(
+                            key: const ValueKey('voice-mode-close'),
+                            onPressed: () => Navigator.of(context).maybePop(),
+                            icon: const Icon(Icons.close,
+                                color: Colors.white70, semanticLabel: 'Salir'),
+                          ),
+                        Expanded(
+                            child: _RoleChips(
+                                controller: c, carMode: _bluetooth)),
+                      ],
+                    ),
                     _ControlsPanel(
                       collapsed: _collapsed,
                       summary: _summary(c),
@@ -427,12 +551,16 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                             if (!c.typing) ...<Widget>[
                               // Smaller while the controls are unfolded.
                               SizedBox(height: _collapsed ? 18 : 8),
-                              _Orb(
-                                color: color,
-                                phase: c.phase,
-                                level: c.inputLevel,
-                                t: _pulse.value,
-                                size: _collapsed ? 130 : 84,
+                              // Only the orb moves all the time.
+                              AnimatedBuilder(
+                                animation: _pulse,
+                                builder: (context, _) => _Orb(
+                                  color: color,
+                                  phase: c.phase,
+                                  level: c.inputLevel,
+                                  t: _pulse.value,
+                                  size: _collapsed ? 130 : 84,
+                                ),
                               ),
                               SizedBox(height: _collapsed ? 18 : 8),
                             ] else
@@ -461,13 +589,17 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                       ),
                     SizedBox(height: c.reading ? 2 : 8),
                     Expanded(
-                      child: _Conversation(
+                      child: TeamConversation(
                           // A new list per role: it always opens at the end.
                           key: ValueKey('voice-chat-${c.currentRoleId}'),
                           roleName: role?.name,
                           lines: c.lines,
                           roles: c.roles,
-                          reading: c.reading,
+                          showEmptyHint: c.reading || c.typing,
+                          attachmentBaseUrl: widget.attachmentBaseUrl,
+                          onLinkTap: widget.onLinkTap,
+                          onCancelTask:
+                              c.supports('rich') ? c.cancelTask : null,
                           onOption: (line, option) =>
                               unawaited(c.chooseOption(line, option))),
                     ),
@@ -479,10 +611,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                         onPick: (o) => unawaited(_pickOutput(o)),
                       ),
                     if (c.typing)
-                      _Composer(
-                          controller: _text,
-                          onSend: _send,
-                          onClose: () => Navigator.of(context).maybePop())
+                      _composer(c)
                     else if (c.reading)
                       _CompactVoiceBar(
                         muted: c.muted,
@@ -1172,223 +1301,6 @@ class _CompactVoiceBar extends StatelessWidget {
   }
 }
 
-/// The written conversation, newest at the bottom.
-class _Conversation extends StatelessWidget {
-  const _Conversation(
-      {super.key,
-      this.roleName,
-      required this.lines,
-      required this.roles,
-      this.reading = false,
-      this.onOption});
-
-  final String? roleName;
-  final List<VoiceLine> lines;
-  final List<VoiceRole> roles;
-
-  /// Bruno taps a quick answer under a reply that asks for a decision.
-  final void Function(VoiceLine line, String option)? onOption;
-
-  /// Reading: bigger type and wider bubbles, like a reading chat.
-  final bool reading;
-
-  @override
-  Widget build(BuildContext context) {
-    if (lines.isEmpty) {
-      if (!reading) return const SizedBox.shrink();
-      return Center(
-        child: Text('Acá vas a leer la charla con ${roleName ?? 'el equipo'}',
-            style: const TextStyle(color: Colors.white38, fontSize: 16)),
-      );
-    }
-    final items = lines.reversed.toList();
-    final width = MediaQuery.sizeOf(context).width;
-    return Scrollbar(
-      child: ListView.builder(
-        key: const ValueKey('voice-conversation'),
-        reverse: true,
-        padding:
-            EdgeInsets.symmetric(horizontal: reading ? 10 : 14, vertical: 4),
-        itemCount: items.length,
-        itemBuilder: (context, i) {
-          final line = items[i];
-          final role = roles.where((r) => r.id == line.roleId).firstOrNull;
-          final mine = line.fromBruno;
-          final accent = role?.color ?? const Color(0xFF4F8DFD);
-          final bubble = Align(
-            alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
-            child: Container(
-              margin: EdgeInsets.symmetric(vertical: reading ? 6 : 4),
-              padding: reading
-                  ? const EdgeInsets.symmetric(horizontal: 14, vertical: 10)
-                  : const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              constraints:
-                  BoxConstraints(maxWidth: width * (reading ? 0.94 : 0.82)),
-              decoration: BoxDecoration(
-                color: mine ? Colors.white12 : accent.withValues(alpha: 0.16),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  if (!mine)
-                    Text(line.speaker,
-                        style: TextStyle(
-                            color: accent,
-                            fontSize: reading ? 13 : 12,
-                            fontWeight: FontWeight.w700)),
-                  SelectableText(line.text,
-                      style: reading
-                          ? const TextStyle(
-                              color: Colors.white, fontSize: 18, height: 1.45)
-                          : const TextStyle(color: Colors.white, fontSize: 15)),
-                ],
-              ),
-            ),
-          );
-          if (mine || line.options.isEmpty || onOption == null) return bubble;
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              bubble,
-              _QuickAnswers(
-                options: line.options,
-                accent: accent,
-                maxWidth: width * (reading ? 0.94 : 0.82),
-                onTap: (option) => onOption!(line, option),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-}
-
-/// Big buttons with the answers the role proposed: tapping one is the same
-/// as saying it. Bruno can always ignore them and talk or type.
-class _QuickAnswers extends StatelessWidget {
-  const _QuickAnswers(
-      {required this.options,
-      required this.accent,
-      required this.maxWidth,
-      required this.onTap});
-
-  final List<String> options;
-  final Color accent;
-  final double maxWidth;
-  final ValueChanged<String> onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 2, bottom: 6),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: maxWidth),
-        child: Wrap(
-          key: const ValueKey('voice-quick-answers'),
-          spacing: 8,
-          runSpacing: 8,
-          children: <Widget>[
-            for (var i = 0; i < options.length; i++)
-              Semantics(
-                button: true,
-                label: 'Responder: ${options[i]}',
-                excludeSemantics: true,
-                child: i == 0
-                    ? FilledButton(
-                        key: ValueKey('voice-quick-answer-$i'),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: accent,
-                          foregroundColor: Colors.black,
-                          minimumSize: const Size(96, 52),
-                          padding: const EdgeInsets.symmetric(horizontal: 20),
-                          textStyle: const TextStyle(
-                              fontSize: 17, fontWeight: FontWeight.w700),
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14)),
-                        ),
-                        onPressed: () => onTap(options[i]),
-                        child: Text(options[i]),
-                      )
-                    : OutlinedButton(
-                        key: ValueKey('voice-quick-answer-$i'),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.white,
-                          side: BorderSide(
-                              color: accent.withValues(alpha: 0.8), width: 1.5),
-                          minimumSize: const Size(96, 52),
-                          padding: const EdgeInsets.symmetric(horizontal: 20),
-                          textStyle: const TextStyle(
-                              fontSize: 17, fontWeight: FontWeight.w600),
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14)),
-                        ),
-                        onPressed: () => onTap(options[i]),
-                        child: Text(options[i]),
-                      ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _Composer extends StatelessWidget {
-  const _Composer(
-      {required this.controller, required this.onSend, required this.onClose});
-
-  final TextEditingController controller;
-  final VoidCallback onSend;
-  final VoidCallback onClose;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 6, 8, 10),
-      child: Row(
-        children: <Widget>[
-          IconButton(
-            key: const ValueKey('voice-mode-close'),
-            onPressed: onClose,
-            icon: const Icon(Icons.close,
-                color: Colors.white70, semanticLabel: 'Salir'),
-          ),
-          Expanded(
-            child: TextField(
-              key: const ValueKey('voice-text-input'),
-              controller: controller,
-              minLines: 1,
-              maxLines: 5,
-              textInputAction: TextInputAction.send,
-              onSubmitted: (_) => onSend(),
-              style: const TextStyle(color: Colors.white),
-              decoration: InputDecoration(
-                hintText: 'Escribile al equipo (nombrá a quién, si querés)',
-                hintStyle: const TextStyle(color: Colors.white38),
-                filled: true,
-                fillColor: Colors.white10,
-                border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(22),
-                    borderSide: BorderSide.none),
-                contentPadding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              ),
-            ),
-          ),
-          IconButton(
-            key: const ValueKey('voice-text-send'),
-            onPressed: onSend,
-            icon: const Icon(Icons.send,
-                color: Colors.white, semanticLabel: 'Mandar'),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 class _RoleChips extends StatelessWidget {
   const _RoleChips({required this.controller, this.carMode = false});
 
@@ -1682,5 +1594,64 @@ class _BigButton extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+/// The recorder of the composer: keeps the team quiet while Bruno records and
+/// only exists from then on (creating or disposing one touches the audio
+/// focus the hands-free microphone and the voices use).
+class _TeamNoteRecorder implements AudioNoteRecorder {
+  _TeamNoteRecorder(this._create, this._team);
+
+  final AudioNoteRecorder Function() _create;
+  final VoiceModeController _team;
+  AudioNoteRecorder? _recorder;
+  bool _holding = false;
+
+  void _release() {
+    if (!_holding) return;
+    _holding = false;
+    _team.endNote();
+  }
+
+  @override
+  Future<void> start() async {
+    if (!_holding) {
+      _holding = true;
+      await _team.beginNote();
+    }
+    try {
+      await (_recorder ??= _create()).start();
+    } catch (_) {
+      _release();
+      rethrow;
+    }
+  }
+
+  @override
+  Future<XFile?> stop() async {
+    try {
+      return await _recorder?.stop();
+    } finally {
+      _release();
+    }
+  }
+
+  @override
+  Future<void> cancel() async {
+    try {
+      await _recorder?.cancel();
+    } finally {
+      _release();
+    }
+  }
+
+  @override
+  Future<void> cleanup(XFile file) async => _recorder?.cleanup(file);
+
+  @override
+  Future<void> dispose() async {
+    _release();
+    await _recorder?.dispose();
   }
 }

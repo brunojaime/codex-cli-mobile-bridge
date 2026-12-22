@@ -1,5 +1,8 @@
 import 'package:flutter/painting.dart';
 
+import 'agent_activity.dart';
+import 'chat_message.dart';
+
 class VoiceRole {
   const VoiceRole({
     required this.id,
@@ -9,6 +12,7 @@ class VoiceRole {
     required this.summary,
     this.sessionId,
     this.isDefault = false,
+    this.features = const <String>[],
   });
 
   factory VoiceRole.fromJson(Map<String, dynamic> json) {
@@ -20,6 +24,9 @@ class VoiceRole {
       summary: json['summary'] as String? ?? '',
       sessionId: json['session_id'] as String?,
       isDefault: json['default'] as bool? ?? false,
+      features: ((json['features'] as List<dynamic>?) ?? const <dynamic>[])
+          .map((item) => item.toString())
+          .toList(),
     );
   }
 
@@ -30,6 +37,10 @@ class VoiceRole {
   final String summary;
   final String? sessionId;
   final bool isDefault;
+
+  /// What this Bridge takes in the chats of Equipo («attachments»,
+  /// «steering», «rich»); empty on older ones.
+  final List<String> features;
 
   Color get color => colorFromHex(colorHex);
 }
@@ -46,6 +57,9 @@ class VoiceTurn {
     required this.sessionId,
     required this.jobId,
     this.replacesJobId,
+    this.steered = false,
+    this.messageId,
+    this.attachments = const <ChatMessageAttachment>[],
   });
 
   factory VoiceTurn.fromJson(Map<String, dynamic> json) {
@@ -60,6 +74,9 @@ class VoiceTurn {
       sessionId: json['session_id'] as String,
       jobId: json['job_id'] as String,
       replacesJobId: json['replaces_job_id'] as String?,
+      steered: json['steered'] as bool? ?? false,
+      messageId: json['message_id'] as String?,
+      attachments: voiceAttachmentsFrom(json['attachments']),
     );
   }
 
@@ -77,7 +94,60 @@ class VoiceTurn {
   /// reply no longer goes.
   final String? replacesJobId;
 
+  /// It joined the task in progress ([jobId]): that reply answers it too.
+  final bool steered;
+  final String? messageId;
+  final List<ChatMessageAttachment> attachments;
+
   Color get color => colorFromHex(colorHex);
+}
+
+List<ChatMessageAttachment> voiceAttachmentsFrom(Object? raw) => raw is List
+    ? raw
+        .whereType<Map<String, dynamic>>()
+        .map(ChatMessageAttachment.fromJson)
+        .toList(growable: false)
+    : const <ChatMessageAttachment>[];
+
+/// What the reply bubble of the agents' chat shows besides the text. Null on
+/// Bridges that only send the text.
+class VoiceBubble {
+  const VoiceBubble({
+    this.sessionId,
+    this.phase,
+    this.elapsedSeconds,
+    this.reply = '',
+    this.activities = const <AgentActivity>[],
+    this.version = '',
+  });
+
+  /// [known]: the activities already here, when the Bridge says they are the
+  /// same ones it would send.
+  static VoiceBubble? fromJson(Map<String, dynamic> json,
+      {VoiceBubble? known}) {
+    final version = json['activities_version'] as String?;
+    if (version == null) return null;
+    final raw = json['activities'];
+    return VoiceBubble(
+      sessionId: json['session_id'] as String?,
+      phase: json['phase'] as String?,
+      elapsedSeconds: json['elapsed_seconds'] as int?,
+      reply: json['reply'] as String? ?? '',
+      activities: raw == null
+          ? known?.activities ?? const <AgentActivity>[]
+          : parseAgentActivities(raw),
+      version: version,
+    );
+  }
+
+  final String? sessionId;
+  final String? phase;
+  final int? elapsedSeconds;
+
+  /// Only the answer: what it told while working is in [activities].
+  final String reply;
+  final List<AgentActivity> activities;
+  final String version;
 }
 
 Color colorFromHex(String hex) {
@@ -250,6 +320,11 @@ class VoiceHistoryItem {
     this.messageId,
     this.noticeId,
     this.options = const <String>[],
+    this.at,
+    this.sessionId,
+    this.steered = false,
+    this.attachments = const <ChatMessageAttachment>[],
+    this.bubble,
   });
 
   factory VoiceHistoryItem.fromJson(Map<String, dynamic> json) {
@@ -263,6 +338,11 @@ class VoiceHistoryItem {
       options: ((json['options'] as List<dynamic>?) ?? const <dynamic>[])
           .map((item) => item.toString())
           .toList(),
+      at: DateTime.tryParse(json['at'] as String? ?? '')?.toLocal(),
+      sessionId: json['session_id'] as String?,
+      steered: json['steered'] as bool? ?? false,
+      attachments: voiceAttachmentsFrom(json['attachments']),
+      bubble: VoiceBubble.fromJson(json),
     );
   }
 
@@ -279,6 +359,17 @@ class VoiceHistoryItem {
 
   /// Quick answers, only on the last line of the chat.
   final List<String> options;
+
+  /// When it was said (null on Bridges that do not tell).
+  final DateTime? at;
+
+  /// Chat session it belongs to: its files open from there.
+  final String? sessionId;
+
+  /// Bruno said it while the role was working on that task.
+  final bool steered;
+  final List<ChatMessageAttachment> attachments;
+  final VoiceBubble? bubble;
 
   bool get pending => status == 'pending';
 

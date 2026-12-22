@@ -7,14 +7,24 @@ charla limpia: lo que dijo Bruno y lo que respondió el rol, sin instrucciones
 internas ni la línea ``[[opciones: …]]``.
 
 Cada línea lleva el ``job_id`` de su turno (o el ``notice_id`` del aviso): con
-eso la app no repite lo que ya recibió en vivo.
+eso la app no repite lo que ya recibió en vivo. Lo que Bruno escribió mientras el
+rol trabajaba (``steered``) no es un turno: va sin ``job_id``, antes de la
+respuesta de la tarea en la que entró.
+
+Con ``rich`` cada respuesta suma lo que pinta la burbuja del chat de los agentes
+(actividad, fase, duración).
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import hashlib
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable
 
-from backend.app.application.services.voice_decision_options import extract_options
+from backend.app.application.services.voice_decision_options import (
+    extract_options,
+    strip_options,
+)
 
 DEFAULT_LIMIT = 40
 MAX_LIMIT = 80
@@ -26,6 +36,65 @@ SUPERSEDED = "superseded"  # turno cortado en una pausa: lo reemplazó otro
 SILENT = "silent"  # el rol habló solo (modo auto): Bruno no dijo nada
 
 PENDING_STATUSES = {"reserved", "submission_pending", "submission_unknown", "pending", "running"}
+
+STEERED_REASON = "steered_into_running_turn"
+# La actividad es para mirar por dónde va: el detalle completo no viaja.
+ACTIVITY_DETAIL_CHARS = 1200
+HISTORY_DETAIL_CHARS = 300
+
+_ATTACHED_BLOCK = re.compile(r"(?:^|\n)\[Attached files\]\n(?:- [^\n]*(?:\n|$))+\s*$")
+
+
+def bruno_words(content: str | None) -> str:
+    """Only what Bruno said: the list of attached files is not his words."""
+    return _ATTACHED_BLOCK.sub("", content or "").strip()
+
+
+def is_steered(message) -> bool:
+    return _value(getattr(message, "reason_code", None)) == STEERED_REASON
+
+
+def attachments_of(job) -> list[dict]:
+    """Images and videos of a turn, as the agents' chat serves them."""
+    images = list(getattr(job, "image_paths", None) or [])
+    videos = list(getattr(job, "video_paths", None) or [])
+    kinds = ["image"] * len(images) + ["video"] * len(videos)
+    return [
+        {
+            "id": f"{job.id}:{kind}:{index}",
+            "kind": kind,
+            "job_id": job.id,
+            "index": index,
+            "download_url": f"/jobs/{job.id}/attachments/{index}",
+        }
+        for index, kind in enumerate(kinds)
+    ]
+
+
+def bubble_view(job, *, detail_chars: int = ACTIVITY_DETAIL_CHARS) -> dict:
+    """What the reply bubble of the agents' chat shows besides the text."""
+    activities: list[dict] = []
+    for raw in getattr(job, "activities", None) or []:
+        item = dict(raw)
+        if item.get("kind") == "commentary":
+            item["title"] = strip_options(str(item.get("title") or ""))
+        detail = str(item.get("detail") or "")
+        if len(detail) > detail_chars:
+            item["detail"] = detail[:detail_chars].rstrip() + "…"
+        activities.append(item)
+    signature = "|".join(
+        f"{a.get('id')}:{a.get('status')}:{a.get('resolution')}:"
+        f"{len(str(a.get('title') or ''))}:{len(str(a.get('detail') or ''))}"
+        for a in activities
+    )
+    return {
+        "session_id": getattr(job, "session_id", None),
+        "phase": getattr(job, "phase", None),
+        "elapsed_seconds": getattr(job, "elapsed_seconds", None),
+        "reply": strip_options(getattr(job, "response", None) or "").strip(),
+        "activities": activities,
+        "activities_version": hashlib.sha1(signature.encode()).hexdigest()[:16],
+    }
 
 
 def session_title(role_name: str) -> str:
@@ -85,6 +154,8 @@ def _item(role_id: str, *, bruno: bool, text: str, at, **extra) -> dict:
         "message_id": None,
         "notice_id": None,
         "options": [],
+        "steered": False,
+        "attachments": [],
         **extra,
     }
 
@@ -97,6 +168,7 @@ def _session_items(
     job_view: Callable[[str], dict | None],
     stored_view: Callable[[object], dict],
     limit: int,
+    rich: bool,
 ) -> list[dict]:
     # Los turnos ocultos no cuentan para el tope: se pide un poco más.
     messages = message_service.list_recent_messages(session_id, limit=limit * 2)
@@ -105,6 +177,12 @@ def _session_items(
     job_of_said = {
         job.user_message_id: job.id for job in jobs if getattr(job, "user_message_id", None)
     }
+    # Lo último que Bruno agregó a cada tarea: la respuesta va después.
+    last_steer: dict[str, datetime] = {}
+    for message in messages:
+        run_id = getattr(message, "run_id", None)
+        if run_id and is_steered(message):
+            last_steer[run_id] = _moment(message.created_at)
     items: list[dict] = []
     for message in messages:
         bruno = _value(message.role) == "user"
@@ -113,11 +191,17 @@ def _session_items(
         if mark == SUPERSEDED or (mark == SILENT and bruno):
             continue
         content = str(message.content or "").strip()
-        base = {"job_id": job_id, "message_id": message.id}
+        base = {"job_id": job_id, "message_id": message.id, "session_id": session_id}
         if bruno:
             if content:
-                items.append(_item(role_id, bruno=True, text=content, at=message.created_at, **base))
+                items.append(
+                    _item(role_id, bruno=True, text=content, at=message.created_at,
+                          steered=is_steered(message),
+                          attachments=attachments_of(by_id[job_id]) if job_id in by_id else [],
+                          **base)
+                )
             continue
+        job = by_id.get(job_id)
         status = _value(message.status)
         if status in PENDING_STATUSES:
             # Igual que cuando el teléfono pregunta por su turno: si el Bridge
@@ -125,7 +209,6 @@ def _session_items(
             view = job_view(job_id) if job_id else None
             status = view["status"] if view else "failed"
         else:
-            job = by_id.get(job_id)
             view = stored_view(job) if job is not None else None
         options: list[str] = []
         if status in PENDING_STATUSES:
@@ -135,7 +218,7 @@ def _session_items(
             clean, options = extract_options(content)
             if view:
                 text = view["spoken_text"] or clean
-                options = view["options"] or options
+                options = view["options"]
             else:
                 text = clean
         elif status == "cancelled":
@@ -145,8 +228,16 @@ def _session_items(
             text = f"No pude terminarlo. {error}".strip()
             status = "failed"
         if text.strip() or status == "pending":
+            at = _moment(message.created_at)
+            steered_at = last_steer.get(getattr(job, "run_id", None) or "")
+            if steered_at is not None:
+                at = max(at, steered_at + timedelta(microseconds=1))
+            if rich and status == "pending":
+                job = message_service.get_job(job_id) or job
+            if rich and job is not None:
+                base = {**base, **bubble_view(job, detail_chars=HISTORY_DETAIL_CHARS)}
             items.append(
-                _item(role_id, bruno=False, text=text.strip(), at=message.created_at,
+                _item(role_id, bruno=False, text=text.strip(), at=at,
                       status=status, options=options, **base)
             )
     return items
@@ -162,6 +253,7 @@ def role_history(
     job_view: Callable[[str], dict | None],
     stored_view: Callable[[object], dict],
     limit: int = DEFAULT_LIMIT,
+    rich: bool = False,
 ) -> list[dict]:
     """Las últimas [limit] líneas de la charla con este rol, la más nueva al final.
 
@@ -172,7 +264,7 @@ def role_history(
     items: list[dict] = []
     for session_id in reversed(list(session_ids)):
         items = _session_items(
-            role_id, session_id, message_service, marks, job_view, stored_view, limit
+            role_id, session_id, message_service, marks, job_view, stored_view, limit, rich
         ) + items
         if len(items) >= limit:
             break
