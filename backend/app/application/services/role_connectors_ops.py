@@ -831,7 +831,7 @@ class StoresConnector:
         self._play_seen: dict[str, tuple[datetime, dict[str, list[dict] | None]]] = {}
 
     def probe(self) -> dict[str, str]:
-        return {}
+        return {"app": self._packages[0]} if self._packages else {}  # Una sola: el cupo de Google es chico.
 
     def read(self, params: dict[str, str]) -> Reading:
         store = params.get("tienda")
