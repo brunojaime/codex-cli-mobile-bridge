@@ -411,3 +411,13 @@ def test_full_access_without_approvals_maps_to_bypass_permissions():
     assert "--tools" not in args
     with pytest.raises(ValueError):
         translate_options(CodexRunOptions(config_overrides=('sandbox_mode="danger-full-access"',)), workdir=None)
+
+
+def test_claude_pinned_bridge_defaults_to_opus_5_6_but_keeps_explicit_choices():
+    from backend.app.domain.ai_runtime import AiRuntimePolicy
+    policy = AiRuntimePolicy("claude", None)
+    assert policy.resolve_model() == "claude-opus-5-6"
+    assert policy.resolve_model("gpt-5.4") == "claude-opus-5-6"
+    # A model someone chose explicitly for a chat is never rewritten.
+    assert policy.resolve_model("claude-opus-5-5") == "claude-opus-5-5"
+    assert AiRuntimePolicy("claude", "claude-opus-5-6").resolve_model() == "claude-opus-5-6"
