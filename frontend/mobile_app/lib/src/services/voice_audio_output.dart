@@ -115,6 +115,35 @@ class AndroidVoiceAudioRouter implements VoiceAudioRouter {
   }
 }
 
+/// Keeps the replies on the chosen output while they play: Android forgets it
+/// after a few seconds in which it believes the app is silent.
+abstract class VoiceOutputHold {
+  /// Before each phrase. Completes when the output is right (or after a short
+  /// wait); costs nothing if it already is.
+  Future<void> hold();
+
+  /// Nothing else to say.
+  Future<void> release();
+}
+
+class AndroidVoiceOutputHold implements VoiceOutputHold {
+  const AndroidVoiceOutputHold();
+
+  @override
+  Future<void> hold() => _call('holdAudioOutput');
+  @override
+  Future<void> release() => _call('unholdAudioOutput');
+
+  static Future<void> _call(String method) async {
+    if (!AndroidVoiceAudioRouter._android) return;
+    try {
+      await AndroidVoiceAudioRouter._channel.invokeMethod<void>(method);
+    } catch (_) {
+      // The reply plays anyway.
+    }
+  }
+}
+
 /// Tests and non-Android: remembers in memory, routes nothing.
 class MemoryVoiceAudioRouter implements VoiceAudioRouter {
   MemoryVoiceAudioRouter({this.bluetooth = false, this.choice, this.earpiece = true});
