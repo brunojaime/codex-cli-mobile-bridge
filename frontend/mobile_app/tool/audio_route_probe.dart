@@ -203,6 +203,7 @@ class _ProbeHomeState extends State<ProbeHome> {
   }
 
   Future<void> _run(Map<String, dynamic> c) async {
+    final navigator = Navigator.of(context);
     switch (c['do']) {
       case 'open':
         const router = AndroidVoiceAudioRouter();
@@ -212,7 +213,7 @@ class _ProbeHomeState extends State<ProbeHome> {
             c['text'] == true ? VoiceInputMode.text : VoiceInputMode.voice);
         _mic = ProbeMic();
         _backend = ProbeBackend();
-        unawaited(Navigator.of(context).push(MaterialPageRoute<void>(
+        unawaited(navigator.push(MaterialPageRoute<void>(
           builder: (_) => VoiceModeScreen(
             forceListen: true,
             controllerFactory: () => _controller = VoiceModeController(
@@ -238,7 +239,7 @@ class _ProbeHomeState extends State<ProbeHome> {
           ..sentences = c['sentences'] as int? ?? 6;
         await _controller!.sendText('Pregunta escrita');
       case 'close':
-        Navigator.of(context).pop();
+        navigator.pop();
     }
   }
 

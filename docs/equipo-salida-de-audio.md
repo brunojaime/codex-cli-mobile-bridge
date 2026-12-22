@@ -1,6 +1,6 @@
 # Equipo: el audio se queda en la salida elegida
 
-App 1.0.0+217 (22/12/2026). Pedido de Bruno: con Altavoz elegido, a mitad de la
+App 1.0.0+218 (22/12/2026). Pedido de Bruno: con Altavoz elegido, a mitad de la
 escucha pasaba a oírse bajo, como por el auricular.
 
 ## Causa (reproducida en Android 15, emulador con auricular agregado)
