@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from backend.app.application.services import role_connectors_ops as ops
 from tests.test_role_connectors import Http, access, client, hub, state_of
 
 NOW = datetime(2026, 12, 22, 21, 0, tzinfo=timezone.utc)
-NEW = ("apps", "github", "cloudflare", "servicios", "claude", "tiendas", "meta", "whatsapp")
+NEW = ("apps", "github", "cloudflare", "servicios", "claude", "tiendas", "meta", "whatsapp", "drive")
 
 
 @pytest.fixture(autouse=True)
@@ -422,3 +423,66 @@ def test_env_value_reads_one_name_and_never_a_foreign_file(tmp_path) -> None:
     path = dotenv(tmp_path, A="1", B="dos")
     assert ops.env_value(path, "B") == "dos" and ops.env_value(path, "C") is None and ops.env_value("/no/existe", "A") is None
     assert os.stat(path).st_uid == os.getuid()
+
+
+# -- Drive -----------------------------------------------------------------------------------------------------
+
+def drive(tmp_path, http, form=None, text=(200, b"hola " * 3000)):
+    file = tmp_path / "drive.json"
+    file.write_text(json.dumps({"token": "r", "client_id": "c", "client_secret": "s"}))
+    file.chmod(0o600)
+    asked = []
+    c = ops.DriveConnector({"acceso": str(file)}, http, lambda *a: form or (200, {
+        "access_token": "t", "scope": ops.DriveConnector.SCOPE, "refresh_token_expires_in": 3600}),
+        lambda url, token: asked.append(url) or text, now)
+    return c, asked
+
+
+def test_drive_searches_reads_and_keeps_nothing(tmp_path) -> None:
+    doc = {"id": "abcdefghij1", "name": "Presupuesto", "mimeType": "application/vnd.google-apps.document",
+           "modifiedTime": iso(days=1), "webViewLink": "https://docs.google.com/x"}
+    http = Routes({"/files/abcdefghij1": (200, doc), "/files?": (200, {"files": [doc], "nextPageToken": "m"}), "/about": (200, {"kind": "x"})})
+    c, asked = drive(tmp_path, http)
+    h = hub(tmp_path, c)
+    found = h.read("drive", {"buscar": "o'brien \\ x", "dias": "7"})
+    assert found["datos"]["archivos"][0]["tipo"] == "documento" and "Hay más" in found["avisos"][0]
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(http.calls[-1][1]).query)["q"][0]
+    assert "contains 'o\\'brien \\\\ x'" in q and "modifiedTime >" in q
+    page = h.read("drive", {"ver": "archivo", "id": "abcdefghij1", "desde": "8000"})["datos"]
+    assert len(page["texto"]) == 7000 and page["letras"] == 15000 and "/export?" in asked[0]
+    assert not h._cache
+    assert "Presupuesto" not in "".join(p.read_text(errors="ignore") for p in tmp_path.rglob("*") if p.is_file())
+    assert "brien" not in "".join(p.read_text(errors="ignore") for p in tmp_path.rglob("*") if p.is_file())
+    assert all(m == "GET" for m, *_ in http.calls)
+    before = len(http.calls)
+    assert h.read("drive", c.probe())["ok"] and not [u for _, u, *_ in http.calls[before:] if "/files" in u]
+
+
+def test_drive_rejects_wide_expired_and_strange_requests(tmp_path) -> None:
+    http = Routes({})
+    wide, _ = drive(tmp_path, http, form=(200, {"access_token": "t", "scope": "https://www.googleapis.com/auth/drive"}))
+    assert hub(tmp_path / "a", wide).read("drive", {"buscar": "x"})["codigo"] == "permiso_excesivo" and not http.calls
+    gone, _ = drive(tmp_path, http, form=(400, None))
+    assert hub(tmp_path / "b", gone).read("drive", {"buscar": "x"})["codigo"] == "acceso_rechazado"
+    c, _ = drive(tmp_path, http)
+    for bad in ({}, {"ver": "archivo"}, {"ver": "archivo", "id": "../../about"}, {"ver": "borrar"}):
+        with pytest.raises(rc.BadQuery):
+            hub(tmp_path / "c", c).read("drive", bad)
+
+
+def test_drive_reads_word_and_says_when_it_cannot(tmp_path) -> None:
+    import io
+    import zipfile
+
+    box = io.BytesIO()
+    with zipfile.ZipFile(box, "w") as z:
+        z.writestr("word/document.xml", "<w:p><w:r><w:t>Uno &amp; dos</w:t></w:r></w:p><w:p><w:t>Tres</w:t></w:p>")
+    word = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+    def read(kind, content):
+        http = Routes({"/files/": (200, {"id": "abcdefghij1", "name": "n", "mimeType": kind})})
+        return hub(tmp_path, drive(tmp_path, http, text=(200, content))[0]).read("drive", {"ver": "archivo", "id": "abcdefghij1"})
+
+    assert read(word, box.getvalue())["datos"]["texto"] == "Uno & dos\nTres"
+    assert read(word, b"roto")["codigo"] == "respuesta"
+    assert "sólo nombre" in read("image/png", b"")["avisos"][0]
