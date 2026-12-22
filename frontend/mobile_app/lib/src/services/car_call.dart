@@ -2,9 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_client.dart';
+import 'team_bridges.dart';
 import 'voice_mode_adapters.dart';
 import 'voice_mode_controller.dart';
 
@@ -13,25 +13,25 @@ import 'voice_mode_controller.dart';
 /// same voice mode, running in a headless engine started by the call service.
 class CarCall {
   static const MethodChannel channel = MethodChannel('codex_mobile_frontend/car_call');
-  static const bridgeKey = 'car.voice_bridge_url';
 
   static bool get supported => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
-  /// The Bridge that answers the voice mode, for calls and the car screen.
-  static Future<void> rememberBridge(String url) async {
-    if (!supported) return;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      if (prefs.getString(bridgeKey) != url) await prefs.setString(bridgeKey, url);
-    } catch (_) {/* Preferences are a convenience for the car. */}
-  }
-
-  /// Starts the call from the phone; Android Auto picks it up as an ongoing call.
-  static Future<bool> start({required String roleId, String? roleLabel}) async {
+  /// Starts the call from the phone; Android Auto picks it up as an ongoing
+  /// call. It goes on at [place], the machine of the conversation on screen.
+  static Future<bool> start(
+      {required String roleId, String? roleLabel, TeamPlace? place}) async {
     if (!supported) return false;
     try {
       return await channel.invokeMethod<bool>(
-              'startCall', {'role_id': roleId, if (roleLabel != null) 'role_label': roleLabel}) ??
+              'startCall', {
+            'role_id': roleId,
+            if (roleLabel != null) 'role_label': roleLabel,
+            // Only a backup Bruno picked; the home is what the call uses anyway.
+            if (place != null && !place.home) ...{
+              'bridge': place.url,
+              'bridge_name': place.name,
+            },
+          }) ??
           false;
     } catch (_) {
       return false;
@@ -86,10 +86,13 @@ class CarCallSession {
   CarCallSession({
     MethodChannel? channel,
     VoiceModeController Function(String bridge, String roleId)? controllerFactory,
+    Future<bool> Function(String bridge)? reachable,
   })  : _channel = channel ?? CarCall.channel,
+        _reachable = reachable ?? teamBridgeAnswers,
         _factory = controllerFactory ?? _defaultController;
 
   final MethodChannel _channel;
+  final Future<bool> Function(String bridge) _reachable;
   final VoiceModeController Function(String bridge, String roleId) _factory;
   VoiceModeController? _controller;
   String? _lastStatus;
@@ -122,6 +125,14 @@ class CarCallSession {
       await _channel.invokeMethod<void>('failed', 'Falta elegir el Bridge en el teléfono.');
       return;
     }
+    if (!await _reachable(bridge)) {
+      // It never tries another machine: Bruno picks it.
+      if (_ended) return;
+      await _channel.invokeMethod<void>('failed',
+          teamNotAnswering(args?['bridge_name'] as String? ?? 'máquina de Equipo'));
+      return;
+    }
+    if (_ended) return;
     final controller = _factory(bridge, roleId);
     _controller = controller;
     controller.addListener(_onChange);

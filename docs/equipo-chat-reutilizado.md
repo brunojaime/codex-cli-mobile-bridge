@@ -1,5 +1,7 @@
 # Equipo con el chat de los agentes (22/12/2026, app 1.0.0+215)
 
+> Qué máquina atiende: [equipo-unico.md](equipo-unico.md).
+
 Pedido de Bruno: que la charla de Equipo se vea y funcione como el chat normal de
 los agentes, **reutilizando** sus piezas. Lo propio de Equipo sigue igual: cuatro
 roles con una charla cada uno, botones de respuesta, pendientes y avisos, Voz/Texto,

@@ -262,6 +262,7 @@ class VoiceResult {
     this.sessionId,
     this.createdAt,
     this.seen = false,
+    this.originLabel,
   });
 
   factory VoiceResult.fromJson(Map<String, dynamic> json) {
@@ -277,12 +278,17 @@ class VoiceResult {
       sessionId: json['session_id'] as String?,
       createdAt: DateTime.tryParse(json['created_at'] as String? ?? '')?.toLocal(),
       seen: json['seen_at'] != null,
+      originLabel: json['origin_label'] as String?,
     );
   }
 
   final String id;
 
-  /// finished | stopped | decision | failed
+  /// Machine it runs on when it is not the one of Equipo («Lenovo»).
+  final String? originLabel;
+
+  /// finished | stopped | decision | failed | question (a role asked it in its
+  /// chat on another machine and nobody answered)
   final String kind;
 
   /// The execution chat flagged the whole job as finished.
@@ -300,6 +306,8 @@ class VoiceResult {
     switch (kind) {
       case 'decision':
         return 'Pide una decisión';
+      case 'question':
+        return 'Te preguntó';
       case 'stopped':
         return 'Se detuvo sin terminar';
       case 'failed':

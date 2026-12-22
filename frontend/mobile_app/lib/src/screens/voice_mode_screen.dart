@@ -117,6 +117,7 @@ class VoiceModeScreen extends StatefulWidget {
     this.onLinkTap,
     this.audioRecorderFactory = AudioNoteRecorder.new,
     this.drafts,
+    this.header,
   });
 
   final VoiceModeController Function() controllerFactory;
@@ -155,6 +156,9 @@ class VoiceModeScreen extends StatefulWidget {
   /// What Bruno left half written to each role; whoever opens the screen may
   /// keep it so it is still there next time.
   final Map<String, ComposerDraft>? drafts;
+
+  /// Which machine this is, and what to do if it stops answering.
+  final Widget? header;
 
   @override
   State<VoiceModeScreen> createState() => _VoiceModeScreenState();
@@ -495,6 +499,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                 label: 'Equipo',
                 child: Column(
                   children: <Widget>[
+                    if (widget.header != null) widget.header!,
                     SizedBox(height: c.reading ? 4 : 8),
                     Row(
                       children: <Widget>[
@@ -977,7 +982,7 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
     final accent = role?.color ?? const Color(0xFF4F8DFD);
     final open = _expanded == r.id;
     final icon = switch (r.kind) {
-      'decision' => Icons.help_outline,
+      'decision' || 'question' => Icons.help_outline,
       'stopped' => Icons.pause_circle_outline,
       'failed' => Icons.error_outline,
       _ => Icons.check_circle_outline,
@@ -1001,7 +1006,10 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                 Icon(icon, color: accent, size: 20),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(r.projectName,
+                  child: Text(
+                      r.originLabel == null
+                          ? r.projectName
+                          : '${r.projectName} · ${r.originLabel}',
                       style: const TextStyle(
                           color: Colors.white,
                           fontSize: 16,
@@ -1020,8 +1028,8 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
               if (open) ...<Widget>[
                 if (r.request.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 10),
-                  const Text('Lo que se mandó',
-                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                  Text(r.kind == 'question' ? 'Lo que dijiste' : 'Lo que se mandó',
+                      style: const TextStyle(color: Colors.white54, fontSize: 12)),
                   Text(r.request,
                       style: const TextStyle(color: Colors.white70)),
                 ],
@@ -1037,6 +1045,16 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                               color: Colors.white, fontSize: 14)),
                     ),
                   ),
+                ],
+                if (r.originLabel != null) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Text(
+                      r.kind == 'question'
+                          ? 'Quedó sin contestar en la ${r.originLabel}. Seguilo acá.'
+                          : 'Corre en la ${r.originLabel}: lo que decidas le llega allá.',
+                      key: const ValueKey('voice-result-origin'),
+                      style:
+                          const TextStyle(color: Colors.white54, fontSize: 12.5)),
                 ],
                 const SizedBox(height: 10),
                 TextField(

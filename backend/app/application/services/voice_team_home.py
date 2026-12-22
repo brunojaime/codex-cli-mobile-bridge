@@ -1,0 +1,245 @@
+"""Un solo Equipo: en qué máquina vive y qué trae de las otras.
+
+Cada Bridge declara si es la casa de Equipo (`GET /voice/team`). Se configura en
+el registro local de la flota (`~/.config/codex-bridge/flota.json`):
+
+    "fleet": {"team_host": "mac", "team_sources": ["lenovo"], …}
+
+La casa lee de cada ``team_sources`` los pendientes y las charlas de sus roles.
+Lo que corre allá sigue corriendo allá: acá sólo se ve y se contesta. De los
+otros equipos se lee por la API; lo único que se les escribe es la respuesta de
+Bruno al chat de la ejecución y la marca de «visto» de un resultado.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable
+
+from backend.app.application.services import fleet_service as fs
+
+logger = logging.getLogger(__name__)
+
+CHATS_EVERY_SECONDS = 60.0
+CHAT_LINES = 40
+SEND_WAIT_SECONDS = 12.0
+MESSAGE_LIMIT = 10000
+
+
+def team_declaration() -> dict[str, Any]:
+    """¿Equipo vive en este Bridge? Sin flota, un Bridge solo es su propia casa."""
+    try:
+        hosts, fleet = fs.load_config()
+        me = fs.self_host(hosts)
+    except (OSError, ValueError, KeyError):
+        return {"home": True, "host": None, "label": None, "home_host": None, "home_label": None}
+    home = fleet.get("team_host") or next(iter(fleet.get("order") or []), None)
+    return {
+        "home": me is not None and me == home,
+        "host": me,
+        "label": fs.label(hosts, me) if me else None,
+        "home_host": home,
+        "home_label": fs.label(hosts, home) if home else None,
+    }
+
+
+def team_sources() -> list["RemoteTeam"]:
+    """Los equipos cuyos pendientes trae esta casa (ninguno si no es la casa)."""
+    if not team_declaration()["home"]:
+        return []
+    try:
+        hosts, fleet = fs.load_config()
+    except (OSError, ValueError, KeyError):
+        return []
+    me = fs.self_host(hosts)
+    sources = []
+    for name in fleet.get("team_sources") or []:
+        url = fs.remote_url(hosts.get(name) or {})
+        if url and name != me:
+            sources.append(RemoteTeam(name, fs.label(hosts, name), url))
+    return sources
+
+
+class RemoteTeam:
+    """La API de Equipo de otro Bridge."""
+
+    def __init__(self, host: str, label: str, url: str, *, timeout: float = 8.0) -> None:
+        self.host = host
+        self.label = label
+        self._url = url.rstrip("/")
+        self._timeout = timeout
+
+    def _call(self, method: str, path: str, form: dict[str, str] | None = None) -> Any:
+        data = urllib.parse.urlencode(form).encode() if form is not None else None
+        request = urllib.request.Request(self._url + path, data=data, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                raw = response.read()
+                return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as exc:
+            detail = exc.read()[:300].decode(errors="ignore")
+            raise fs.FleetHttpError(f"HTTP {exc.code} {detail}", exc.code) from None
+        except (OSError, ValueError) as exc:
+            raise fs.FleetHttpError(str(exc)) from None
+
+    def board(self) -> list[dict]:
+        return self._call("GET", "/voice/board")["items"]
+
+    def results(self, *, include_seen: bool = False) -> list[dict]:
+        return self._call("GET", "/voice/results" + ("?all=true" if include_seen else ""))["items"]
+
+    def chats(self) -> dict[str, list[dict]]:
+        return self._call("GET", f"/voice/history?limit={CHAT_LINES}")["roles"]
+
+    def mark_seen(self, result_id: str) -> None:
+        self._call("POST", f"/voice/results/{urllib.parse.quote(result_id)}/seen", {})
+
+    def deliver(self, submission_id: str, session_id: str, text: str) -> dict:
+        """Entrega idempotente: el mismo ``submission_id`` nunca corre dos veces."""
+        payload = {
+            "kind": "text", "message": text, "session_id": session_id,
+            "conversation_key": session_id,
+        }
+        return self._call("POST", f"/message-outbox/{submission_id}",
+                          {"payload_json": json.dumps(payload, ensure_ascii=False)})
+
+    def delivery(self, submission_id: str) -> dict:
+        return self._call("GET", f"/message-outbox/{submission_id}")
+
+    def retry(self, submission_id: str) -> dict:
+        return self._call("POST", f"/message-outbox/{submission_id}/retry", {})
+
+    def job(self, job_id: str) -> dict:
+        return self._call("GET", f"/response/{urllib.parse.quote(job_id)}")
+
+
+class TeamSourceSync:
+    """Trae a la casa los pendientes y las charlas de los otros equipos."""
+
+    def __init__(
+        self,
+        *,
+        delegation,
+        voice,
+        sources: Callable[[], list[RemoteTeam]] = team_sources,
+        adoptions: Callable[[], list[dict]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._delegation = delegation
+        self._voice = voice
+        self._sources = sources
+        self._adoptions = adoptions or _local_adoptions
+        self._clock = clock
+        self._sleep = sleep
+        self._chats_at: dict[str, float] = {}
+        self._offline: set[str] = set()
+        delegation.attach_remote(self.send)
+
+    def run(self) -> None:
+        """Una pasada. Un equipo sin conexión no toca lo que ya se trajo."""
+        for team in self._sources():
+            try:
+                self._sync(team)
+                self._offline.discard(team.host)
+            except fs.FleetHttpError as exc:
+                if team.host not in self._offline:
+                    self._offline.add(team.host)
+                    logger.warning("equipo: %s no responde (%s)", team.label, exc)
+
+    def _sync(self, team: RemoteTeam) -> None:
+        # Si la flota retomó acá un chat de allá, desde ahora es de acá.
+        self._delegation.adopt_remote(team.host, self._adoptions())
+        self._follow_deliveries(team)
+        board = team.board()
+        results = team.results()
+        if self._delegation.missing_decisions(board, results):
+            results = team.results(include_seen=True)
+        for result_id in self._delegation.import_remote(
+            team.host, team.label, board=board, results=results
+        ):
+            team.mark_seen(result_id)
+        last = self._chats_at.get(team.host)
+        if last is None or self._clock() - last >= CHATS_EVERY_SECONDS:
+            chats = team.chats()
+            for role_id, lines in chats.items():
+                self._delegation.import_question(team.host, team.label, role_id, lines)
+                self._voice.note_remote_chat(team.host, team.label, role_id, lines)
+            self._chats_at[team.host] = self._clock()
+
+    def _follow_deliveries(self, team: RemoteTeam) -> None:
+        for record in self._delegation.remote_deliveries(team.host):
+            try:
+                receipt = team.delivery(record["remote_submission"])
+            except fs.FleetHttpError as exc:
+                if exc.status != 404:
+                    raise
+                self._delegation.settle_remote(
+                    record["id"], record["remote_submission"], status="failed",
+                    content=f"La {team.label} no tiene registrada tu respuesta. Mandala de nuevo.")
+                continue
+            if receipt["state"] in {"failed", "uncertain", "discarded"}:
+                self._delegation.settle_remote(
+                    record["id"], record["remote_submission"], status="failed",
+                    content="Tu respuesta no entró en el chat de la ejecución en la "
+                            f"{team.label}: {receipt.get('error') or 'se descartó'}")
+                continue
+            if receipt["state"] != "accepted" or not receipt.get("job"):
+                continue
+            job = team.job(receipt["job"]["job_id"])
+            if job["status"] in {"completed", "failed", "cancelled"}:
+                self._delegation.settle_remote(
+                    record["id"], record["remote_submission"], status=job["status"],
+                    content=job.get("response") or job.get("error") or "")
+
+    def send(self, record: dict, text: str, key: str) -> None:
+        """La respuesta de Bruno, al chat original en el otro equipo."""
+        team = next((t for t in self._sources() if t.host == record["origin_host"]), None)
+        label = record.get("origin_label") or record["origin_host"]
+        if team is None:
+            raise ValueError(f"La {label} ya no está configurada: no mandé nada.")
+        if len(text) > MESSAGE_LIMIT:
+            raise ValueError("El mensaje es demasiado largo para mandarlo a la otra máquina: resumilo.")
+        receipt = None
+        for attempt in range(3):
+            try:
+                receipt = team.deliver(key, record["session_id"], text)
+                if receipt["state"] == "failed":  # Falló antes de entrar: es seguro repetir.
+                    receipt = team.retry(key)
+                break
+            except fs.FleetHttpError as exc:
+                if exc.status is not None:
+                    raise ValueError(f"La {label} no aceptó la respuesta: {exc}") from None
+                if attempt < 2:
+                    self._sleep(1.0)
+        if receipt is None:
+            raise ValueError(
+                f"La {label} no responde y no pude confirmar que le llegó. Cuando vuelva, "
+                "mandá lo mismo otra vez: no se repite."
+            )
+        waited = 0.0
+        while receipt["state"] not in {"accepted", "failed", "uncertain", "discarded"}:
+            if waited >= SEND_WAIT_SECONDS:
+                return  # Quedó en su cola: lo sigue `_follow_deliveries`.
+            self._sleep(0.5)
+            waited += 0.5
+            try:
+                receipt = team.delivery(key)
+            except fs.FleetHttpError:
+                return
+        if receipt["state"] != "accepted":
+            raise ValueError(
+                f"La {label} recibió la respuesta pero no entró en el chat: "
+                f"{receipt.get('error') or 'se descartó'}"
+            )
+
+
+def _local_adoptions() -> list[dict]:
+    try:
+        return fs.JsonStore(fs.state_dir() / "adopciones.json", {"items": []}).read()["items"]
+    except (OSError, ValueError, KeyError):
+        return []

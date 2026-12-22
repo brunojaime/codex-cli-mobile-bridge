@@ -5,6 +5,8 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'team_bridges.dart';
+
 /// Android Auto messaging: results and role replies arrive as a conversation
 /// with the role (MessagingStyle), which the car reads aloud. «Responder» by
 /// voice goes back to the Bridge as a message to that role; «Marcar como leído»
@@ -65,6 +67,14 @@ class CarConversation {
         roleLabel: roleLabel,
         resultId: clearResult ? null : (resultId ?? this.resultId),
         lines: lines ?? this.lines,
+      );
+
+  CarConversation at(String url) => CarConversation(
+        server: url,
+        roleId: roleId,
+        roleLabel: roleLabel,
+        resultId: resultId,
+        lines: lines,
       );
 
   Map<String, dynamic> toJson() => {
@@ -302,12 +312,16 @@ Future<void> handleCarAction(
   if (roleId == null) return;
   final conversation = await store.load(roleId);
   if (conversation == null) return;
+  // Equipo lives on one machine, wherever this message came from: the answer
+  // goes there (results keep the same id) and nowhere else.
+  final home = await TeamMemory.home();
+  final team = home == null ? conversation : conversation.at(home.url);
   final http.Client http0 = client ?? http.Client();
   final notifications = plugin ?? FlutterLocalNotificationsPlugin();
   try {
     if (response.actionId == carMarkReadActionId) {
       try {
-        await markCarConversationRead(http0, conversation);
+        await markCarConversationRead(http0, team);
       } catch (_) {/* The result stays pending; the conversation still clears. */}
       await store.clear(roleId);
       await notifications.cancel(conversation.notificationId);
@@ -326,7 +340,7 @@ Future<void> handleCarAction(
       CarLine(fromBruno: true, text: text, at: DateTime.now()),
     ]);
     try {
-      await sendCarReply(http0, conversation, text);
+      await sendCarReply(http0, team, text);
       // The result was opened with the role: replies go to the role from now on.
       updated = updated.copyWith(clearResult: true);
     } catch (_) {
@@ -334,7 +348,9 @@ Future<void> handleCarAction(
         ...updated.lines,
         CarLine(
             fromBruno: false,
-            text: 'No pude mandarlo: no hay conexión con el Bridge. Probá de nuevo en un rato.',
+            text: 'No pude mandarlo: '
+                '${home == null ? 'no hay conexión con el Bridge' : 'la ${home.name} no lo recibió'}. '
+                'Probá de nuevo en un rato, o abrí Equipo en el teléfono.',
             at: DateTime.now()),
       ]);
     }
