@@ -19,6 +19,7 @@ Segunda tanda (`role_connectors_ops.py`), cada una sólo donde se configuró:
 | `cloudflare` | Publicaciones, versiones, pedidos y errores | `ver=publicaciones\|servicio\|uso`, `servicio`, `dias`, `horas` |
 | `servicios` | Mac, Lenovo y Batata según el Vigía; `ver=ronda` | `ver` |
 | `claude` | Uso del plan, reinicio y consumo por día | `dias` |
+| `drive` | Buscar en el Drive de Bruno y leer un documento (Google, PDF, Word, texto) | `buscar`, `dias`, `limite`; `ver=archivo`, `id`, `desde` |
 | `tiendas` | Versiones, revisiones y rechazos de Apple y Google | `app`, `tienda` |
 | `meta` | Instagram de Nienfos; `ver=numero`: calidad y plantillas de WhatsApp | `ver`, `limite` |
 | `whatsapp` | Chats del número de Nienfos y grupos (nombre y avisos) | `ver=chats\|chat\|grupos`, `chat`, `buscar`, `dias` |
@@ -53,9 +54,14 @@ Una máquina apagada sale como dato y aviso de `servicios`, no como falla de lec
 - **App Store:** cada pedido se firma con `scope` de esa única lectura; Apple responde 403 a lo demás.
 - **WhatsApp:** clave propia (`nch_`) que abre sólo `GET /api/equipo/*` de la cuenta de Nienfos.
 - **Servicios y Claude:** archivos y comandos de consulta, sin credencial.
-- **Observa, GitHub, Cloudflare, Google Play y Meta: lista cerrada.** La credencial que existe también escribe; el
+- **Observa:** clave propia (`nor_`) que abre sólo `/mcp`.
+- **GitHub, Google Play y Meta: lista cerrada.** La credencial que existe también escribe; el
   código sólo arma direcciones de lectura y el rol nunca la recibe. Es un límite de este programa, no del permiso.
   Si aparece `~/.private/nienfos-conectores/<conector>.json` con un acceso de lectura, lo usa sin reiniciar.
+- **Drive:** permiso `drive.readonly`: Google responde 403 a cualquier escritura. Si el acceso trae otro permiso, no se usa.
+  Es la cuenta personal de Bruno: se lee sólo cuando él pregunta, no queda en memoria ni en el registro, y `?probar=si` no
+  mira ningún archivo. Se autoriza con `nienfos-conectores autorizar`.
+- **Cloudflare:** clave propia (`Workers Scripts: Read` y `Account Analytics: Read`).
 - **Cupo de Google Play:** la lista de lanzamientos tiene un cupo chico y sin publicar (se agotó con unas 30 lecturas
   seguidas; responde 403 «quota exceeded»). Se pide sólo la app preguntada, cada dato vale una hora y, si no deja leer,
   va el último dato bueno con su hora.
