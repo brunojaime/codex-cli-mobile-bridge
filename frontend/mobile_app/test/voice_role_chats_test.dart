@@ -369,6 +369,25 @@ void main() {
     last.dispose();
   });
 
+  test('the very first reply of a role, arriving after opening, is marked',
+      () async {
+    final backend = TeamBackend()
+      ..kept = <String, List<VoiceHistoryItem>>{
+        'ingeniera': <VoiceHistoryItem>[
+          _said('a', 'uno'),
+          _reply('a', 'Dos a med', status: 'pending'),
+        ],
+      };
+    final c = await _open(backend, readStore: MemoryVoiceReadStore());
+    expect(c.hasUnread('ingeniera'), isFalse);
+    backend.kept!['ingeniera']!
+      ..removeLast()
+      ..add(_reply('a', 'Dos a medias no.'));
+    await _settle();
+    expect(c.hasUnread('ingeniera'), isTrue);
+    c.dispose();
+  });
+
   test('older Bridge without history, or it fails: works as before', () async {
     final backend = TeamBackend();
     final c = await _open(backend);
