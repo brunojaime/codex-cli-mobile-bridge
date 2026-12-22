@@ -107,6 +107,8 @@ class CarCallSession {
         // Talking over the reply cuts it, as on the phone.
         bargeIn: true,
         initialRoleId: roleId,
+        // The call shows one conversation with the team, not a chat per role.
+        separateChats: false,
       )..dropMode = 'call';
 
   VoiceModeController? get controller => _controller;

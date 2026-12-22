@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -6,6 +7,7 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:cross_file/cross_file.dart';
 import 'package:flutter/foundation.dart';
 import 'package:record/record.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/voice_mode.dart';
 import 'android_audio_focus_controller.dart';
@@ -18,6 +20,30 @@ import 'silero_speech_classifier.dart';
 import 'voice_activity.dart';
 import 'voice_mode_controller.dart';
 
+/// Remembers on this phone what Bruno already read of each role ([bridge]
+/// apart: every Bridge keeps its own chats).
+class SharedPrefsVoiceReadStore implements VoiceReadStore {
+  const SharedPrefsVoiceReadStore(this.bridge);
+  final String bridge;
+
+  String get _key => 'voice_team_read_v1:$bridge';
+
+  @override
+  Future<Map<String, String>> read() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_key);
+    if (raw == null) return const <String, String>{};
+    return (jsonDecode(raw) as Map<String, dynamic>)
+        .map((role, key) => MapEntry(role, key.toString()));
+  }
+
+  @override
+  Future<void> write(Map<String, String> keys) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_key, jsonEncode(keys));
+  }
+}
+
 class ApiVoiceBackend implements VoiceBackend {
   ApiVoiceBackend(this._api);
 
@@ -28,12 +54,17 @@ class ApiVoiceBackend implements VoiceBackend {
 
   @override
   Future<VoiceTurn> sendTurn(XFile audio,
-          {String? roleId, String? output, String? continues, int? voicedMs}) =>
+          {String? roleId,
+          String? output,
+          String? continues,
+          int? voicedMs,
+          bool ownChat = false}) =>
       _heard(() => _api.sendVoiceTurn(audio,
           roleId: roleId,
           output: output,
           continues: continues,
-          voicedMs: voicedMs));
+          voicedMs: voicedMs,
+          ownChat: ownChat));
 
   /// «Only noise» from the Bridge becomes [VoiceNothingHeard].
   static Future<VoiceTurn> _heard(Future<VoiceTurn> Function() send) async {
@@ -46,8 +77,14 @@ class ApiVoiceBackend implements VoiceBackend {
   }
 
   @override
-  Future<VoiceTurn> sendText(String text, {String? roleId, String? output}) =>
-      _api.sendVoiceTextTurn(text, roleId: roleId, output: output);
+  Future<VoiceTurn> sendText(String text,
+          {String? roleId, String? output, bool ownChat = false}) =>
+      _api.sendVoiceTextTurn(text,
+          roleId: roleId, output: output, ownChat: ownChat);
+
+  @override
+  Future<Map<String, List<VoiceHistoryItem>>?> history({String? roleId}) =>
+      _api.listVoiceHistory(roleId: roleId);
 
   @override
   Future<VoiceJobState> job(String jobId) async {
@@ -77,12 +114,17 @@ class ApiVoiceBackend implements VoiceBackend {
 
   @override
   Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
-          {String? roleId, String? output, String? continues, int? voicedMs}) =>
+          {String? roleId,
+          String? output,
+          String? continues,
+          int? voicedMs,
+          bool ownChat = false}) =>
       _heard(() => _api.finishVoiceStream(streamId, pcm,
           roleId: roleId,
           output: output,
           continues: continues,
-          voicedMs: voicedMs));
+          voicedMs: voicedMs,
+          ownChat: ownChat));
 
   @override
   Future<void> reportDrop(Map<String, Object?> metrics) =>

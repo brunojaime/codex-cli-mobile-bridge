@@ -239,3 +239,59 @@ class VoiceResult {
     }
   }
 }
+
+/// One line of the chat with a role, kept by the Bridge.
+class VoiceHistoryItem {
+  const VoiceHistoryItem({
+    required this.fromBruno,
+    required this.text,
+    this.status = 'completed',
+    this.jobId,
+    this.messageId,
+    this.noticeId,
+    this.options = const <String>[],
+  });
+
+  factory VoiceHistoryItem.fromJson(Map<String, dynamic> json) {
+    return VoiceHistoryItem(
+      fromBruno: json['from_bruno'] as bool? ?? false,
+      text: json['text'] as String? ?? '',
+      status: json['status'] as String? ?? 'completed',
+      jobId: json['job_id'] as String?,
+      messageId: json['message_id'] as String?,
+      noticeId: json['notice_id'] as String?,
+      options: ((json['options'] as List<dynamic>?) ?? const <dynamic>[])
+          .map((item) => item.toString())
+          .toList(),
+    );
+  }
+
+  final bool fromBruno;
+  final String text;
+
+  /// completed | pending (the role is still answering) | failed | cancelled
+  final String status;
+  final String? jobId;
+  final String? messageId;
+
+  /// «¿Querés que la veamos?» about this result, still unanswered.
+  final String? noticeId;
+
+  /// Quick answers, only on the last line of the chat.
+  final List<String> options;
+
+  bool get pending => status == 'pending';
+
+  /// The same line whether it came live or from the Bridge.
+  String? get key => jobId != null
+      ? voiceTurnKey(jobId!, fromBruno: fromBruno)
+      : noticeId != null
+          ? voiceNoticeKey(noticeId!)
+          : messageId == null
+              ? null
+              : 'm:$messageId';
+}
+
+String voiceTurnKey(String jobId, {required bool fromBruno}) =>
+    '${fromBruno ? 'b' : 'r'}:$jobId';
+String voiceNoticeKey(String noticeId) => 'n:$noticeId';

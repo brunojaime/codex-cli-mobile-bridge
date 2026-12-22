@@ -33,8 +33,21 @@ class FakeBackend implements VoiceBackend {
   final List<String> texts = <String>[];
 
   @override
-  Future<VoiceTurn> sendText(String text, {String? roleId, String? output}) {
+  Future<Map<String, List<VoiceHistoryItem>>?> history({String? roleId}) async {
+    final chats = kept;
+    if (chats == null || roleId == null) return chats;
+    return <String, List<VoiceHistoryItem>>{roleId: chats[roleId] ?? const []};
+  }
+
+  /// Chats the Bridge keeps (null: an older Bridge).
+  Map<String, List<VoiceHistoryItem>>? kept;
+  final List<bool> ownChats = <bool>[];
+
+  @override
+  Future<VoiceTurn> sendText(String text,
+      {String? roleId, String? output, bool ownChat = false}) {
     texts.add(text);
+    ownChats.add(ownChat);
     return sendTurn(XFile('unused'), roleId: roleId, output: output);
   }
 
@@ -51,7 +64,11 @@ class FakeBackend implements VoiceBackend {
 
   @override
   Future<VoiceTurn> sendTurn(XFile audio,
-      {String? roleId, String? output, String? continues, int? voicedMs}) async {
+      {String? roleId,
+      String? output,
+      String? continues,
+      int? voicedMs,
+      bool ownChat = false}) async {
     final waitFor = gate;
     if (waitFor != null) await waitFor.future;
     if (failTurns > 0) {
@@ -169,7 +186,11 @@ class FakeBackend implements VoiceBackend {
 
   @override
   Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
-      {String? roleId, String? output, String? continues, int? voicedMs}) async {
+      {String? roleId,
+      String? output,
+      String? continues,
+      int? voicedMs,
+      bool ownChat = false}) async {
     if (failFinish) throw Exception('lost');
     chunkSizes.add(pcm.length);
     finished.add(streamId);
@@ -1383,7 +1404,11 @@ class NothingHeardBackend extends FakeBackend {
   int refused = 0;
   @override
   Future<VoiceTurn> sendTurn(XFile audio,
-      {String? roleId, String? output, String? continues, int? voicedMs}) async {
+      {String? roleId,
+      String? output,
+      String? continues,
+      int? voicedMs,
+      bool ownChat = false}) async {
     refused++;
     throw const VoiceNothingHeard();
   }

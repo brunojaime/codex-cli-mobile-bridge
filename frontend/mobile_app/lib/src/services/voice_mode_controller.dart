@@ -24,7 +24,8 @@ class VoiceLine {
       required this.text,
       this.roleId,
       this.jobId,
-      this.noticeId});
+      this.noticeId,
+      this.key});
 
   /// «Vos» or the role name.
   final String speaker;
@@ -33,6 +34,10 @@ class VoiceLine {
 
   /// «¿Querés que la veamos?» about this result (semiautomático).
   final String? noticeId;
+
+  /// The turn or notice it belongs to: the same line kept by the Bridge has
+  /// the same key, so it never shows twice. Null until the Bridge answers.
+  String? key;
   String text;
 
   /// Quick answers the role proposed when it asked for a decision (shown as
@@ -85,18 +90,45 @@ class SilentVoiceCue implements VoiceCue {
   Future<void> dispose() async {}
 }
 
+/// Remembers the last reply of each role Bruno saw, so what arrived while the
+/// app was closed is marked as new.
+abstract class VoiceReadStore {
+  Future<Map<String, String>> read();
+  Future<void> write(Map<String, String> keys);
+}
+
+class MemoryVoiceReadStore implements VoiceReadStore {
+  Map<String, String> keys = const <String, String>{};
+  @override
+  Future<Map<String, String>> read() async => keys;
+  @override
+  Future<void> write(Map<String, String> value) async => keys = value;
+}
+
 /// Server calls used by the voice mode.
 abstract class VoiceBackend {
   Future<List<VoiceRole>> roles();
   /// [continues]: job of the previous turn, cut at a pause, that this one
   /// completes (the Bridge joins both and drops the first reply).
   /// [voicedMs]: human voice the phone measured (only a metric).
+  /// [ownChat]: Bruno only sees the chat of [roleId]: his words never answer
+  /// a question another role left open in its own chat.
   Future<VoiceTurn> sendTurn(XFile audio,
-      {String? roleId, String? output, String? continues, int? voicedMs});
+      {String? roleId,
+      String? output,
+      String? continues,
+      int? voicedMs,
+      bool ownChat = false});
 
   /// A typed message: same roles, sessions and delegation as a spoken one.
-  Future<VoiceTurn> sendText(String text, {String? roleId, String? output}) =>
+  Future<VoiceTurn> sendText(String text,
+          {String? roleId, String? output, bool ownChat = false}) =>
       Future<VoiceTurn>.error(UnsupportedError('voice text turn'));
+
+  /// The last lines of each role's chat (or only [roleId]'s), newest last.
+  /// Null: this Bridge does not keep them.
+  Future<Map<String, List<VoiceHistoryItem>>?> history({String? roleId}) async =>
+      null;
 
   /// Returns (status, response, latestActivity) for a job.
   Future<VoiceJobState> job(String jobId);
@@ -108,7 +140,11 @@ abstract class VoiceBackend {
   Future<String?> openStream() async => null;
   Future<String?> appendStream(String streamId, Uint8List pcm) async => null;
   Future<VoiceTurn> finishStream(String streamId, Uint8List pcm,
-          {String? roleId, String? output, String? continues, int? voicedMs}) =>
+          {String? roleId,
+          String? output,
+          String? continues,
+          int? voicedMs,
+          bool ownChat = false}) =>
       Future<VoiceTurn>.error(UnsupportedError('voice stream'));
   Future<void> cancelStream(String streamId) async {}
 
@@ -233,7 +269,8 @@ bool voiceBargeTick(VoiceActivityTracker a, VoiceVadSettings vad) =>
 class _PendingReply {
   _PendingReply(this.turn, this.sentAt, [this.seq = 0]);
 
-  /// Turn number when sent: buttons only if no newer turn started since.
+  /// Turn number (of its chat) when sent: buttons only if no newer turn
+  /// started there since.
   final int seq;
 
   final VoiceTurn turn;
@@ -315,6 +352,8 @@ class VoiceModeController extends ChangeNotifier {
     this.inputMode = VoiceInputMode.voice,
     this.outputMode = VoiceOutputMode.listen,
     this.initialRoleId,
+    this.separateChats = true,
+    this.readStore,
     bool startMuted = false,
   })  : muted = startMuted,
         _backend = backend,
@@ -345,6 +384,11 @@ class VoiceModeController extends ChangeNotifier {
   /// Role picked before starting (a call with «la Ingeniera» from the car).
   final String? initialRoleId;
 
+  /// Equipo: one chat per role, kept by the Bridge. Off in the car call,
+  /// which only has the current conversation.
+  final bool separateChats;
+  final VoiceReadStore? readStore;
+
   VoicePhase phase = VoicePhase.starting;
   List<VoiceRole> roles = const <VoiceRole>[];
   VoiceRole? activeRole;
@@ -374,6 +418,10 @@ class VoiceModeController extends ChangeNotifier {
   /// The role the screen is on: the one Bruno picked, else who spoke last.
   String? get currentRoleId => selectedRoleId ?? activeRole?.id;
 
+  /// Whose chat is on screen (another role may be talking meanwhile).
+  VoiceRole? get currentRole =>
+      roles.where((r) => r.id == currentRoleId).firstOrNull ?? activeRole;
+
   /// Pending results of one role only (each role sees and opens its own).
   List<VoiceResult> resultsFor(String? roleId) => roleId == null
       ? results
@@ -388,9 +436,34 @@ class VoiceModeController extends ChangeNotifier {
     return counts;
   }
 
-  /// The written conversation (newest last), in every mode.
-  final List<VoiceLine> lines = <VoiceLine>[];
-  int _turnSeq = 0;
+  /// The written conversation of each role (newest last), in every mode.
+  final Map<String, List<VoiceLine>> _chats = <String, List<VoiceLine>>{};
+  static const int _keptLines = 80;
+
+  /// The chat on screen: only what Bruno and this role told each other.
+  List<VoiceLine> get lines =>
+      List<VoiceLine>.unmodifiable(_chat(currentRoleId));
+
+  List<VoiceLine> _chat(String? roleId) =>
+      _chats.putIfAbsent(_chatKey(roleId), () => <VoiceLine>[]);
+  String _chatKey(String? roleId) => separateChats ? roleId ?? '' : '';
+
+  /// Turns started in each chat.
+  final Map<String, int> _turnSeq = <String, int>{};
+
+  /// Roles with something new Bruno did not see yet (not the pending count).
+  final Set<String> _unread = <String>{};
+  bool hasUnread(String roleId) => _unread.contains(roleId);
+
+  /// Last reply seen of each role; null until read from the phone.
+  Map<String, String>? _readKeys;
+
+  /// Roles still answering a turn of an earlier visit to the screen.
+  final Set<String> _awaiting = <String>{};
+
+  /// Their replies, brought half written.
+  final Set<String> _halfWritten = <String>{};
+  DateTime? _lastAwaitingCheck;
   final Map<String, VoiceLine> _replyLines = <String, VoiceLine>{};
 
   bool get reading => outputMode == VoiceOutputMode.read;
@@ -444,7 +517,6 @@ class VoiceModeController extends ChangeNotifier {
 
   /// Replies replaced by a continuation: never spoken nor shown.
   final Set<String> _superseded = <String>{};
-  final Map<String, VoiceLine> _brunoLines = <String, VoiceLine>{};
 
   int get pendingCount => _pending.length;
 
@@ -473,6 +545,7 @@ class VoiceModeController extends ChangeNotifier {
       }
     } catch (_) {}
     unawaited(refreshResults());
+    if (separateChats) unawaited(_openChats());
     _pollTimer = Timer.periodic(pollInterval, (_) => unawaited(_pollJobs()));
     if (announceNoticesOnStart) {
       await _checkNotice();
@@ -482,11 +555,211 @@ class VoiceModeController extends ChangeNotifier {
   }
 
   void selectRole(String? roleId) {
+    // Letting go of a role keeps its chat on screen.
+    final shown = roleId ?? selectedRoleId;
     selectedRoleId = roleId;
-    if (roleId != null) {
-      activeRole = roles.firstWhere((r) => r.id == roleId, orElse: () => activeRole!);
+    if (shown != null) {
+      activeRole = roles.firstWhere((r) => r.id == shown, orElse: () => activeRole!);
     }
     _notify();
+    if (roleId != null) unawaited(refreshChat(roleId));
+  }
+
+  // -- the chat of each role ------------------------------------------------
+
+  Future<void> _openChats() async {
+    try {
+      _readKeys = Map<String, String>.of(await readStore?.read() ?? const {});
+    } catch (_) {
+      _readKeys = <String, String>{};
+    }
+    await refreshChat();
+  }
+
+  /// Bring what the Bridge keeps of [roleId]'s chat (every role: null).
+  Future<void> refreshChat([String? roleId]) async {
+    if (!separateChats || _disposed) return;
+    final Map<String, List<VoiceHistoryItem>>? chats;
+    try {
+      chats = await _backend.history(roleId: roleId);
+    } catch (_) {
+      return; // What is on screen stays; the next visit tries again.
+    }
+    if (chats == null || _disposed) return; // Older Bridge.
+    chats.forEach(_mergeChat);
+    _notify();
+  }
+
+  /// Put the kept lines in the chat without repeating (nor moving away) the
+  /// ones that came live.
+  void _mergeChat(String roleId, List<VoiceHistoryItem> items) {
+    final chat = _chat(roleId);
+    final live = <String, VoiceLine>{
+      for (final line in chat)
+        if (line.key != null) line.key!: line,
+    };
+    final speaker =
+        roles.where((r) => r.id == roleId).firstOrNull?.name ?? roleId;
+    final merged = <VoiceLine>[];
+    var awaiting = false;
+    VoiceHistoryItem? last;
+    var lastIsFresh = false;
+    for (final item in items) {
+      final jobId = item.jobId;
+      if (jobId != null && _superseded.contains(jobId)) continue;
+      final waiting = _pending.any((p) => p.turn.jobId == jobId);
+      if (item.pending && !waiting) awaiting = true;
+      var line = live[item.key];
+      if (line == null) {
+        if (item.text.isEmpty) continue;
+        line = VoiceLine(
+          speaker: item.fromBruno ? 'Vos' : speaker,
+          text: item.text,
+          roleId: item.fromBruno ? null : roleId,
+          jobId: jobId,
+          noticeId: item.noticeId,
+          key: item.key,
+        );
+      } else if (!item.fromBruno &&
+          !waiting &&
+          !_replyLines.containsKey(jobId) &&
+          item.text.isNotEmpty) {
+        line.text = item.text; // It was brought half written.
+      }
+      final fresh = !live.containsKey(item.key) ||
+          (_halfWritten.contains(item.key) && !item.pending);
+      if (item.key != null) {
+        item.pending && !waiting
+            ? _halfWritten.add(item.key!)
+            : _halfWritten.remove(item.key);
+      }
+      lastIsFresh = fresh;
+      merged.add(line);
+      last = item;
+    }
+    // Live lines the Bridge does not list go where they were.
+    final known = merged.toSet();
+    final first = chat.where(known.contains).firstOrNull;
+    VoiceLine? before;
+    for (final line in chat) {
+      if (known.contains(line)) {
+        before = line;
+      } else if (before != null) {
+        merged.insert(merged.indexOf(before) + 1, line);
+        before = line;
+      } else if (first != null) {
+        merged.insert(merged.indexOf(first), line);
+      } else {
+        merged.add(line);
+      }
+    }
+    // The question still open keeps its buttons, unless answered just now.
+    final end = merged.lastOrNull;
+    if (last != null &&
+        end != null &&
+        end.key != null &&
+        end.key == last.key &&
+        !end.fromBruno &&
+        lastIsFresh) {
+      end.options = last.noticeId != null
+          ? const <String>[noticeYes, noticeNo]
+          : List<String>.unmodifiable(last.options);
+    }
+    chat
+      ..clear()
+      ..addAll(merged);
+    _trim(chat);
+    awaiting ? _awaiting.add(roleId) : _awaiting.remove(roleId);
+    _checkRead(roleId);
+  }
+
+  /// The last finished reply of [roleId] in its chat.
+  String? _lastReplyKey(String roleId) {
+    for (final line in _chat(roleId).reversed) {
+      final key = line.key;
+      if (key == null || line.fromBruno || line.jobId == null) continue;
+      if (_pending.any((p) => p.turn.jobId == line.jobId)) continue;
+      return key;
+    }
+    return null;
+  }
+
+  /// Mark a reply that arrived while Bruno was away (app closed, another
+  /// device). The first time on this phone everything counts as seen.
+  void _checkRead(String roleId) {
+    final read = _readKeys;
+    if (read == null || roleId == currentRoleId || _awaiting.contains(roleId)) {
+      return;
+    }
+    final latest = _lastReplyKey(roleId);
+    if (latest == null) return;
+    if (!read.containsKey(roleId)) {
+      read[roleId] = latest;
+      _saveRead();
+    } else if (read[roleId] != latest) {
+      _unread.add(roleId);
+    }
+  }
+
+  /// The chat on screen has been seen.
+  void _markSeen() {
+    final roleId = currentRoleId;
+    if (!separateChats || roleId == null) return;
+    _unread.remove(roleId);
+    final read = _readKeys;
+    if (read == null || _awaiting.contains(roleId)) return;
+    final latest = _lastReplyKey(roleId);
+    if (latest == null || read[roleId] == latest) return;
+    read[roleId] = latest;
+    _saveRead();
+  }
+
+  void _saveRead() {
+    final store = readStore;
+    if (store == null) return;
+    unawaited(store
+        .write(Map<String, String>.of(_readKeys!))
+        .catchError((Object _) {}));
+  }
+
+  /// Something new in the chat of a role that is not on screen.
+  void _markNew(String roleId) {
+    if (separateChats && roleId != currentRoleId) _unread.add(roleId);
+  }
+
+  /// A turn sent before (screen closed meanwhile) is still being answered:
+  /// its reply is written in the chat when it is ready.
+  Future<void> _checkAwaiting() async {
+    if (_awaiting.isEmpty) return;
+    final now = DateTime.now();
+    if (_lastAwaitingCheck != null &&
+        now.difference(_lastAwaitingCheck!) < noticeEvery) {
+      return;
+    }
+    _lastAwaitingCheck = now;
+    for (final roleId in _awaiting.toList()) {
+      await refreshChat(roleId);
+    }
+  }
+
+  /// A line of Bruno (or of the role) once the Bridge said whose turn it is:
+  /// it goes to that role's chat, once.
+  void _settleLine(VoiceLine line, String roleId, String key) {
+    final chat = _chat(roleId);
+    if (chat.any((l) => l.key == key && !identical(l, line))) {
+      _removeLine(line); // The Bridge's copy got here first.
+      return;
+    }
+    line.key = key;
+    if (chat.contains(line)) return;
+    _removeLine(line);
+    _addLine(line, roleId);
+  }
+
+  void _removeLine(VoiceLine line) {
+    for (final chat in _chats.values) {
+      chat.remove(line);
+    }
   }
 
   Future<void> setInputMode(VoiceInputMode mode) async {
@@ -563,16 +836,18 @@ class VoiceModeController extends ChangeNotifier {
     if (_disposed) return;
     final asked = text?.trim() ?? '';
     results = results.where((r) => r.id != result.id).toList();
-    _addLine(VoiceLine(
+    final from = selectedRoleId;
+    final line = VoiceLine(
         speaker: 'Vos',
-        text: asked.isEmpty ? 'Ver lo de ${result.projectName}' : asked));
+        text: asked.isEmpty ? 'Ver lo de ${result.projectName}' : asked);
+    _addLine(line, result.roleId);
     phase = VoicePhase.sending;
     statusText = 'Mandando…';
     _notify();
     try {
       final turn = await _backend.openResult(result.id,
           text: asked.isEmpty ? null : asked, via: 'manual', output: _output);
-      _accept(turn, echo: false);
+      _accept(turn, said: line, from: from);
     } catch (_) {
       statusText = 'No pude abrirlo, probá de nuevo';
       unawaited(refreshResults());
@@ -591,7 +866,8 @@ class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  /// The latest reply that offers quick answers (null if none is open).
+  /// The latest reply on screen that offers quick answers (null if none is
+  /// open).
   VoiceLine? get decisionLine =>
       lines.where((l) => l.options.isNotEmpty).lastOrNull;
 
@@ -599,7 +875,8 @@ class VoiceModeController extends ChangeNotifier {
   /// the role that asked (the Bridge still checks it is an explicit order).
   Future<void> chooseOption(VoiceLine line, String option) async {
     if (_disposed || !line.options.contains(option)) return;
-    _clearOptions();
+    final asking = line.roleId;
+    _clearOptions(asking);
     if (_speaking) {
       _interrupted = true;
       _queue.clear();
@@ -608,7 +885,9 @@ class VoiceModeController extends ChangeNotifier {
     final noticeId = line.noticeId;
     if (noticeId != null && option == noticeYes) {
       // Same as saying «sí» to the offer, also after its few minutes.
-      _addLine(VoiceLine(speaker: 'Vos', text: option));
+      final from = selectedRoleId;
+      final said = VoiceLine(speaker: 'Vos', text: option);
+      _addLine(said, asking);
       phase = VoicePhase.sending;
       statusText = 'Mandando…';
       _notify();
@@ -616,7 +895,7 @@ class VoiceModeController extends ChangeNotifier {
         final turn = await _backend.openResult(noticeId,
             via: 'semi', output: _output);
         results = results.where((r) => r.id != noticeId).toList();
-        _accept(turn, echo: false);
+        _accept(turn, said: said, from: from);
       } catch (_) {
         statusText = 'No pude abrirlo, probá de nuevo';
         unawaited(refreshResults());
@@ -624,15 +903,16 @@ class VoiceModeController extends ChangeNotifier {
       await _listen();
       return;
     }
-    await sendText(option, roleId: line.roleId ?? selectedRoleId);
+    await sendText(option, roleId: asking ?? selectedRoleId);
   }
 
   /// Quick answers to «¿Querés que la veamos?».
   static const String noticeYes = 'Sí, veamos';
   static const String noticeNo = 'Ahora no';
 
-  void _clearOptions() {
-    for (final line in lines) {
+  /// The open question of this chat is answered (others keep theirs).
+  void _clearOptions(String? roleId) {
+    for (final line in _chat(roleId)) {
       if (line.options.isNotEmpty) line.options = const <String>[];
     }
   }
@@ -641,40 +921,59 @@ class VoiceModeController extends ChangeNotifier {
   Future<void> sendText(String raw, {String? roleId}) async {
     final text = raw.trim();
     if (text.isEmpty || _disposed) return;
-    _clearOptions();
     phase = VoicePhase.sending;
     statusText = 'Mandando…';
-    _addLine(VoiceLine(speaker: 'Vos', text: text));
+    final from = selectedRoleId;
+    final to = roleId ?? from;
+    final line = VoiceLine(speaker: 'Vos', text: text);
+    // On screen at once; if the Bridge gives it to another role it moves.
+    _addLine(line, to ?? currentRoleId);
     _notify();
     try {
       final turn = await _backend.sendText(text,
-          roleId: roleId ?? selectedRoleId, output: _output);
-      _accept(turn, echo: false);
+          roleId: to, output: _output, ownChat: separateChats && to != null);
+      _accept(turn, said: line, from: from);
     } catch (_) {
       statusText = 'No pude mandarlo, probá de nuevo';
     }
     await _listen();
   }
 
-  void _addLine(VoiceLine line) {
-    lines.add(line);
-    if (lines.length > 80) lines.removeRange(0, lines.length - 80);
+  void _addLine(VoiceLine line, String? roleId) {
+    final chat = _chat(roleId)..add(line);
+    _trim(chat);
+  }
+
+  void _trim(List<VoiceLine> chat) {
+    if (chat.length > _keptLines) {
+      chat.removeRange(0, chat.length - _keptLines);
+    }
   }
 
   /// A turn was accepted by the Bridge: remember it and wait for the reply.
-  void _accept(VoiceTurn turn, {required bool echo}) {
+  /// [said] is Bruno's line of this turn (null: the role talks on its own)
+  /// and [from] the role he had picked when he sent it.
+  void _accept(VoiceTurn turn, {VoiceLine? said, String? from}) {
     // Bruno answered (or a new turn started): the open question's buttons go.
-    _clearOptions();
-    _turnSeq++;
+    _clearOptions(turn.roleId);
+    final chat = _chatKey(turn.roleId);
+    final seq = (_turnSeq[chat] ?? 0) + 1;
+    _turnSeq[chat] = seq;
     lastHeard = turn.transcript;
     activeRole = _roleFor(turn);
-    if (echo) {
-      final line = VoiceLine(speaker: 'Vos', text: turn.transcript);
-      _brunoLines[turn.jobId] = line;
-      if (_brunoLines.length > 40) _brunoLines.remove(_brunoLines.keys.first);
-      _addLine(line);
+    if (said != null) {
+      _settleLine(
+          said, turn.roleId, voiceTurnKey(turn.jobId, fromBruno: true));
+      // He named another role («Tesorero, …») or answered its question: his
+      // words are in that chat, so the screen goes there with him.
+      if (separateChats &&
+          from != null &&
+          from == selectedRoleId &&
+          turn.roleId != from) {
+        selectedRoleId = turn.roleId;
+      }
     }
-    _pending.add(_PendingReply(turn, DateTime.now(), _turnSeq));
+    _pending.add(_PendingReply(turn, DateTime.now(), seq));
     statusText = _thinkingText();
   }
 
@@ -683,13 +982,21 @@ class VoiceModeController extends ChangeNotifier {
     final clean = text.trim();
     if (clean.isEmpty) return;
     final jobId = pending.turn.jobId;
-    final line = _replyLines[jobId];
+    final key = voiceTurnKey(jobId, fromBruno: false);
+    final line = _replyLines[jobId] ??
+        _chat(role.id).where((l) => l.key == key).firstOrNull;
     if (line == null) {
       final created = VoiceLine(
-          speaker: role.name, text: clean, roleId: role.id, jobId: jobId);
+          speaker: role.name,
+          text: clean,
+          roleId: role.id,
+          jobId: jobId,
+          key: key);
       _replyLines[jobId] = created;
-      _addLine(created);
+      _addLine(created, role.id);
+      _markNew(role.id);
     } else {
+      _replyLines[jobId] = line;
       line.text = clean;
     }
     if (reading) lastReply = clean;
@@ -1063,7 +1370,7 @@ class VoiceModeController extends ChangeNotifier {
 
   /// Send the turn: the end of the live stream, or the whole file.
   Future<VoiceTurn> _submit(XFile file, Uint8List tail, _LiveStream? stream,
-      {String? continues, int? voicedMs}) async {
+      {String? roleId, String? continues, int? voicedMs}) async {
     final id = stream?.opening == null ? null : await stream!.opening;
     if (stream != null) await stream.upload;
     if (id != null && stream != null && !stream.failed) {
@@ -1076,10 +1383,11 @@ class VoiceModeController extends ChangeNotifier {
               .takeBytes();
       try {
         return await _backend.finishStream(id, last,
-            roleId: selectedRoleId,
+            roleId: roleId,
             output: _output,
             continues: continues,
-            voicedMs: voicedMs);
+            voicedMs: voicedMs,
+            ownChat: _ownChat(roleId));
       } on VoiceNothingHeard {
         rethrow; // The whole file would only be noise too.
       } catch (_) {
@@ -1089,11 +1397,16 @@ class VoiceModeController extends ChangeNotifier {
       unawaited(_backend.cancelStream(id).catchError((_) {}));
     }
     return _backend.sendTurn(file,
-        roleId: selectedRoleId,
+        roleId: roleId,
         output: _output,
         continues: continues,
-        voicedMs: voicedMs);
+        voicedMs: voicedMs,
+        ownChat: _ownChat(roleId));
   }
+
+  /// Reading, Bruno only knows what is on screen. Listening, he may be
+  /// answering a notice another role just said aloud.
+  bool _ownChat(String? roleId) => separateChats && reading && roleId != null;
 
   /// Wait before the one retry of a turn that did not reach the Bridge.
   Duration retryDelay = const Duration(milliseconds: 800);
@@ -1166,13 +1479,15 @@ class VoiceModeController extends ChangeNotifier {
       Future<VoiceTurn?>? previous,
       {int? voicedMs, required int recordedMs}) async {
     String? continuesJob;
+    // The role on screen when he stopped talking, even if he changes it now.
+    final from = selectedRoleId;
     try {
       if (previous != null) continuesJob = (await previous)?.jobId;
       _heardNothing = false;
       VoiceTurn turn;
       try {
         turn = await _submit(file, tail, stream,
-            continues: continuesJob, voicedMs: voicedMs);
+            roleId: from, continues: continuesJob, voicedMs: voicedMs);
       } on VoiceNothingHeard {
         rethrow;
       } catch (_) {
@@ -1181,16 +1496,18 @@ class VoiceModeController extends ChangeNotifier {
         await Future<void>.delayed(retryDelay);
         if (_disposed) return null;
         turn = await _backend.sendTurn(file,
-            roleId: selectedRoleId,
+            roleId: from,
             output: _output,
             continues: continuesJob,
-            voicedMs: voicedMs);
+            voicedMs: voicedMs,
+            ownChat: _ownChat(from));
       }
       if (_disposed) return turn;
       final replaced = turn.replacesJobId;
       if (replaced != null) _supersede(replaced);
       liveHeard = null;
-      _accept(turn, echo: true);
+      final said = VoiceLine(speaker: 'Vos', text: turn.transcript);
+      _accept(turn, said: said, from: from);
       return turn;
     } on VoiceNothingHeard {
       // Only silence or noise (or a phrase made up from it): nothing is sent.
@@ -1231,10 +1548,14 @@ class VoiceModeController extends ChangeNotifier {
     _superseded.add(jobId);
     _pending.removeWhere((p) => p.turn.jobId == jobId);
     _queue.removeWhere((u) => u.jobId == jobId);
-    final reply = _replyLines.remove(jobId);
-    if (reply != null) lines.remove(reply);
-    final said = _brunoLines.remove(jobId);
-    if (said != null) lines.remove(said);
+    _replyLines.remove(jobId);
+    final keys = <String>{
+      voiceTurnKey(jobId, fromBruno: true),
+      voiceTurnKey(jobId, fromBruno: false),
+    };
+    for (final chat in _chats.values) {
+      chat.removeWhere((l) => keys.contains(l.key));
+    }
   }
 
   /// Metrics of something Bruno said that did not become a turn (no audio,
@@ -1309,7 +1630,7 @@ class VoiceModeController extends ChangeNotifier {
         final turn = await _backend.openResult(notice.id,
             via: 'auto', output: _output);
         results = results.where((r) => r.id != notice.id).toList();
-        _accept(turn, echo: false);
+        _accept(turn);
         _notify();
         return;
       }
@@ -1317,14 +1638,16 @@ class VoiceModeController extends ChangeNotifier {
           speaker: speaker.name,
           text: notice.speech.trim(),
           roleId: speaker.id,
-          noticeId: notice.mode == VoiceNoticeMode.semi ? notice.id : null);
+          noticeId: notice.mode == VoiceNoticeMode.semi ? notice.id : null,
+          key: voiceNoticeKey(notice.id));
       if (notice.mode == VoiceNoticeMode.semi) {
-        _clearOptions();
+        _clearOptions(speaker.id);
         noticeLine.options = const <String>[noticeYes, noticeNo];
       }
-      _addLine(noticeLine);
+      _addLine(noticeLine, speaker.id);
       // The screen shows who brings it (unless Bruno picked a role himself).
       if (selectedRoleId == null) activeRole = speaker;
+      _markNew(speaker.id);
       _queue.add(_Utterance(speaker, notice.speech.trim(),
           noticeId: notice.id));
       if (!_speaking && !_speechDetected) unawaited(_drainSpeech());
@@ -1341,6 +1664,7 @@ class VoiceModeController extends ChangeNotifier {
         now.difference(_lastResultsCheck!) >= noticeEvery) {
       unawaited(refreshResults());
     }
+    unawaited(_checkAwaiting());
     if (_pending.isEmpty) {
       await _checkNotice();
       return;
@@ -1446,14 +1770,15 @@ class VoiceModeController extends ChangeNotifier {
             : (state.spokenText?.trim().isNotEmpty ?? false)
                 ? state.spokenText!
                 : (state.response ?? 'Listo.'));
+    _markNew(role.id);
     // The role asked for a decision: quick answers under its reply, unless
     // Bruno already said something else after this question.
     final line = _replyLines[jobId];
     if (state.status == 'completed' &&
         state.options.length >= 2 &&
         line != null &&
-        pending.seq == _turnSeq) {
-      _clearOptions();
+        pending.seq == _turnSeq[_chatKey(role.id)]) {
+      _clearOptions(role.id);
       line.options = List<String>.unmodifiable(state.options.take(4));
     }
     if (state.spokenText != null && state.status == 'completed') {
@@ -1565,7 +1890,9 @@ class VoiceModeController extends ChangeNotifier {
   }
 
   void _notify() {
-    if (!_disposed) notifyListeners();
+    if (_disposed) return;
+    _markSeen();
+    notifyListeners();
   }
 
   @override

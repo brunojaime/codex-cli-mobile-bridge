@@ -276,7 +276,11 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
       case VoicePhase.thinking:
         return c.statusText ?? 'Pensando…';
       case VoicePhase.speaking:
-        return 'Hablando';
+        // Another role may be saying its notice over this chat.
+        final talking = c.activeRole;
+        return talking == null || talking.id == c.currentRoleId
+            ? 'Hablando'
+            : 'Habla ${talking.name}';
       case VoicePhase.paused:
         if (c.typing) return c.statusText ?? 'Escribí tu mensaje';
         return '${c.statusText ?? 'Micrófono apagado'} · tocá para seguir';
@@ -353,7 +357,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     final roleId = c.currentRoleId;
     final start = widget.onStartCall;
     if (roleId == null || start == null) return;
-    final ok = await start(roleId, c.activeRole?.name);
+    final ok = await start(roleId, c.currentRole?.name);
     if (!mounted) return;
     if (ok) {
       await Navigator.of(context).maybePop();
@@ -374,7 +378,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
           animation: Listenable.merge(<Listenable>[_controller, _pulse]),
           builder: (context, _) {
             final c = _controller;
-            final role = c.activeRole;
+            final role = c.currentRole;
             final color = role?.color ?? const Color(0xFF4F8DFD);
             return SafeArea(
               child: Semantics(
@@ -458,6 +462,9 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                     SizedBox(height: c.reading ? 2 : 8),
                     Expanded(
                       child: _Conversation(
+                          // A new list per role: it always opens at the end.
+                          key: ValueKey('voice-chat-${c.currentRoleId}'),
+                          roleName: role?.name,
                           lines: c.lines,
                           roles: c.roles,
                           reading: c.reading,
@@ -1168,11 +1175,14 @@ class _CompactVoiceBar extends StatelessWidget {
 /// The written conversation, newest at the bottom.
 class _Conversation extends StatelessWidget {
   const _Conversation(
-      {required this.lines,
+      {super.key,
+      this.roleName,
+      required this.lines,
       required this.roles,
       this.reading = false,
       this.onOption});
 
+  final String? roleName;
   final List<VoiceLine> lines;
   final List<VoiceRole> roles;
 
@@ -1186,9 +1196,9 @@ class _Conversation extends StatelessWidget {
   Widget build(BuildContext context) {
     if (lines.isEmpty) {
       if (!reading) return const SizedBox.shrink();
-      return const Center(
-        child: Text('Acá vas a leer la charla con el equipo',
-            style: TextStyle(color: Colors.white38, fontSize: 16)),
+      return Center(
+        child: Text('Acá vas a leer la charla con ${roleName ?? 'el equipo'}',
+            style: const TextStyle(color: Colors.white38, fontSize: 16)),
       );
     }
     final items = lines.reversed.toList();
@@ -1387,6 +1397,14 @@ class _RoleChips extends StatelessWidget {
   /// Bluetooth audio connected: hands-free, a role change keeps the mic on.
   final bool carMode;
 
+  String? _tooltip(VoiceRole role, int pending) {
+    final parts = <String>[
+      if (controller.hasUnread(role.id)) 'mensaje nuevo',
+      if (pending > 0) '$pending pendientes',
+    ];
+    return parts.isEmpty ? null : '${role.name}: ${parts.join(', ')}';
+  }
+
   @override
   Widget build(BuildContext context) {
     final roles = controller.roles;
@@ -1402,12 +1420,22 @@ class _RoleChips extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 4),
               child: ChoiceChip(
                 key: ValueKey('voice-role-${role.id}'),
-                tooltip: (counts[role.id] ?? 0) > 0
-                    ? '${role.name}: ${counts[role.id]} pendientes'
-                    : null,
+                tooltip: _tooltip(role, counts[role.id] ?? 0),
                 label: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
+                    // New message: a speech bubble before the name, so it is
+                    // not taken for the pending count (a number after it).
+                    if (controller.hasUnread(role.id)) ...<Widget>[
+                      Icon(
+                        Icons.mark_chat_unread,
+                        key: ValueKey('voice-role-new-${role.id}'),
+                        size: 18,
+                        color: _newMessage,
+                        semanticLabel: 'Mensaje nuevo',
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                     Text(role.name),
                     if ((counts[role.id] ?? 0) > 0) ...<Widget>[
                       const SizedBox(width: 6),
@@ -1533,6 +1561,7 @@ class _Caption extends StatelessWidget {
 }
 
 const Color _sendGreen = Color(0xFF2FBF71);
+const Color _newMessage = Color(0xFFFFC857);
 const Color _callBlue = Color(0xFF3B6FD8);
 
 /// Where the replies sound: Altavoz, Auricular and (connected) Bluetooth.
