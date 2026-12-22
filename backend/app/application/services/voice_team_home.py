@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from backend.app.application.services import fleet_service as fs
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 CHATS_EVERY_SECONDS = 60.0
 CHAT_LINES = 40
+STALE_AFTER_SECONDS = 120.0
 SEND_WAIT_SECONDS = 12.0
 MESSAGE_LIMIT = 10000
 
@@ -138,6 +140,7 @@ class TeamSourceSync:
         self._sleep = sleep
         self._chats_at: dict[str, float] = {}
         self._offline: set[str] = set()
+        self._read_at: dict[str, datetime] = {}
         delegation.attach_remote(self.send)
 
     def run(self) -> None:
@@ -146,10 +149,22 @@ class TeamSourceSync:
             try:
                 self._sync(team)
                 self._offline.discard(team.host)
+                self._read_at[team.host] = datetime.now(timezone.utc)
             except fs.FleetHttpError as exc:
                 if team.host not in self._offline:
                     self._offline.add(team.host)
                     logger.warning("equipo: %s no responde (%s)", team.label, exc)
+
+    def health(self) -> list[dict]:
+        """De cada equipo, si contesta y de cuándo es lo último que se trajo."""
+        now = datetime.now(timezone.utc)
+        rows = []
+        for team in self._sources():
+            at = self._read_at.get(team.host)
+            fresh = at is not None and (now - at).total_seconds() < STALE_AFTER_SECONDS
+            rows.append({"label": team.label, "at": at,
+                         "ok": fresh and team.host not in self._offline})
+        return rows
 
     def _sync(self, team: RemoteTeam) -> None:
         # Si la flota retomó acá un chat de allá, desde ahora es de acá.
