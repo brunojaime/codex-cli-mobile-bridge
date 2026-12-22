@@ -224,7 +224,8 @@ TEAM_RULES = (
 # Una vez por sesión, también en las que ya estaban abiertas.
 CONNECTOR_RULES = (
     "Datos reales de Nienfos, sólo lectura. Cuando Bruno pregunte por algo de "
-    "esto, consultalo antes de responder; no lo hagas por tu cuenta ni en cada "
+    "esto, consultalo antes de responder, y de nuevo si vuelve a preguntar: lo "
+    "leído antes puede haber cambiado. No lo hagas por tu cuenta ni en cada "
     "mensaje:\n"
     "  curl -sG {bridge_url}/voice/connectors/<cuál> --data-urlencode '<filtro>=<valor>'\n"
     "- bridge: ejecuciones que esperan decisión, en curso y sin ver (rol).\n"
