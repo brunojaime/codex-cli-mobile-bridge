@@ -925,6 +925,9 @@ class MessageService:
     def list_messages(self, session_id: str) -> list[ChatMessage]:
         return self._repository.list_messages(session_id)
 
+    def list_recent_messages(self, session_id: str, *, limit: int) -> list[ChatMessage]:
+        return self._repository.list_recent_messages(session_id, limit=limit)
+
     def get_transcript_window(
         self,
         session_id: str,

@@ -174,12 +174,14 @@ from backend.app.api.schemas import (
     SpeechRequest,
     VoiceRoleResponse,
     VoiceTextTurnRequest,
+    VoiceDropReport,
     VoiceDelegationMessageRequest,
     VoiceDelegationReplyResponse,
     VoiceDelegationRequest,
     VoiceExecutionRequest,
     VoiceResultOpenRequest,
     VoiceSettingsRequest,
+    VoiceHistoryResponse,
     VoiceJobResponse,
     VoiceTurnResponse,
     SddActivityResponse,
@@ -339,12 +341,20 @@ from backend.app.application.services.voice_delegation_service import (
     DelegationService,
     ROLE_NAMES as VOICE_DELEGATION_ROLES,
 )
+from backend.app.application.services.voice_speech_guard import (
+    analyze_audio_file,
+    analyze_pcm,
+    configure_drop_log,
+    drop_log_path,
+    log_drop,
+)
 from backend.app.application.services.voice_stream_service import (
     SAMPLE_RATE as VOICE_STREAM_SAMPLE_RATE,
     VoiceStreamService,
 )
 from backend.app.application.services.voice_mode_service import (
     VoiceModeService,
+    role_by_id,
 )
 from backend.app.infrastructure.speech.edge_synthesizer import (
     EdgeSpeechSynthesizer,
@@ -400,6 +410,7 @@ _BACKEND_FEATURES = {
     "voice_delegation_v1": True,
     "voice_executions_v1": True,
     "voice_stream_v1": True,
+    "voice_history_v1": True,
     "video_preview_v1": True,
     "video_transcription_v1": True,
     "project_factory": True,
@@ -8134,7 +8145,14 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
             ),
             delegation=delegation,
             bridge_url=f"http://127.0.0.1:{settings.api_port}",
+            speech_detector=(
+                analyze_audio_file if settings.voice_mode_speech_guard else None
+            ),
         )
+        if drop_log_path() is None:
+            configure_drop_log(
+                Path(settings.voice_mode_state_path).parent / "logs" / "voice-drops.jsonl"
+            )
         _VOICE_MODE_SERVICES[id(container)] = service
         _start_voice_rotation_loop(service)
         if delegation is not None:
@@ -8205,6 +8223,7 @@ def _voice_turn_response(turn) -> VoiceTurnResponse:
         job_id=turn.job_id,
         delegation_action=turn.delegation_action,
         delegation_id=turn.delegation_id,
+        replaces_job_id=getattr(turn, "replaces_job_id", None),
     )
 
 
@@ -8217,11 +8236,28 @@ async def list_voice_roles(
     return [VoiceRoleResponse(**role) for role in roles]
 
 
+@router.get("/voice/history", response_model=VoiceHistoryResponse)
+async def get_voice_history(
+    role: str | None = None,
+    limit: int = Query(default=40, ge=1, le=80),
+    container: AppContainer = Depends(get_container),
+) -> VoiceHistoryResponse:
+    """The last lines of each role's chat (or only [role]'s), newest last."""
+    service = _voice_mode_service(container)
+    if role is not None and role_by_id(role) is None:
+        raise HTTPException(status_code=422, detail="Rol desconocido.")
+    chats = await run_in_threadpool(lambda: service.history(role_id=role, limit=limit))
+    return VoiceHistoryResponse(roles=chats)
+
+
 @router.post("/voice/turn", response_model=VoiceTurnResponse, status_code=202)
 async def post_voice_turn(
     audio: UploadFile = File(...),
     role_id: str | None = Form(default=None),
     output: str | None = Form(default=None),
+    continues: str | None = Form(default=None),
+    voiced_ms: int | None = Form(default=None),
+    own_chat: bool = Form(default=False),
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     service = _voice_mode_service(container)
@@ -8237,6 +8273,9 @@ async def post_voice_turn(
             content_type=audio.content_type,
             forced_role_id=role_id,
             output=output,
+            continues=continues,
+            client_voiced_ms=voiced_ms,
+            own_chat=own_chat,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -8260,6 +8299,9 @@ def _voice_stream_service(container: AppContainer) -> VoiceStreamService:
         service = VoiceStreamService(
             transcribe=container.audio_transcriber.transcribe,
             language=container.settings.voice_mode_language,
+            speech_detector=(
+                analyze_pcm if container.settings.voice_mode_speech_guard else None
+            ),
         )
         _VOICE_STREAMS[id(container)] = service
     return service
@@ -8307,15 +8349,23 @@ async def finish_voice_stream(
     request: Request,
     role_id: str | None = None,
     output: str | None = None,
+    continues: str | None = None,
+    voiced_ms: int | None = None,
+    own_chat: bool = False,
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     voice = _voice_mode_service(container)
     service = _voice_stream_service(container)
     body = await _voice_stream_body(request, container)
     try:
-        transcript = await run_in_threadpool(service.finish, stream_id, body)
+        transcript = await run_in_threadpool(
+            lambda: service.finish(stream_id, body, client_voiced_ms=voiced_ms)
+        )
         turn = await run_in_threadpool(
-            voice.submit_text, transcript, forced_role_id=role_id, output=output
+            lambda: voice.submit_text(
+                transcript, forced_role_id=role_id, output=output, continues=continues,
+                own_chat=own_chat,
+            )
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Voice stream not found.") from exc
@@ -8362,10 +8412,34 @@ async def post_voice_turn_text(
             forced_role_id=payload.role_id,
             output=payload.output,
             origin=payload.origin,
+            continues=payload.continues,
+            own_chat=payload.own_chat,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _voice_turn_response(turn)
+
+
+@router.post("/voice/drops", status_code=204)
+async def post_voice_drop(
+    payload: VoiceDropReport,
+    container: AppContainer = Depends(get_container),
+) -> Response:
+    """The phone discarded (or lost) something Bruno said: metrics only, no audio."""
+    _voice_mode_service(container)  # 404 when voice mode is disabled
+    log_drop(
+        payload.reason,
+        source="phone",
+        dropped=payload.dropped,
+        recorded_ms=payload.recorded_ms,
+        voiced_ms=payload.voiced_ms,
+        level_db=payload.level_db,
+        noise_floor_db=payload.noise_floor_db,
+        app_build=payload.app_build,
+        mode=payload.mode,
+        detail=payload.detail,
+    )
+    return Response(status_code=204)
 
 
 @router.get("/voice/board")
