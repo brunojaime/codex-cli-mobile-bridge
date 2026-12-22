@@ -266,6 +266,37 @@ RESULT_BLOCK = (
     "POST {bridge_url}/voice/executions/{id}/message."
 )
 
+REMOTE_RESULT_NOTE = (
+    "\nEsta ejecución corre en la {label}, no acá: sus archivos y commits están "
+    "allá. Lo que le mandes por esa misma dirección llega a su chat original. No "
+    "la lances de nuevo acá."
+)
+
+# Una pregunta de la charla que quedó abierta en otra máquina: no hay ejecución.
+REMOTE_QUESTION_BLOCK = (
+    "Esto se lo preguntaste a Bruno charlando en la {label} y no te contestó. No "
+    "hay ninguna ejecución corriendo por esto. Lo que él te había dicho: "
+    "{request}\nTu pregunta (textual):\n<<<\n{content}\n>>>\nEquipo ahora vive acá: "
+    "si te da la orden explícita, lanzala como cualquier ejecución nueva. Antes "
+    "fijate si mientras tanto ya se resolvió."
+)
+
+REMOTE_CHAT_SYSTEM = (
+    "Resumís la charla que Bruno tuvo con {name} de Nienfos en otra máquina, para "
+    "que el mismo rol la conozca desde acá. Castellano, texto plano, sin markdown, "
+    "hasta 200 palabras, con dos partes: «Hablaron:» con temas, decisiones y qué se "
+    "lanzó, con nombres de proyectos; y «Sin contestar:» con lo que el rol le "
+    "preguntó o propuso y Bruno todavía no respondió (o «nada»). No inventes nada y "
+    "no copies claves, correos ni teléfonos."
+)
+REMOTE_CHAT_PART = (
+    "Lo que Bruno charló con vos en la {label}, hasta el {at} (resumen; allá siguen "
+    "sus ejecuciones, no las repitas acá):\n{summary}"
+)
+REMOTE_CHAT_MAX_AGE = timedelta(days=7)
+# Mientras Bruno charla allá no se resume cada mensaje.
+REMOTE_CHAT_EVERY = timedelta(minutes=5)
+
 COMPACT_SYSTEM = (
     "Compactás una charla por voz entre Bruno y {name} de Nienfos. Recién se "
     "lanzaron ejecuciones (abajo): su detalle ya lo tiene el chat de cada "
@@ -539,6 +570,7 @@ class VoiceModeService:
             parts.append(
                 f"Lo que venían hablando antes (resumen de la charla anterior):\n{carried}"
             )
+        parts.extend(self._remote_chat_parts(role.id, session_id, state))
         if output == "read":
             parts.append(RICH_READ_RULES if rich else READ_RULES)
         else:
@@ -550,6 +582,61 @@ class VoiceModeService:
                 + self._delegation.board_context(role.id)
             )
         return "\n\n".join(parts)
+
+    # -- la charla del mismo rol en otra máquina -------------------------------
+    def _remote_chat_parts(self, role_id: str, session_id: str, state: dict) -> list[str]:
+        """Una vez por sesión, y de nuevo sólo si allá siguieron hablando."""
+        parts = []
+        for chat in (state.get("remote_chats") or {}).get(role_id, {}).values():
+            at = datetime.fromisoformat(chat["at"])
+            told = f"{session_id}|{chat['key']}"
+            if chat.get("told") == told or self._now() - at > REMOTE_CHAT_MAX_AGE:
+                continue
+            chat["told"] = told
+            parts.append(REMOTE_CHAT_PART.format(
+                label=chat["label"], at=at.astimezone().strftime("%d/%m a las %H:%M"),
+                summary=chat["summary"],
+            ))
+        return parts
+
+    def note_remote_chat(self, host: str, label: str, role_id: str, lines: list[dict]) -> bool:
+        """Guarda un resumen de lo que se habló con [role_id] en [host]."""
+        role = role_by_id(role_id)
+        last = lines[-1] if lines else None
+        if role is None or last is None or last["status"] == "pending":
+            return False
+        if self._now() - datetime.fromisoformat(last["at"]) > REMOTE_CHAT_MAX_AGE:
+            return False
+        key = f"{last.get('job_id') or last.get('notice_id') or ''}@{last['at']}"
+        saved = (self._load_state().get("remote_chats") or {}).get(role_id, {}).get(host)
+        if saved and (
+            saved["key"] == key
+            or self._now() - datetime.fromisoformat(saved["noted_at"]) < REMOTE_CHAT_EVERY
+        ):
+            return False
+        said = [
+            f"{'Bruno' if line['from_bruno'] else role.name}: "
+            f"{' '.join(line['text'].split())[:SUMMARY_MESSAGE_CHARS]}"
+            for line in lines if line["text"].strip()
+        ]
+        if last.get("options"):
+            said.append(f"(Le ofreció contestar: {' | '.join(last['options'])}. No contestó.)")
+        # El modelo tarda: fuera del candado.
+        summary = None
+        if self._summary_model is not None:
+            summary = self._summary_model(
+                REMOTE_CHAT_SYSTEM.format(name=f"el rol {role.name}"),
+                "\n".join(said), SUMMARY_TIMEOUT_SECONDS,
+            )
+        summary = (summary or "").strip() or "Lo último:\n" + "\n".join(l[:400] for l in said[-6:])
+        with self._lock:
+            state = self._load_state()
+            state.setdefault("remote_chats", {}).setdefault(role_id, {})[host] = {
+                "label": label, "key": key, "at": last["at"], "summary": summary,
+                "noted_at": self._now().isoformat(),
+            }
+            self._save_state(state)
+        return True
 
     # -- rotation ------------------------------------------------------------
     def _role_idle(self, role_id: str, state: dict) -> bool:
@@ -1081,6 +1168,9 @@ class VoiceModeService:
         via = via if via in RESULT_RULES else "manual"
         text = (text or "").strip()
         project = result.get("project_name") or "el proyecto"
+        asking = f"Ver resultado de {project}"
+        if result.get("kind") == "question":
+            asking = f"Ver la pregunta que me hiciste en la {result.get('origin_label')}"
         with self._lock:
             state = self._load_state()
             if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
@@ -1097,9 +1187,17 @@ class VoiceModeService:
                 or "(sin texto)",
                 bridge_url=self._bridge_url,
             )
+            if result.get("kind") == "question":
+                block = REMOTE_QUESTION_BLOCK.format(
+                    label=result.get("origin_label"),
+                    request=short_text(result.get("request") or "", 600) or "(nada)",
+                    content=result.get("content") or "",
+                )
+            elif result.get("origin_label"):
+                block += REMOTE_RESULT_NOTE.format(label=result["origin_label"])
             rules = RESULT_RULES[via].format(project=project)
             asked = f"\n\nBruno dice: {text}" if text else ""
-            message = text or (transcript or f"Ver resultado de {project}")
+            message = text or transcript or asking
             job = self._message_service.submit_message(
                 message,
                 session_id=session_id,
@@ -1115,7 +1213,7 @@ class VoiceModeService:
         return VoiceTurn(
             role=role,
             role_source="result",
-            transcript=transcript or text or f"Ver resultado de {project}",
+            transcript=transcript or text or asking,
             message=message,
             session_id=session_id,
             job_id=job.id,

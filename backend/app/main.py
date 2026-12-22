@@ -194,6 +194,11 @@ def _configure_background_workers(app: FastAPI, container: AppContainer) -> None
         outbox = await asyncio.to_thread(get_outbox, container)
         await asyncio.to_thread(outbox.wake)
 
+    @app.on_event("startup")
+    async def start_team_home() -> None:
+        from backend.app.api.routes import start_team_home as start
+        await asyncio.to_thread(start, container)
+
     @app.on_event("shutdown")
     async def close_message_outbox() -> None:
         if container.message_outbox_service is not None:

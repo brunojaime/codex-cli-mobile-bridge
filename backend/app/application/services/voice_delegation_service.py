@@ -22,6 +22,7 @@ pedido más la charla textual de la que salió, y guarda un *pin* en el tablero.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import re
 import threading
@@ -29,6 +30,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Iterable
 from uuid import uuid4
 
@@ -72,6 +74,12 @@ MAX_PENDING = 60
 MAX_SEEN = 30
 SPOKEN_LIMIT = 320
 RESULT_CONTENT_CHARS = 12000
+# Resultados de otros equipos ya traídos: lo archivado no vuelve a aparecer.
+MAX_REMOTE_KNOWN = 600
+# Una pregunta de la charla de un rol más vieja que esto ya no espera respuesta.
+QUESTION_MAX_AGE = timedelta(days=7)
+QUESTION = "question"
+OPENED_RESULT_PREFIX = "Ver resultado de "
 
 GENERIC_TOKENS = {
     "nienfos", "web", "app", "apps", "com", "prueba", "sync", "proyecto", "the",
@@ -539,6 +547,12 @@ def _parse(value: str | None) -> datetime | None:
         return None
 
 
+def _same_text(one: str | None, other: str | None) -> bool:
+    """El mismo final contado por los dos equipos."""
+    a, b = (" ".join((text or "").split())[-2000:] for text in (one, other))
+    return bool(a) and a == b
+
+
 def _status(value) -> str:
     return str(getattr(value, "value", value) or "")
 
@@ -567,6 +581,8 @@ class DelegationService:
         self._lock = threading.RLock()
         self._summary_cache: dict[str, str] = {}
         self._summary_requests: list[tuple[str, dict, str]] | None = None
+        # Manda la respuesta de Bruno a una ejecución que corre en otro equipo.
+        self._remote_sender: Callable[[dict, str, str], None] | None = None
 
     # -- estado durable ----------------------------------------------------------
     def _load(self) -> dict:
@@ -664,6 +680,8 @@ class DelegationService:
             "clients": d.get("clients") or [],
             "created_at": d["created_at"],
             "updated_at": d["updated_at"],
+            "origin_host": d.get("origin_host"),
+            "origin_label": d.get("origin_label"),
         }
 
     def get(self, delegation_id: str) -> dict | None:
@@ -683,8 +701,9 @@ class DelegationService:
         def line(d: dict) -> str:
             extra = d.get("question") or d.get("summary") or ""
             flag = " [resultado sin ver]" if d["id"] in pending else ""
+            where = f" · corre en la {d['origin_label']}" if d.get("origin_label") else ""
             return (
-                f"- id {d['id']} · {d['project_name']} · {d['status_text']}{flag}: "
+                f"- id {d['id']} · {d['project_name']}{where} · {d['status_text']}{flag}: "
                 f"{short_request(d['request'], 90)}"
                 + (f" — {short_request(extra, 140)}" if extra else "")
             )
@@ -816,6 +835,9 @@ class DelegationService:
         message = (message or "").strip()
         if not message:
             raise ValueError("Mensaje vacío.")
+        remote = self._remote_record(delegation_id)
+        if remote is not None:
+            return self._forward_remote(remote, message, by_role=by_role)
         with self._lock:
             data = self._synced()
             record = next((d for d in data["delegations"] if d["id"] == delegation_id), None)
@@ -855,6 +877,312 @@ class DelegationService:
                 record["session_id"],
                 record["id"],
             )
+
+    # -- ejecuciones de otros equipos ----------------------------------------------
+    # Corren y terminan donde se lanzaron. Acá se guarda el pin y el resultado con
+    # el mismo id de allá, así un aviso del otro equipo abre el mismo pendiente.
+    def attach_remote(self, sender: Callable[[dict, str, str], None]) -> None:
+        self._remote_sender = sender
+
+    @staticmethod
+    def _record(data: dict, delegation_id: str | None) -> dict | None:
+        return next((d for d in data["delegations"] if d["id"] == delegation_id), None)
+
+    @staticmethod
+    def _latest_notice(data: dict, delegation_id: str) -> dict | None:
+        mine = [n for n in data["notices"] if n.get("delegation_id") == delegation_id]
+        return max(mine, key=lambda n: n.get("created_at") or "", default=None)
+
+    def _remote_record(self, delegation_id: str) -> dict | None:
+        with self._lock:
+            record = self._record(self._load(), delegation_id)
+            return dict(record) if record and record.get("origin_host") else None
+
+    def _forward_remote(self, record: dict, message: str, *, by_role: str | None) -> LaunchResult:
+        if self._remote_sender is None:
+            raise ValueError(f"Esa ejecución corre en la {record['origin_label']} y no puedo llegar.")
+        role = record.get("role") or DEFAULT_ROLE
+        with self._lock:
+            latest = self._latest_notice(self._load(), record["id"])
+        after = (latest or {}).get("id") or record.get("updated_at")
+        digest = hashlib.sha256(f"{record['id']}|{after}|{message}".encode()).hexdigest()
+        key = f"equipo-{digest[:40]}"
+        text = FOLLOW_UP_BRIEF.format(
+            role_from=ROLE_FROM.get(role, ROLE_FROM[DEFAULT_ROLE]),
+            extra=ROLE_EXTRA.get(role, ""),
+            message=message,
+        )
+        # Fuera del candado: la red puede tardar.
+        self._remote_sender(record, text, key)
+        busy = record["status"] == WORKING
+        with self._lock:
+            data = self._load()
+            current = self._record(data, record["id"])
+            if current is not None:
+                current.update(
+                    status=WORKING, question=None, remote_submission=key,
+                    updated_at=_iso(self._now()),
+                )
+                self._mark_seen(data, record["id"], role_id=by_role or role)
+                self._save(data)
+        where = f"{record['project_name']}, que corre en la {record['origin_label']}"
+        return LaunchResult(
+            "forwarded",
+            f"Se lo pasé a la ejecución de {where}. "
+            + ("Lo toma apenas termine lo que está haciendo." if busy else "Te aviso cuando termine."),
+            record["session_id"],
+            record["id"],
+        )
+
+    def missing_decisions(self, board: list[dict], results: list[dict]) -> bool:
+        """Hay algo esperando a Bruno cuyo texto todavía no se trajo."""
+        fetched = {n.get("delegation_id") for n in results}
+        with self._lock:
+            data = self._load()
+            return any(
+                item["status"] == WAITING
+                and item["id"] not in fetched
+                and self._latest_notice(data, item["id"]) is None
+                for item in board
+            )
+
+    def import_remote(
+        self, host: str, label: str, *, board: list[dict], results: list[dict]
+    ) -> list[str]:
+        """Suma lo de otro equipo una sola vez. Devuelve los resultados que Bruno
+        ya vio acá y allá siguen sin ver."""
+        seen_here: list[str] = []
+        with self._lock:
+            data = self._load()
+            before = json.dumps(data, sort_keys=True)
+            known: list[str] = data.setdefault("remote_known", [])
+            unseen = {n.get("delegation_id") for n in results if not n.get("seen_at")}
+            for item in reversed(board):  # De la más vieja a la más nueva.
+                record = self._record(data, item["id"])
+                if record is None:
+                    if item["status"] not in {WORKING, WAITING} and item["id"] not in unseen:
+                        continue
+                    if f"{host}:{item['id']}" in known and item["status"] != WORKING \
+                            and item["id"] not in unseen:
+                        continue  # Ya salió del tablero de acá.
+                    record = {
+                        key: item.get(key) for key in (
+                            "id", "project", "project_name", "kind", "role", "request",
+                            "session_id", "status", "summary", "question", "clients",
+                            "created_at", "updated_at",
+                        )
+                    } | {
+                        "workspace_path": "", "origin_session_id": None, "last_job_id": None,
+                        "seen_message_id": None, "origin_host": host, "origin_label": label,
+                        "remote_updated_at": item["updated_at"],
+                    }
+                    data["delegations"].append(record)
+                    known.append(f"{host}:{item['id']}")
+                    continue
+                if record.get("origin_host") != host or record.get("remote_submission"):
+                    continue  # De acá, o esperando lo que Bruno contestó.
+                if record.get("remote_updated_at") == item["updated_at"] \
+                        or item["updated_at"] <= (record.get("settled_here") or ""):
+                    continue  # Nada nuevo, o es de antes de lo que ya cerró acá.
+                if item["status"] == WORKING and record["status"] != WORKING:
+                    self._mark_seen(data, record["id"])  # Lo siguieron allá.
+                record.update(
+                    status=item["status"], summary=item.get("summary"),
+                    question=item.get("question"), clients=item.get("clients") or [],
+                    updated_at=item["updated_at"], remote_updated_at=item["updated_at"],
+                )
+            for remote in sorted(results, key=lambda n: n.get("created_at") or ""):
+                record = self._record(data, remote.get("delegation_id"))
+                if record is None or record.get("origin_host") != host:
+                    continue
+                local = next(
+                    (n for n in data["notices"]
+                     if remote["id"] == n["id"] or remote["id"] in (n.get("origin_ids") or [])),
+                    None,
+                )
+                waiting = record["status"] == WAITING and remote.get("kind") == "decision"
+                if local is not None:
+                    if local.get("seen_at") and not remote.get("seen_at"):
+                        seen_here.append(remote["id"])
+                    elif remote.get("seen_at") and not local.get("seen_at") and not waiting:
+                        self._close_notice(local)  # La vio en el otro equipo.
+                    continue
+                if remote["id"] in known:
+                    if not remote.get("seen_at"):
+                        seen_here.append(remote["id"])
+                    continue
+                if remote.get("seen_at") and not (
+                    waiting and self._latest_notice(data, record["id"]) is None
+                    and remote["id"] == max(
+                        (n for n in results if n.get("delegation_id") == record["id"]),
+                        key=lambda n: n.get("created_at") or "",
+                    )["id"]
+                ):
+                    continue
+                known.append(remote["id"])
+                latest = self._latest_notice(data, record["id"])
+                if latest is not None and _same_text(latest.get("content"), remote.get("content")):
+                    latest.setdefault("origin_ids", []).append(remote["id"])
+                    continue
+                self._mark_seen(data, record["id"])
+                data["notices"].append(self._remote_notice(
+                    host, label, remote,
+                    # Lo que ya le habían contado allá no se vuelve a anunciar.
+                    announced=_iso(self._now()) if remote.get("seen_at") else None,
+                ))
+            for record in data["delegations"]:
+                # Su texto ya no está en el otro equipo: queda al menos la pregunta.
+                if (
+                    record.get("origin_host") == host and record["status"] == WAITING
+                    and f"{record['id']}-pide" not in known
+                    and self._latest_notice(data, record["id"]) is None
+                ):
+                    known.append(f"{record['id']}-pide")
+                    question = record.get("question") or "Espera tu decisión."
+                    data["notices"].append(self._remote_notice(host, label, {
+                        "id": f"{record['id']}-pide", "delegation_id": record["id"],
+                        "session_id": record["session_id"], "project_name": record["project_name"],
+                        "role_id": record["role"], "kind": "decision", "summary": question,
+                        "speech": f"{record['project_name']} necesita que decidas: {question}",
+                        "request": record["request"], "content": question,
+                        "created_at": record["updated_at"],
+                    }, announced=_iso(self._now())))
+            data["remote_known"] = known[-MAX_REMOTE_KNOWN:]
+            if json.dumps(data, sort_keys=True) != before:
+                self._save(data)
+        return seen_here
+
+    def _remote_notice(self, host: str, label: str, source: dict, *, announced: str | None) -> dict:
+        return {
+            "id": source["id"],
+            "delegation_id": source.get("delegation_id"),
+            "session_id": source.get("session_id"),
+            "project_name": source.get("project_name"),
+            "role_id": source.get("role_id") or DEFAULT_ROLE,
+            "kind": source.get("kind") or "finished",
+            "done": bool(source.get("done")),
+            "speech": source.get("speech") or "",
+            "summary": source.get("summary") or "",
+            "request": source.get("request") or "",
+            "content": source.get("content") or "",
+            "created_at": source.get("created_at") or _iso(self._now()),
+            "announced_at": announced,
+            "seen_at": None,
+            "delivered_at": announced,
+            "origin_host": host,
+            "origin_label": label,
+        }
+
+    def _close_notice(self, notice: dict) -> None:
+        now = _iso(self._now())
+        for key in ("seen_at", "announced_at", "delivered_at"):
+            notice[key] = notice.get(key) or now
+
+    def remote_deliveries(self, host: str) -> list[dict]:
+        """Respuestas de Bruno que todavía esperan el final en [host]."""
+        with self._lock:
+            return [
+                dict(d) for d in self._load()["delegations"]
+                if d.get("origin_host") == host and d.get("remote_submission")
+            ]
+
+    def settle_remote(
+        self, delegation_id: str, submission: str, *, status: str, content: str
+    ) -> None:
+        """Terminó allá lo que Bruno contestó desde acá."""
+        with self._lock:
+            data = self._load()
+            record = self._record(data, delegation_id)
+            if record is None or record.get("remote_submission") != submission:
+                return
+            record["remote_submission"] = None
+            record["settled_here"] = _iso(self._now())
+            latest = self._latest_notice(data, delegation_id)
+            if latest is None or not _same_text(latest.get("content"), content):
+                self._settle(data, record, SimpleNamespace(id=None, content=content), status)
+            self._save(data)
+
+    def adopt_remote(self, host: str, adoptions: list[dict]) -> None:
+        """La flota retomó acá un chat de [host]: su ejecución ya es de esta casa."""
+        moved = {
+            a.get("origin_session_id"): a.get("session_id")
+            for a in adoptions if a.get("origin") == host and a.get("session_id")
+        }
+        if not moved:
+            return
+        with self._lock:
+            data = self._load()
+            changed = False
+            for record in data["delegations"]:
+                target = moved.get(record["session_id"])
+                if (
+                    record.get("origin_host") != host or not target
+                    or self._messages.get_session(target) is None
+                ):
+                    continue
+                record.update(session_id=target, status=WORKING, origin_host=None,
+                              origin_label=None, remote_submission=None,
+                              updated_at=_iso(self._now()))
+                changed = True
+            if changed:
+                self._save(data)
+
+    def import_question(self, host: str, label: str, role_id: str, lines: list[dict]) -> None:
+        """Lo último que un rol le preguntó a Bruno en otro equipo y quedó sin contestar."""
+        last = lines[-1] if lines else None
+        open_question = (
+            last is not None and role_id in ROLE_NAMES and not last["from_bruno"]
+            and last["status"] == "completed" and bool(last.get("options"))
+            and not last.get("notice_id")
+            and self._now() - (_parse(last["at"]) or self._now()) <= QUESTION_MAX_AGE
+        )
+        notice_id = None
+        if open_question:
+            seed = f"{host}|{role_id}|{last.get('job_id') or last['at']}"
+            notice_id = "q" + hashlib.sha256(seed.encode()).hexdigest()[:11]
+        with self._lock:
+            data = self._load()
+            changed = False
+            for notice in data["notices"]:
+                if (
+                    notice.get("kind") == QUESTION and notice.get("origin_host") == host
+                    and self._role_of(notice) == role_id and notice["id"] != notice_id
+                    and not notice.get("seen_at")
+                ):
+                    self._close_notice(notice)  # La contestó o siguió hablando allá.
+                    changed = True
+            known: list[str] = data.setdefault("remote_known", [])
+            if notice_id and notice_id not in known and not self._asks_about_result(
+                data, host, role_id, lines
+            ):
+                asked = next((l["text"] for l in reversed(lines[:-1]) if l["from_bruno"]), "")
+                options = " | ".join(last["options"])
+                data["notices"].append(self._remote_notice(host, label, {
+                    "id": notice_id, "session_id": last.get("session_id"),
+                    "project_name": f"Charla con {ROLE_NAMES[role_id]}", "role_id": role_id,
+                    "kind": QUESTION, "summary": spoken_excerpt(last["text"]),
+                    "speech": f"Te quedó una pregunta de {ROLE_NAMES[role_id]} sin contestar.",
+                    "request": asked,
+                    "content": f"{last['text']}\n\nRespuestas que te ofreció: {options}",
+                    "created_at": last["at"],
+                }, announced=_iso(self._now())))
+                known.append(notice_id)
+                data["remote_known"] = known[-MAX_REMOTE_KNOWN:]
+                changed = True
+            if changed:
+                self._save(data)
+
+    def _asks_about_result(self, data: dict, host: str, role_id: str, lines: list[dict]) -> bool:
+        """La pregunta es la de una ejecución que ya está en la lista: no va dos veces."""
+        said = next((l["text"] for l in reversed(lines[:-1]) if l["from_bruno"]), "")
+        if not said.startswith(OPENED_RESULT_PREFIX):
+            return False
+        name = said[len(OPENED_RESULT_PREFIX):].strip()
+        return any(
+            n.get("origin_host") == host and self._role_of(n) == role_id
+            and n.get("project_name") == name and not n.get("seen_at")
+            for n in data["notices"]
+        )
 
     # -- seguimiento del hijo ------------------------------------------------------
     def refresh(self) -> list[dict]:
@@ -918,6 +1246,8 @@ class DelegationService:
         finished: list[tuple[dict, object, str]] = []
         now = self._now()
         for record in data["delegations"]:
+            if record.get("origin_host"):
+                continue  # Corre en otro equipo: lo trae `import_remote`.
             if record["status"] in SETTLED_STATES:
                 # Bruno también puede escribir en el chat de ejecución desde la app.
                 updated = _parse(record["updated_at"]) or now
@@ -1009,6 +1339,8 @@ class DelegationService:
             "seen_at": None,
             # Compatibilidad con la app 1.0.0+202 (avisos de a uno).
             "delivered_at": None,
+            "origin_host": record.get("origin_host"),
+            "origin_label": record.get("origin_label"),
         }
         data["notices"].append(notice)
         return notice
@@ -1057,6 +1389,8 @@ class DelegationService:
             "created_at": n.get("created_at"),
             "announced_at": n.get("announced_at"),
             "seen_at": n.get("seen_at"),
+            "origin_host": n.get("origin_host"),
+            "origin_label": n.get("origin_label"),
         }
 
     @staticmethod
@@ -1165,6 +1499,8 @@ class DelegationService:
         name = notice.get("project_name") or "un proyecto"
         role_name = ROLE_NAMES.get(self._role_of(notice), "")
         intro = f"Te habla {role_name}. " if role_name else ""
+        if notice.get("origin_label"):
+            name = f"{name}, de la {notice['origin_label']}"
         if mode == "semi":
             what = "una decisión que te pide" if notice.get("kind") == "decision" else "la respuesta de"
             return f"{intro}Me llegó {what} {name}. ¿Querés que la veamos?"
