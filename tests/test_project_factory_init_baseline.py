@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from fixtures.requirements import needs_flutter
 from backend.app.application.services.project_factory_service import (
     ProjectFactoryService,
 )
@@ -30,6 +31,7 @@ from backend.app.domain.entities.project_management import (
 from backend.app.infrastructure.config.settings import Settings
 
 
+@needs_flutter
 def test_frontend_baseline_generates_and_verifies_flutter_contracts(
     tmp_path: Path,
 ) -> None:
@@ -70,6 +72,7 @@ def test_frontend_baseline_generates_and_verifies_flutter_contracts(
     ).status == ProjectFactoryInitPhaseStatus.QUEUED
 
 
+@needs_flutter
 def test_frontend_baseline_uses_real_project_factory_draft_contract(
     tmp_path: Path,
 ) -> None:
@@ -182,6 +185,7 @@ def test_frontend_baseline_blocks_unconfirmed_guided_intake_contract(
     assert not (tmp_path / "projects/moldegom").exists()
 
 
+@needs_flutter
 def test_frontend_baseline_existing_workspace_is_verified_idempotently(
     tmp_path: Path,
 ) -> None:
@@ -220,6 +224,7 @@ def test_frontend_baseline_blocks_missing_flutter_baseline(tmp_path: Path) -> No
     )
 
 
+@needs_flutter
 def test_frontend_baseline_blocks_mock_or_local_preview_runtime(
     tmp_path: Path,
 ) -> None:
@@ -275,6 +280,7 @@ def test_frontend_baseline_svelte_skips_android_and_installable_phases(
     assert capabilities.metadata["supportsBridgeInstallableApp"] is False
 
 
+@needs_flutter
 def test_frontend_baseline_persists_after_reload(tmp_path: Path) -> None:
     service = _service(tmp_path)
     job = _job(service)

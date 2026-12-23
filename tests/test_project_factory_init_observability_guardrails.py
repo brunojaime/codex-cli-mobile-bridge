@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
+from fixtures.requirements import needs_flutter
 from backend.app.application.services.project_factory_generator_service import (
     ProjectFactoryGeneratorService,
 )
@@ -90,6 +91,7 @@ def test_init_state_transitions_recovery_and_phase_ordering(
     assert cancelled.completion_state.value == "cancelled"
 
 
+@needs_flutter
 def test_ready_context_requires_no_blockers_even_when_context_pack_exists(
     tmp_path: Path,
 ) -> None:

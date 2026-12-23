@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -278,6 +279,15 @@ def test_verify_android_release_apk_checks_output_metadata(tmp_path: Path) -> No
         encoding="utf-8",
     )
 
+    # Un aapt propio: el del SDK del equipo rechaza este APK de mentira.
+    aapt = tmp_path / "bin" / "aapt"
+    aapt.parent.mkdir()
+    aapt.write_text(
+        "#!/bin/sh\n"
+        "echo \"package: name='io.github.brunojaime.codexmobilebridge.dev'\"\n"
+    )
+    aapt.chmod(0o755)
+
     result = subprocess.run(
         [
             ".venv/bin/python",
@@ -293,6 +303,7 @@ def test_verify_android_release_apk_checks_output_metadata(tmp_path: Path) -> No
         capture_output=True,
         text=True,
         timeout=30,
+        env={**os.environ, "PATH": f"{aapt.parent}{os.pathsep}{os.environ['PATH']}"},
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
