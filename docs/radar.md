@@ -13,10 +13,11 @@ fichas para probar ─ de a tres ───────────────�
   fuente es punto de partida: sólo cuenta como nuevo lo de los últimos 7 días. Sin novedades, no hay trabajo ni gasto.
 - **Fuente caída:** figura en `fuentes_no_leidas` con el motivo y se reintenta al otro día. A la tercera, avisa. Una respuesta sin
   ítems también es «no leída».
-- **Semanal abierta:** parte de necesidades. El Bridge rechaza la entrega si menos de un tercio de las búsquedas es exploración libre, si
+- **Semanal abierta:** sólo si la [búsqueda propia](busqueda.md) está apagada: encendida, explora ella y le suma fuentes al radar. Parte de necesidades. El Bridge rechaza la entrega si menos de un tercio de las búsquedas es exploración libre, si
   menos de la mitad de lo evaluado lo encontró el radar, o si más de la mitad de las búsquedas ya se habían hecho.
 - **Fichas:** probar (con fuente oficial), observar (con fecha o condición: con fecha, vuelve sola) o descartar con motivo. Como mucho dos
   propuestas por proveedor y pasada. Lo ya evaluado no entra de nuevo sin decir qué cambió.
+- **Frente:** una etiqueta libre para agrupar. No limita qué se lee.
 - **Fuentes que no aportan:** con menos de una útil cada diez, pasan a leerse cada 3 días y después cada 7. Las de seguridad, siempre
   a diario.
 - **Avisos:** lo urgente, lo que quedó adoptado y un resumen por semana. Nada más.
