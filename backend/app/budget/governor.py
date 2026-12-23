@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -33,6 +33,9 @@ READY, RUNNING, PAUSED, DONE, STUCK, OUT = "lista", "corriendo", "en_pausa", "he
 OVERRUN = 2.0                                                          # Pasarse hasta acá sale de lo automático de mañana.
 LEFTOVER = 2.0                                                         # Con esto o más sin usar y la cola vacía, se avisa.
 SESSION_LIMIT = 85
+STALE = timedelta(minutes=45)                                          # Sin lecturas en este rato, tampoco sigue lo que corre.
+QUICK = timedelta(minutes=3)                                           # Fallar antes de esto no es culpa del trabajo.
+BRUNO_USD = .2                                                         # Consumo que no es automático, reciente: hay alguien usando Claude.
 RULES = (
     "Presupuesto semanal de Claude: cada día hay 10 puntos para los chats de Bruno y el resto para trabajo automático en dev, que "
     "sale de una cola. Si pregunta cuánto queda, qué está corriendo o qué sigue: curl -s {url}/voice/budget (el reparto entre "
@@ -98,7 +101,7 @@ class Governor:
                  last_chat: Callable[[set[str]], datetime | None] = lambda _skip: None, provider: Callable[[str], str | None] = lambda _s: None,
                  opportunities: Callable[[], list[dict]] = list, decide: Callable[[str, str, str], object] = lambda *_: None,
                  usage: Callable[[], tuple[list[Reading], dict]] = usage_history, local: Callable[[], list | None] = local_ledger,
-                 remote: Callable[[str], list | None] = remote_ledger, restarting: Callable[[], bool] | None = None) -> None:
+                 remote: Callable[[str], list | None] = remote_ledger, restarting: Callable[[], int | None] | None = None) -> None:
         self._delegation, self._config, self._now, self._notify = delegation, config, now, notify
         self._last_chat, self._provider, self._opportunities, self._decide = last_chat, provider, opportunities, decide
         self._usage, self._local, self._remote, self._restarting = usage, local, remote, restarting or _restart_waiting
@@ -113,7 +116,7 @@ class Governor:
         self._db.executescript(
             "CREATE TABLE IF NOT EXISTS queue(id TEXT PRIMARY KEY, title TEXT, why TEXT, evidence TEXT, done TEXT, size TEXT, project TEXT, source TEXT,"
             " state TEXT, prio REAL, delegation TEXT, chat TEXT, sessions TEXT DEFAULT '[]', usd REAL DEFAULT 0, points REAL DEFAULT 0,"
-            " tries INTEGER DEFAULT 0, note TEXT DEFAULT '', created TEXT, started TEXT, ended TEXT);"
+            " tries INTEGER DEFAULT 0, launched TEXT, note TEXT DEFAULT '', created TEXT, started TEXT, ended TEXT);"
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);")
 
     # -- configuración -----------------------------------------------------------
@@ -139,6 +142,7 @@ class Governor:
     def pause(self, *, stop: bool = False) -> None:
         with self._lock:
             self._meta("pausa", "si")
+            self.follow()
             for item in self._items(RUNNING) if stop else []:
                 self._stop(item, "Lo pausó Bruno")
 
@@ -163,6 +167,11 @@ class Governor:
             raise ValueError("Falta algo: título, por qué, evidencia, tamaño (chico, medio o grande) y cuándo está terminado.")
         id = id or uid("cola", fields["title"], fields["done"])[:10]
         with self._lock:
+            old = self._db.execute("SELECT state FROM queue WHERE id=?", (id,)).fetchone()
+            if old and old["state"] == OUT:
+                return self.change(id, "reintentar")
+            if old and source != "motor":
+                raise ValueError(f"Ese trabajo ya está: {old['state'].replace('_', ' ')}.")
             prio = self._db.execute("SELECT " + ("MIN(prio)-1" if first else "MAX(prio)+1") + " FROM queue WHERE state IN (?,?)", (READY, PAUSED)).fetchone()[0] or 1
             self._db.execute("INSERT OR IGNORE INTO queue(id,title,why,evidence,done,size,project,source,state,prio,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                              (id, *(fields[k] for k in ("title", "why", "evidence", "done")), size, project or self._rule()["proyecto"], source, READY, prio, iso(self._now())))
@@ -170,6 +179,7 @@ class Governor:
 
     def change(self, id: str, action: str) -> dict:
         with self._lock:
+            self.follow()
             row = self._db.execute("SELECT * FROM queue WHERE id=?", (id,)).fetchone()
             if row is None:
                 raise KeyError(id)
@@ -229,13 +239,13 @@ class Governor:
 
     def measure(self) -> Budget:
         readings, self._state = self._usage()
-        for item in self._items(RUNNING):
-            session = self._provider(item["chat"]) if item["chat"] else None
+        for item in self._items(RUNNING, DONE, STUCK, PAUSED):
             known = json.loads(item["sessions"])
+            session = self._provider(item["chat"]) if item["chat"] and (item["state"] == RUNNING or not known) else None
             if session and session not in known:
                 self._set(item["id"], sessions=json.dumps([*known, session]))
         spends = self._spends()
-        budget = compute(readings, spends, self._now(), last_chat=self._last_chat(self._automatic_chats()), chats=float(self._rule()["chats"]))
+        budget = compute(readings, spends, self._now(), last_chat=self._someone(spends or []), chats=float(self._rule()["chats"]))
         self._budget = budget
         if spends is not None and budget.usd_per_point:
             recent = iso(self._now() - timedelta(hours=1))
@@ -245,6 +255,14 @@ class Governor:
                 if usd > item["usd"]:
                     self._set(item["id"], usd=round(usd, 3), points=round((item["points"] or 0) + (usd - item["usd"]) / budget.usd_per_point, 2))
         return budget
+
+    def _someone(self, spends: list[Spend]) -> datetime | None:
+        """La última señal de que Bruno está usando Claude: un mensaje en este Bridge, o consumo que no es automático en cualquier máquina."""
+        recent = [s for s in spends if not s.automatic and s.at + timedelta(seconds=2 * ledger.BUCKET) > self._now()]
+        said = self._last_chat(self._automatic_chats())
+        if sum(s.usd for s in recent) < BRUNO_USD:
+            return said
+        return max(filter(None, [said, min(self._now(), max(s.at for s in recent) + timedelta(seconds=ledger.BUCKET))]))
 
     def _automatic_chats(self) -> set[str]:
         with self._lock:
@@ -265,9 +283,32 @@ class Governor:
         window = next((b["porcentaje"] for b in self._state.get("barras") or [] if b.get("clave") == SESSION_BAR), 0)
         if window >= SESSION_LIMIT:
             return "La ventana de 5 horas está casi llena: espero a que se renueve."
-        if self._restarting():
+        if self._restarting() is not None:
             return "El Bridge está esperando para reiniciarse."
+        until = self._meta("espera")
+        if until and self._now() < datetime.fromisoformat(until):
+            return f"Claude rechazó los últimos trabajos: pruebo de nuevo a las {datetime.fromisoformat(until).astimezone(ART):%H:%M}."
         return ""
+
+    def _must_yield(self) -> bool:
+        """Un reinicio espera y lo único que queda corriendo es lo automático."""
+        active = self._restarting()
+        return active is not None and active <= len(self._items(RUNNING))
+
+    def _stumble(self) -> None:
+        """Claude no atiende (límite, sesión, caída): espera cada vez más, hasta dos horas, sin gastar la cola."""
+        times = int(self._meta("tropiezos") or 0) + 1
+        self._meta("tropiezos", str(times))
+        self._meta("espera", iso(self._now().astimezone(timezone.utc) + timedelta(minutes=min(120, 5 * 2 ** times))))
+
+    def _why_stop(self, budget: Budget) -> str:
+        if self._state.get("creditos") == "on":
+            return "Se encendió el consumo extra pago"
+        if budget.read_at and self._now() - budget.read_at > STALE and not (budget.reset and self._now() >= budget.reset):
+            return "Hace rato que no hay dato de uso"
+        if self._must_yield():
+            return "El Bridge espera para reiniciarse"
+        return "Se terminó lo automático de hoy" if budget.ok and self._too_much(budget) else ""
 
     def tick(self) -> None:
         if not self.active:
@@ -278,8 +319,9 @@ class Governor:
             budget = self.measure()
             self._take_opportunities()
             running = self._items(RUNNING)
-            if budget.ok and running and self._too_much(budget):
-                self._stop(running[-1], "Se terminó lo automático de hoy")
+            stop = self._why_stop(budget) if running else ""
+            if stop:
+                self._stop(running[-1], stop)
                 return
             why = self.blocked()
             if why or not budget.ok:
@@ -289,8 +331,10 @@ class Governor:
             waiting = self._items(READY, PAUSED)
             if len(running) < int(self._rule()["simultaneas"]) and len(running) + others < 3:
                 fits = next((i for i in waiting if self.estimate(i) <= room), None)
+                if fits is None and waiting and budget.days_left == 1 and room >= .5:
+                    fits = min(waiting, key=self.estimate)  # Hoy se pierde lo que no se use: empieza y sigue la semana que viene.
                 if fits is not None:
-                    self._launch(fits)
+                    self._launch(fits, room)
                     return
             if not waiting and not running and budget.auto_left >= LEFTOVER:
                 self._empty(budget)
@@ -300,23 +344,25 @@ class Governor:
         reserve = budget.free - budget.chats_left - budget.chats_today * (budget.days_left - 1)
         return budget.auto_left < -OVERRUN or reserve < 0 or budget.free <= 1
 
-    def _launch(self, item: dict) -> None:
-        now = iso(self._now())
+    def _launch(self, item: dict, room: float) -> None:
+        now, points = iso(self._now()), min(self.estimate(item), room)
         try:
             if item["delegation"]:
                 self._delegation.continue_automatic(item["delegation"], CONTINUE)
-                self._set(item["id"], state=RUNNING, note="")
+                self._set(item["id"], state=RUNNING, note="", launched=now)
                 return
-            brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=self.estimate(item))
+            brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points)
             launched = self._delegation.launch(item["project"], brief, role="ingeniera", automatic=item["title"])
-            self._set(item["id"], state=RUNNING, delegation=launched.delegation_id, chat=launched.session_id, started=now)
+            self._set(item["id"], state=RUNNING, delegation=launched.delegation_id, chat=launched.session_id, started=now, launched=now)
         except Exception as exc:  # noqa: BLE001 - un trabajo que no arranca no frena a los demás.
             log.error("lanzar %s: %s", item["id"], type(exc).__name__)
-            self._set(item["id"], state=STUCK, note=f"No arrancó: {clean(str(exc), 160)}", ended=now)
+            tries = item["tries"] + 1
+            self._set(item["id"], tries=tries, note=f"No arrancó: {clean(str(exc), 160)}", **({"state": STUCK, "ended": now} if tries >= 5 else {}))
+            self._stumble()
 
     def _stop(self, item: dict, why: str) -> None:
-        self._delegation.stop_automatic(item["delegation"])
-        self._set(item["id"], state=PAUSED, note=why, ended=iso(self._now()))
+        if self._delegation.stop_automatic(item["delegation"]):
+            self._set(item["id"], state=PAUSED, note=why, ended=iso(self._now()))
 
     def follow(self) -> None:
         """Pasa a la cola lo que hicieron los chats: terminó, se frenó, falló o espera a Bruno."""
@@ -328,6 +374,12 @@ class Governor:
             if status == WORKING:
                 continue
             note = clean((work or {}).get("question") or (work or {}).get("summary") or "", 300)
+            quick = self._now() - datetime.fromisoformat(item["launched"] or item["started"]) < QUICK
+            if status == FAILED and work and quick:
+                self._set(item["id"], state=PAUSED, note=note, ended=now)
+                self._stumble()
+                continue
+            self._meta("tropiezos", "0")
             if status == FINISHED:
                 self._set(item["id"], state=DONE, note=note, ended=now)
                 if item["source"] == "motor":
@@ -336,7 +388,7 @@ class Governor:
                 self._set(item["id"], state=PAUSED, tries=item["tries"] + 1, note=note, ended=now)
             else:
                 self._set(item["id"], state=STUCK, note=("Espera una decisión: " if status == WAITING else "") + note, ended=now)
-        for item in self._items(STUCK):  # Bruno contestó o el chat siguió: vuelve a contarse.
+        for item in self._items(STUCK, PAUSED):  # Bruno contestó o lo siguió él desde el chat: vuelve a contarse.
             if board.get(item["delegation"], {}).get("status") == WORKING:
                 self._set(item["id"], state=RUNNING, ended=None)
 
@@ -370,8 +422,9 @@ class Governor:
                       "nota": "El total sale de la pantalla de uso; el reparto entre chats y automático es una estimación por los registros de cada chat."}
 
 
-def _restart_waiting() -> bool:
+def _restart_waiting() -> int | None:
+    """Cuántos trabajos espera el reinicio pendiente; ``None`` si no hay ninguno."""
     try:
-        return time.time() - RESTART_FLAG.stat().st_mtime < 90
-    except OSError:
-        return False
+        return int(RESTART_FLAG.read_text() or 0) if time.time() - RESTART_FLAG.stat().st_mtime < 90 else None
+    except (OSError, ValueError):
+        return None
