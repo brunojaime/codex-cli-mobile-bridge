@@ -63,7 +63,7 @@ from backend.app.application.services.voice_delegation_service import (  # noqa:
     offer_answer,
 )
 from backend.app.application.services.role_mail import NO as MAIL_NO, YES as MAIL_YES  # noqa: E402
-from backend.app.novelties.desk import ABOUT_MEMORY, ABOUT_NOTICES, OPEN_BLOCK, OPEN_RULES  # noqa: E402
+from backend.app.novelties.desk import asks_for, ABOUT_MEMORY, ABOUT_NOTICES, OPEN_BLOCK, OPEN_RULES  # noqa: E402
 
 
 def short_text(text: str, limit: int) -> str:
@@ -510,6 +510,12 @@ class VoiceModeService:
         said = normalize(self._last_bruno_words(session_id)) if session_id else ""
         if not ABOUT_MEMORY[action].search(said):
             raise PermissionError("Bruno no pidió cambiar eso: preguntáselo primero.")
+
+    def budget_order(self, role_id: str | None, action: str) -> None:
+        """Sumar trabajo automático o ponerlo a andar gasta cupo: lo tiene que ordenar Bruno, con palabras de esa acción."""
+        _, session_id = self._role_session_for(role_id)
+        if session_id is None or not asks_for(action, self._last_bruno_words(session_id)):
+            raise PermissionError("Bruno no ordenó eso: preguntáselo primero.")
 
     # -- state -------------------------------------------------------------
     def _load_state(self) -> dict:
