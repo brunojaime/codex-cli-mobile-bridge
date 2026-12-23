@@ -262,5 +262,35 @@ void main() {
           findsOneWidget);
       expect(find.text('Lun a mié: 9,67% por día'), findsOneWidget);
     });
+
+    testWidgets('con el regulador muestra el reparto, lo que corre y lo que sigue',
+        (tester) async {
+      final s = ClaudeUsageStatus.fromJson({
+        'barras': [
+          {'clave': 'w', 'nombre': 'Semana', 'porcentaje': 74, 'reinicia': thu2am}
+        ],
+        'presupuesto': {
+          'aviso': '',
+          'chats': {'quedan': 6.3},
+          'automatico': {'quedan': 19},
+          'corriendo': [
+            {'titulo': 'Arreglo A'}
+          ],
+          'sigue': [
+            {'titulo': 'Mejora B'},
+            {'titulo': 'Mejora C'}
+          ],
+        },
+      });
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(body: ClaudeUsageSheet(status: s, now: sunday)),
+      ));
+      expect(find.text('Quedan hoy para tus chats: 6,3%'), findsOneWidget);
+      expect(find.text('Quedan hoy para lo automático: 19%'), findsOneWidget);
+      expect(find.text('Corriendo: Arreglo A'), findsOneWidget);
+      expect(find.text('Sigue: Mejora B'), findsOneWidget);
+      expect(find.byKey(const ValueKey('usage-daily-budget')), findsNothing);
+      expect(ClaudeUsageSplit.fromJson({'chats': 3}), isNull);
+    });
   });
 }

@@ -66,6 +66,45 @@ class ClaudeUsageDay {
   }
 }
 
+/// Lo que reparte el regulador de cupo del Bridge: cuánto queda hoy para los chats
+/// y para el trabajo automático, qué está corriendo y qué sigue.
+class ClaudeUsageSplit {
+  const ClaudeUsageSplit({
+    required this.chatsLeft,
+    required this.automaticLeft,
+    this.running = const <String>[],
+    this.next,
+    this.notice = '',
+  });
+
+  final double chatsLeft;
+  final double automaticLeft;
+  final List<String> running;
+  final String? next;
+  final String notice;
+
+  static ClaudeUsageSplit? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final chats = json['chats'], automatic = json['automatico'];
+    if (chats is! Map || automatic is! Map) return null;
+    final chatsLeft = chats['quedan'], automaticLeft = automatic['quedan'];
+    if (chatsLeft is! num || automaticLeft is! num) return null;
+    List<String> titles(Object? items) => (items is List ? items : const [])
+        .whereType<Map>()
+        .map((i) => (i['titulo'] ?? '').toString())
+        .where((t) => t.isNotEmpty)
+        .toList();
+    final next = titles(json['sigue']);
+    return ClaudeUsageSplit(
+      chatsLeft: chatsLeft.toDouble(),
+      automaticLeft: automaticLeft.toDouble(),
+      running: titles(json['corriendo']),
+      next: next.isEmpty ? null : next.first,
+      notice: (json['aviso'] ?? '').toString(),
+    );
+  }
+}
+
 class ClaudeUsageStatus {
   const ClaudeUsageStatus({
     required this.bars,
@@ -73,6 +112,7 @@ class ClaudeUsageStatus {
     required this.lastAttemptAt,
     required this.history,
     this.days = const <ClaudeUsageDay>[],
+    this.split,
     this.error,
   });
 
@@ -81,6 +121,7 @@ class ClaudeUsageStatus {
   final DateTime? lastAttemptAt;
   final List<ClaudeUsagePoint> history;
   final List<ClaudeUsageDay> days;
+  final ClaudeUsageSplit? split;
   final String? error;
 
   /// La barra que manda: la más llena.
@@ -114,6 +155,7 @@ class ClaudeUsageStatus {
           .map(ClaudeUsageDay.fromJson)
           .whereType<ClaudeUsageDay>()
           .toList(),
+      split: ClaudeUsageSplit.fromJson(json['presupuesto']),
       error: json['error']?.toString(),
     );
   }
@@ -431,7 +473,10 @@ class ClaudeUsageSheet extends StatelessWidget {
             const SizedBox(height: 18),
             for (final bar in status.bars) ...[
               _UsageBarTile(bar: bar, now: ref),
-              if (bar.key == status.top?.key)
+              if (bar.key == status.top?.key && status.split != null) ...[
+                const SizedBox(height: 10),
+                _SplitLines(split: status.split!),
+              ] else if (bar.key == status.top?.key)
                 for (final budget in [
                   ClaudeDailyBudget.compute(status, bar, now: ref)
                 ])
@@ -867,6 +912,46 @@ class ClaudeDailyBudget {
 }
 
 String formatPercent2(double v) => v.toStringAsFixed(2).replaceAll('.', ',');
+
+String _points(double v) =>
+    v.toStringAsFixed(1).replaceAll('.', ',').replaceAll(RegExp(r',0$'), '');
+
+class _SplitLines extends StatelessWidget {
+  const _SplitLines({required this.split});
+
+  final ClaudeUsageSplit split;
+
+  @override
+  Widget build(BuildContext context) {
+    const label = TextStyle(fontSize: 12.5, color: AppPalette.textMuted);
+    const value = TextStyle(
+      fontSize: 12.5,
+      color: AppPalette.text,
+      fontWeight: FontWeight.w600,
+      fontFeatures: [FontFeature.tabularFigures()],
+    );
+    Widget line(String name, String text) => Padding(
+          padding: const EdgeInsets.only(bottom: 3),
+          child: Text.rich(TextSpan(children: <InlineSpan>[
+            TextSpan(text: name, style: label),
+            TextSpan(text: text, style: value),
+          ])),
+        );
+    return Column(
+      key: const ValueKey('usage-split'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        line('Quedan hoy para tus chats: ', '${_points(split.chatsLeft)}%'),
+        line('Quedan hoy para lo automático: ',
+            '${_points(split.automaticLeft)}%'),
+        for (final title in split.running) line('Corriendo: ', title),
+        if (split.next != null) line('Sigue: ', split.next!),
+        if (split.notice.isNotEmpty) Text(split.notice, style: label),
+        const Text('El reparto es una estimación.', style: label),
+      ],
+    );
+  }
+}
 
 class _DailyBudgetLines extends StatelessWidget {
   const _DailyBudgetLines({required this.budget});

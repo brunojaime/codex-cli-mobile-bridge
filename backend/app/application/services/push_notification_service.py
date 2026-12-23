@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
@@ -18,6 +19,7 @@ from uuid import uuid4
 
 from backend.app.application.services.voice_decision_options import strip_options
 from backend.app.application.services.voice_delegation_service import (
+    is_quiet,
     DEFAULT_ROLE,
     ROLE_LABELS,
     delegated_push_text,
@@ -352,6 +354,8 @@ class PushNotificationService:
                     getattr(self.settings, "voice_mode_delegation_state_path", None),
                     row["session_id"],
                 ) or {}
+                if meta.get("automatic") and is_quiet(datetime.now(timezone.utc)):
+                    raise PushError("Lo automático no avisa de noche.", 410)
                 role_id = meta.get("role_id") or row["origin_role"] or DEFAULT_ROLE
                 label = ROLE_LABELS.get(role_id)
                 if label:

@@ -20,6 +20,7 @@ un pin esperando el resultado, que vuelve a este mismo rol (``open_result``).
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import logging
 import re
@@ -627,9 +628,11 @@ class VoiceModeService:
                 told[role.id] = version
         if self._news is not None:
             told = state.setdefault("primed_news", {})
-            if told.get(role.id) != session_id:
-                parts.append(self._news.rules(self._bridge_url, role.id))
-                told[role.id] = session_id
+            rules = self._news.rules(self._bridge_url, role.id)
+            version = f"{session_id}:{hashlib.sha256(rules.encode()).hexdigest()[:8]}"  # Reglas nuevas se cuentan en la charla en curso.
+            if told.get(role.id) != version:
+                parts.append(rules)
+                told[role.id] = version
         if self._mails is not None:
             told = state.setdefault("primed_mails", {})
             if told.get(role.id) != session_id:

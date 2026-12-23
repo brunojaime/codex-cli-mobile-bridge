@@ -35,11 +35,16 @@ drain() {
     -d "{\"requested\":$1}" "$URL/maintenance/drain"
 }
 
+# Mientras se espera, el regulador de cupo no lanza trabajo nuevo: si no, nunca habría un rato libre.
+FLAG="$HOME/.cache/nienfos-presupuesto/reinicio-pendiente"
+trap 'rm -f "$HOME/.cache/nienfos-presupuesto/reinicio-pendiente"' EXIT
+
 deadline=$((SECONDS + MAX_WAIT))
 while :; do
   (( SECONDS < deadline )) || { log "timeout waiting for idle; nothing restarted"; exit 124; }
   active="$(curl -fsS -m 30 "$URL/maintenance/drain" | field active_job_count || echo unknown)"
   if [[ "$active" != "0" ]]; then
+    mkdir -p "${FLAG%/*}" && touch "$FLAG"
     sleep "$POLL"; continue
   fi
   log "idle; enabling drain"
