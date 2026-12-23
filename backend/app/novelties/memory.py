@@ -25,6 +25,8 @@ PROMISE, ASK = "promesa", "pedido"
 # Sólo el nombre exacto: «Santiago Fernández» o «el equipo de Sureste» son clientes.
 TEAM = frozenset(("bruno", "bruno jaime", "nienfos", "mariano", "mariano muratore", "santi", "santiago", "santiago dore", "nosotros", "yo",
                   "el equipo", "equipo", "encargado", "vendedora", "tesorero", "ingeniera"))
+_TEAM_WORDS = frozenset(w for t in TEAM for w in t.split()) - {"el"}
+_JOIN = frozenset("y e el la los con de del".split())
 # Palabras que están en cualquier título u origen y no identifican a nadie.
 GENERIC = frozenset("whatsapp mail correo grupo web demo reunion llamada meet resumen numero nombre sin cliente clientes nienfos bruno mariano santi "
                     "santiago equipo app sistema".split())
@@ -77,8 +79,10 @@ def person_key(name: str) -> str:
 
 
 def is_team(name: str) -> bool:
-    said = " ".join(plain(name).replace(",", " ").split())
-    return said in TEAM or "nienfos" in said.split()
+    """Es del equipo si nombra a Nienfos («Bruno (Nienfos)») o si todas sus palabras son del equipo («Bruno y Mariano»).
+    «Santiago Fernández» o «el equipo de Sureste» son clientes."""
+    said = {w for w in "".join(ch if ch.isalnum() else " " for ch in plain(name)).split()} - _JOIN
+    return bool(said) and ("nienfos" in said or said <= _TEAM_WORDS)
 
 
 def anonymous(name: str) -> bool:
