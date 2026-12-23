@@ -24,6 +24,7 @@ from backend.app.novelties.desk import CONFIG
 from backend.app.novelties.detector import Detector, read_config, single, utcnow
 from backend.app.novelties.inbox import Inbox
 from backend.app.novelties.interpreter import ClaudeReader
+from backend.app.novelties.scout import Scout
 
 HOME = Path(os.environ.get("NOVEDADES_DIR") or "~/.local/share/nienfos-novedades").expanduser()
 BRIDGE = os.environ.get("NOVEDADES_BRIDGE") or "http://127.0.0.1:8000"
@@ -67,6 +68,36 @@ def build(config: dict, bridge: str = BRIDGE) -> tuple[list, list]:
     return connectors, [a(mail_authentic(section("correo"))) if a is Mail else a() for a in ADAPTERS]
 
 
+def backfill(connectors: list, adapters: list, detector: Detector, deliver, id: str = "relevamientos", days: int = 45) -> dict:
+    """Lee los resúmenes de reuniones que ya existían y entrega sus compromisos en silencio. Las fechas pasadas quedan sin fecha:
+    no se sabe si ya se cumplieron y no corresponde alarmar por algo viejo."""
+    from backend.app.novelties.interpreter import interpret
+    from backend.app.novelties.model import LOG, uid
+
+    connector, adapter, now = next(c for c in connectors if c.id == id), next(a for a in adapters if a.id == id), utcnow()
+    poll = adapter.items(connector.read({"dias": str(days), "limite": "10"}).data, now, {})
+    lines = interpret(poll.items, lambda i: uid(id, i.key, i.state), detector._drafted, detector.allowed, detector.spent, today=now.date().isoformat())
+    today, rows, found = now.date().isoformat(), [], 0
+    for line in lines:
+        for c in line.commitments:
+            if c.get("due") and str(c["due"]) < today:
+                c["due"] = None
+        found += len(line.commitments)
+        rows.append(Detector._row(id, line) | {"level": LOG, "quiet": True})
+    saved = deliver({"source": id, "items": rows, "open": None}) if rows else {"nuevas": 0}
+    if found:
+        deliver({"source": id, "open": None, "items": [{
+            "uid": uid(id, f"repaso:{today}", "1"), "role": "vendedora", "level": "normal", "topic": "reuniones:resumenes",
+            "title": f"Cargué los compromisos de {sum(1 for l in lines if l.commitments)} reuniones grabadas: {found} en total",
+            "detail": "Preguntame qué compromisos tenés y decime cuáles ya están: los cierro o los corrijo."}]})
+    return {"reuniones": len(lines), "compromisos": found, **saved}
+
+
+def get(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=20) as answer:
+        return json.load(answer)
+
+
 def post(url: str, body: dict) -> dict:
     request = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(request, timeout=30) as answer:
@@ -75,12 +106,13 @@ def post(url: str, body: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="novedades")
-    parser.add_argument("modo", choices=("ensayo", "real", "estado", "una-vez"))
+    parser.add_argument("modo", choices=("ensayo", "real", "estado", "una-vez", "oportunidades", "repaso"))
     parser.add_argument("--sin-modelo", action="store_true")
     parser.add_argument("--solo", help="fuentes separadas por coma")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%d/%m %H:%M:%S", stream=sys.stdout)
-    trial = args.modo != "real" and not (args.modo == "estado" and not (HOME / "ensayo").exists())
+    trial = args.modo not in ("real", "oportunidades", "repaso") and not (args.modo == "estado" and not (HOME / "ensayo").exists())
+    trial = trial or (args.modo in ("oportunidades", "repaso") and os.environ.get("NOVEDADES_ENSAYO") == "1")
     home = HOME / "ensayo" if trial else HOME
     connectors, adapters = build(load_config())
     if args.solo:
@@ -95,7 +127,21 @@ def main(argv: list[str] | None = None) -> int:
     inbox = Inbox(home / "bandeja.sqlite3", lambda notice: write("aviso", notice)) if trial else None
     deliver = inbox.receive if inbox else lambda body: post(f"{BRIDGE}/voice/novelties", body)
     detector = Detector(connectors, deliver, path=home / "detector.sqlite3", config=lambda: read_config(CONFIG.expanduser()),
-                        model=None if args.sin_modelo else ClaudeReader(), adapters=adapters)
+                        model=None if args.sin_modelo else ClaudeReader(), adapters=adapters,
+                        pending=(lambda: []) if trial else lambda: get(f"{BRIDGE}/voice/commitments")["compromisos"])
+    scout = Scout(read=lambda: get(f"{BRIDGE}/voice/opportunities/senales"), deliver=lambda body: post(f"{BRIDGE}/voice/opportunities", body),
+                  model=None if args.sin_modelo else lambda name: ClaudeReader(model=name, timeout=240.0), state=home / "oportunidades.json",
+                  config=lambda: read_config(CONFIG.expanduser()), now=utcnow, spent=detector.spent, allowed=detector.allowed)
+    if args.modo == "repaso":
+        # Carga inicial, una vez: los compromisos de las reuniones ya grabadas. Quedan en el registro y se cuenta el total.
+        print(json.dumps(backfill(connectors, adapters, detector, deliver), ensure_ascii=False))
+        return 0
+    if args.modo == "oportunidades":
+        # Una pasada a pedido: muestra qué propondría. En «ensayo» no entrega nada.
+        if trial:
+            scout._deliver = lambda body: {"nuevas": len(body.get("oportunidades") or [])}
+        print(json.dumps(scout.run(force=True), ensure_ascii=False, indent=2))
+        return 0
     if args.modo == "estado":
         print(json.dumps(detector.status(), ensure_ascii=False, indent=2))
         return 0
@@ -126,6 +172,15 @@ def main(argv: list[str] | None = None) -> int:
                     if stop.wait(60):
                         return
             threading.Thread(target=reporting, daemon=True).start()
+        if not inbox:
+            def scouting() -> None:
+                while not stop.wait(600):
+                    try:
+                        if scout.due():
+                            logging.info("oportunidades: %s", scout.run()["resultado"])
+                    except Exception as exc:  # noqa: BLE001
+                        logging.error("oportunidades: %s", type(exc).__name__)
+            threading.Thread(target=scouting, daemon=True).start()
         detector.run(stop, note=note)
     return 0
 

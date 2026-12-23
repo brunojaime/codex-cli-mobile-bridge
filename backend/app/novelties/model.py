@@ -43,6 +43,16 @@ class Item:
     about: str = ""
     # Los identificadores que junta (varios mensajes en una línea).
     members: list[str] = field(default_factory=list)
+    # Con quién es el contacto (para la memoria de personas) y de dónde salió, en una línea.
+    person: str = ""
+    origin: str = ""
+    # Nombres de una reunión: la bandeja agrega en qué quedaron con esa gente.
+    people: list[str] = field(default_factory=list)
+    # Un texto largo (el resumen de una reunión): se lee entero, no sólo el final.
+    long: bool = False
+    # Lo que encontró el modelo, ya validado contra el texto: compromisos nuevos y los que se cumplieron.
+    commitments: list[dict] = field(default_factory=list)
+    fulfilled: list[dict] = field(default_factory=list)
 
 
 @dataclass(slots=True)
