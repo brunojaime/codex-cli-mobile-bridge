@@ -20,6 +20,7 @@ from backend.app.application.services.role_connectors import (
     CalendarConnector, ConnectorError, GestionConnector, MailConnector, Reading, load_config)
 from backend.app.application.services.role_connectors_ops import build_ops
 from backend.app.novelties.adapters import ADAPTERS, Mail
+from backend.app.novelties.closing import Closer
 from backend.app.novelties.dates import ART
 from backend.app.novelties.desk import CONFIG
 from backend.app.novelties.detector import Detector, read_config, single, utcnow
@@ -108,13 +109,13 @@ def post(url: str, body: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="novedades")
-    parser.add_argument("modo", choices=("ensayo", "real", "estado", "una-vez", "oportunidades", "repaso"))
+    parser.add_argument("modo", choices=("ensayo", "real", "estado", "una-vez", "oportunidades", "repaso", "cierres"))
     parser.add_argument("--sin-modelo", action="store_true")
     parser.add_argument("--solo", help="fuentes separadas por coma")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%d/%m %H:%M:%S", stream=sys.stdout)
-    trial = args.modo not in ("real", "oportunidades", "repaso") and not (args.modo == "estado" and not (HOME / "ensayo").exists())
-    trial = trial or (args.modo in ("oportunidades", "repaso") and os.environ.get("NOVEDADES_ENSAYO") == "1")
+    trial = args.modo not in ("real", "oportunidades", "repaso", "cierres") and not (args.modo == "estado" and not (HOME / "ensayo").exists())
+    trial = trial or (args.modo in ("oportunidades", "repaso", "cierres") and os.environ.get("NOVEDADES_ENSAYO") == "1")
     home = HOME / "ensayo" if trial else HOME
     connectors, adapters = build(load_config())
     if args.solo:
@@ -134,6 +135,13 @@ def main(argv: list[str] | None = None) -> int:
     scout = Scout(read=lambda: get(f"{BRIDGE}/voice/opportunities/senales"), deliver=lambda body: post(f"{BRIDGE}/voice/opportunities", body),
                   model=None if args.sin_modelo else lambda name: ClaudeReader(model=name, timeout=240.0), state=home / "oportunidades.json",
                   config=lambda: read_config(CONFIG.expanduser()), now=utcnow, spent=detector.spent, allowed=detector.allowed)
+    closer = Closer(commitments=lambda: get(f"{BRIDGE}/voice/commitments")["compromisos"], connectors=connectors,
+                    deliver=lambda body: post(f"{BRIDGE}/voice/closings", body), authentic=mail_authentic(load_config().get("correo") or {}),
+                    state=home / "cierres.json", config=lambda: read_config(CONFIG.expanduser()), now=utcnow)
+    if args.modo == "cierres":
+        # Una pasada a pedido. En «ensayo» muestra cada pendiente con su prueba y no entrega nada.
+        print(json.dumps(closer.look() if trial else closer.run(), ensure_ascii=False, indent=2))
+        return 0
     if args.modo == "repaso":
         # Carga inicial, una vez: los compromisos de las reuniones ya grabadas. Quedan en el registro y se cuenta el total.
         print(json.dumps(backfill(connectors, adapters, detector, deliver), ensure_ascii=False))
@@ -175,6 +183,15 @@ def main(argv: list[str] | None = None) -> int:
                         return
             threading.Thread(target=reporting, daemon=True).start()
         if not inbox:
+            def closing() -> None:
+                while not stop.wait(300):
+                    try:
+                        if closer.due():
+                            logging.info("cierres: %s", json.dumps(closer.run(), ensure_ascii=False))
+                    except Exception as exc:  # noqa: BLE001 - la marca del día ya se guardó: no insiste en bucle.
+                        logging.error("cierres: %s", type(exc).__name__)
+            threading.Thread(target=closing, daemon=True).start()
+
             def scouting() -> None:
                 while not stop.wait(600):
                     try:
