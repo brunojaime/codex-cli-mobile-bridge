@@ -58,7 +58,7 @@ class BadMemory(ValueError):
 
 def words(text: str) -> frozenset[str]:
     # Los números cuentan aunque sean cortos: «propuesta 1» y «propuesta 2» son cosas distintas.
-    return frozenset(w for w in plain(text).replace(",", " ").replace(".", " ").replace(":", " ").split()
+    return frozenset(w for w in "".join(ch if ch.isalnum() else " " for ch in plain(text)).split()
                      if (len(w) > 2 or any(ch.isdigit() for ch in w)) and w not in _STOP)
 
 
