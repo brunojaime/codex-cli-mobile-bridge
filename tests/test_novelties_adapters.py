@@ -120,8 +120,8 @@ def case_calendario():
 
 def case_gestion():
     f = Fake("gestion", {"vencidos": [], "por_vencer": [], "previstos_pasados_sin_emitir": []})
-    r = {"cliente": "Panadería", "concepto": "Abono", "vence": "2026-12-20", "importe": "ARS 10.000,00"}
-    return f, lambda: f.data["vencidos"].append(r), "Panadería debe ARS 10.000,00", "normal"
+    r = {"cliente": "Panadería", "concepto": "Abono", "vence": "2026-12-23", "importe": "ARS 10.000,00"}
+    return f, lambda: f.data["por_vencer"].append(r), "El miércoles 23/12 vence ARS 10.000,00 de Panadería", "normal"
 
 
 def case_mercadopago():

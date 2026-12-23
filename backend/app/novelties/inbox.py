@@ -259,7 +259,7 @@ class Inbox:
                                            "result": json.loads(r["result"]) if r["result"] else None}
 
     def still(self, covers: list[list[str]]) -> bool:
-        """Lo que cuenta un borrador sigue exactamente igual en la fuente: nadie pagó, contestó ni cambió la fecha o el importe."""
+        """Lo que cuenta un borrador sigue exactamente igual en la fuente: nadie contestó ni cambió la fecha."""
         with self._lock:
             return bool(covers) and all((row := self._db.execute("SELECT title FROM open WHERE key=?", (key,)).fetchone()) is not None
                                         and row["title"] == _text(title, 200) for key, title in covers)
@@ -324,9 +324,8 @@ def _notice_id(uids: list[str]) -> str:
 
 
 def _drafts(rows: list) -> int:
-    """Cuántos correos listos trae el aviso: varias deudas de un cliente van en uno solo."""
-    found = [json.loads(r["proposal"]) for r in rows if r["proposal"] and not r["answer"]]
-    return len({(p["about"], p["contact"] or str(p["covers"])) for p in found if p.get("type") == MAIL})
+    """Cuántos correos listos trae el aviso."""
+    return sum(json.loads(r["proposal"]).get("type") == MAIL for r in rows if r["proposal"] and not r["answer"])
 
 
 def _list(lines: list[str], show: int) -> str:

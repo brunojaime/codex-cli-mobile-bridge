@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from backend.app.application.services.role_connectors import ConnectorError, Reading, parse_at
 from backend.app.novelties.dates import ART, meeting_time, talks_about_meeting
-from backend.app.novelties.drafts import debt, guest_name, invitation
+from backend.app.novelties.drafts import guest_name, invitation
 from backend.app.novelties.model import COMING, LOG, NORMAL, URGENT, Item, Open, Poll, clean, is_suspicious, plain, uid
 
 MIN, HOUR = 60, 3600
@@ -273,6 +273,8 @@ class Calendar(Adapter):
 
 
 class Gestion(Adapter):
+    """Un cobro vencido no se le avisa a Bruno, sea de quien sea: el recordatorio le sale solo al cliente (decisión del 23/12/2026).
+    Tampoco va a «falta» ni al resumen. Si pregunta, el conector ``gestion`` lo sigue mostrando."""
     id, every, role = "gestion", 30 * MIN, "tesorero"
 
     def query(self, now, memo):
@@ -280,32 +282,15 @@ class Gestion(Adapter):
 
     def items(self, data, now, memo):
         poll, today = Poll(), now.astimezone(ART).date()
-
-        def late(client: str) -> dict | None:
-            """Todo lo vencido de ese cliente en un solo correo; vale mientras siga debiendo exactamente eso."""
-            rows = [r for r in data["vencidos"] if r["cliente"] == client]
-            days = [_day(datetime.fromisoformat(r["vence"]).replace(tzinfo=ART)) for r in rows]
-            return debt(clean(client, 40), [(r["concepto"], r["importe"], day) for r, day in zip(rows, days)],
-                        [[uid(self.id, f"{r['cliente']}|{r['concepto']}|{r['vence']}", ""), f"{clean(client, 40)} debe {r['importe']}, venció {day}"]
-                         for r, day in zip(rows, days)])
-
-        for state, rows in (("vencido", data["vencidos"]), ("viene", data["por_vencer"])):
-            for r in rows:
-                key = f"{r['cliente']}|{r['concepto']}|{r['vence']}"
-                due = datetime.fromisoformat(r["vence"]).replace(tzinfo=ART)
-                who = clean(r["cliente"], 40)
-                if state == "vencido":
-                    title = f"{who} debe {r['importe']}, venció {_day(due)}"
-                    poll.open.append(Open(key, title, self.role, due=r["vence"]))
-                    poll.items.append(Item(key, title, self.role, state="vencido", about=key, topic=f"gestion:{plain(who)}",
-                                           proposal=late(r["cliente"])))
-                else:
-                    days = (due.date() - today).days
-                    if days <= 2:
-                        poll.open.append(Open(key, f"{_day(due).capitalize()} vence {r['importe']} de {who}", self.role, COMING, r["vence"]))
-                    if days <= 1:
-                        poll.items.append(Item(key, f"{_day(due).capitalize()} vence {r['importe']} de {who}", self.role,
-                                               state="por-vencer", about=key, topic=f"gestion:{plain(who)}", timed=True))
+        for r in data["por_vencer"]:
+            key = f"{r['cliente']}|{r['concepto']}|{r['vence']}"
+            due = datetime.fromisoformat(r["vence"]).replace(tzinfo=ART)
+            who, days = clean(r["cliente"], 40), (due.date() - today).days
+            title = f"{_day(due).capitalize()} vence {r['importe']} de {who}"
+            if days <= 2:
+                poll.open.append(Open(key, title, self.role, COMING, r["vence"]))
+            if days <= 1:
+                poll.items.append(Item(key, title, self.role, state="por-vencer", about=key, topic=f"gestion:{plain(who)}", timed=True))
         for r in data.get("previstos_pasados_sin_emitir") or []:
             poll.open.append(Open(f"{r['cliente']}|{r['concepto']}|{r['vence']}", f"Falta emitir {r['importe']} a {clean(r['cliente'], 40)}", self.role))
         return poll
