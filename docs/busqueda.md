@@ -1,13 +1,17 @@
 # La búsqueda propia
 
-Cuando sobra cupo y queda poco en la cola, lo automático sale solo a comparar los proyectos y a mirar qué necesitan los comercios, elige,
-arma en dev y muestra lo terminado. No es otro motor: buscar y armar son trabajos de la cola del [regulador](presupuesto.md); lo
-propuesto y lo que Bruno prefiere viven en la [memoria](asistente.md) de siempre.
+Cuando sobra cupo y queda poco en la cola, lo automático sale solo a explorar, elige, arma en dev y muestra lo terminado. No es otro
+motor: buscar y armar son trabajos de la cola del [regulador](presupuesto.md); lo propuesto y lo que Bruno prefiere viven en la
+[memoria](asistente.md) de siempre; la lectura diaria de fuentes es del [radar](radar.md), que con esto encendido ya no hace su pasada
+abierta semanal: explora uno solo.
+
+**No hay temas fijos** (Bruno, 23/12/2026). Lo que él nombra son ejemplos. Se mide cuánto se amplía y cuánto se repite, nunca si cubrió una lista.
 
 ```
-cola corta + cupo ─→ trae los proyectos (sin modelo) ─→ «Búsqueda» ─→ entrega comprobada ─┬→ a la cola (2 a la vez) → SDK o demo en dev → un resumen
-                                                                                            ├→ diferencia de un cliente: se anota
-                                                                                            └→ descartada, con su motivo
+cola corta + cupo ─→ «Búsqueda abierta» ─→ entrega comprobada ─┬→ SDK o demo ──────────────┐
+                                                               ├→ enlatado → fábrica (de a 1)┴→ a ciegas + comparación → un aviso
+                                                               ├→ diferencia de un cliente: se anota
+                                                               └→ descartada, con su motivo
 ```
 
 ## Cuándo sale
@@ -31,13 +35,42 @@ extra, reinicio pendiente).
 - **«Tiene»:** archivo y cita textual; el Bridge abre el archivo y busca la cita. Un documento o una dependencia instalada no alcanzan.
 - **«Falta»:** qué palabras se buscaron; el Bridge las vuelve a buscar. Si aparecen, no se da vuelta: queda «no se pudo comprobar».
 - **Fuentes:** se abre cada enlace. El que no existe no cuenta; el que bloquea a los programas cuenta sólo si otro se pudo leer.
-- **Exploración:** al menos un tercio de búsquedas libres y menos de la mitad repetidas, o se rechaza la entrega entera.
+- **Exploración:** ver abajo. Si no cumple, se rechaza la entrega entera.
 - Lo que intenta dar órdenes no entra.
+
+## Que explore de verdad
+
+| Se exige | Cómo se mide |
+|---|---|
+| 6 búsquedas o más, y más de la mitad «libres» | Una «libre» que habla de lo ya nombrado (`nombrados`, o un proyecto) cuenta como «semilla» |
+| Ningún terreno con más de un tercio | El terreno lo escribe quien busca: rubro, país o tecnología |
+| Hasta un tercio repetidas | Contra lo ya buscado acá y en el radar, también dicho con otras palabras |
+| Hasta la mitad en terrenos de las últimas 5 salidas | |
+| 5 sitios que abran, la mitad nuevos | Contra los de las últimas 5 salidas |
+
+Comparar proyectos (la matriz) es optativo. Las fuentes que valen la pena van en `fuentes_nuevas` y el radar las lee todos los días.
+
+## El UX es condición
+
+**Antes de entrar a la cola**, la idea trae su estudio: productos que ya funcionan, del rubro y de afuera (2; 4 para un enlatado), qué hacen bien, de
+qué se quejan, qué se toma, y los pasos de hoy contra los propuestos. Sin eso se descarta.
+
+**Antes de mostrarse**, `revision-ux.json` con las dos revisiones, hechas por otros: a ciegas (todos los objetivos logrados) y contra las
+referencias (nada «peor» en pasos, claridad o aspecto, y que no parezca hecho con IA). El Bridge comprueba que sean de esa dirección,
+posteriores a la idea y con sus informes y capturas. Lo hace `@nienfos/uat`: docs/UX-REVISION.md de la plataforma.
+
+Lo que no tiene pantalla queda hecho y anotado (`sin_pantalla`), sin avisar.
+
+## Enlatados
+
+Una idea con `"donde": "enlatado"` va a la fábrica de la plataforma (en la Lenovo), que la arma entera. Pide 4 sitios distintos y mercado
+estudiado. **De a uno**, como trabajo «grande» de la cola: el regulador la frena, la retoma y le cuenta el consumo de todos sus chats y testers.
+`"enlatados": 1` es cuántos puede empezar sola; el resto espera a que Bruno decida la frecuencia con la medición del primero.
 
 ## Qué entra a la cola
 
 Completa, no repetida (ni con otras palabras: oportunidades, cola, radar), no rechazada por Bruno, con dos apoyos independientes, 3 o más
-sobre 5 después de pesar la objeción, y chica o media. Una diferencia comprobada entre proyectos vale dos apoyos; cada sitio y cada fuente
+sobre 5 después de pesar la objeción, y chica o media (o un enlatado). Una diferencia comprobada entre proyectos vale dos apoyos; cada sitio y cada fuente
 de señales, uno. Dos abiertas a la vez, primero las de más puntaje; el resto espera lugar.
 
 Para `excluidos`, o si es algo que un cliente tendría que adoptar, queda como **diferencia**: se anota y no se construye.
@@ -48,7 +81,7 @@ búsqueda acepta 3 porque comprueba cada apoyo, y lee esas mismas señales.
 
 ## Qué ve Bruno
 
-Un solo aviso por día como mucho, con todo lo terminado: qué es, para quién, enlace, y Sirve / No sirve. Buscar y armar no avisan al terminar.
+Un solo aviso por día como mucho, y sólo de lo que pasó las dos revisiones de UX, con todo lo terminado: qué es, para quién, enlace, y Sirve / No sirve. Buscar y armar no avisan al terminar.
 De 22 a 8 espera al resumen de las 8. No se recuerda. «No sirve» queda descartado y no vuelve; «Sirve» orienta. La respuesta tiene que
 haberla dicho Bruno en ese chat.
 
@@ -58,7 +91,7 @@ En `~/.config/codex-bridge/novedades.json`, sin reiniciar:
 
 ```json
 { "busqueda": { "activo": true, "pausada": false, "dueno": "<cuenta de GitHub>", "cola_corta": 2, "minimo": 3, "cada_horas": 20, "maximo": 2, "dias": 30,
-                "excluidos": ["patsa"], "ignorar": ["repo-que-no-es-proyecto"], "ramas": {"sea": "main"},
+                "excluidos": ["patsa"], "ignorar": ["repo-que-no-es-proyecto"], "ramas": {"sea": "main"}, "enlatados": 1, "nombrados": ["mcp"], "equipo_fabrica": "lenovo",
                 "locales": {"orilla": "~/carpeta"}, "fuera": {"peloteo": "por qué no se puede leer"} } }
 ```
 
@@ -75,4 +108,4 @@ POST /voice/busqueda/ideas/{id}               {"estado": "lista|descartada", "qu
 POST /voice/busqueda/ideas/{id}/respuesta     {"role", "sirve", "motivo"}   409 si Bruno no lo dijo
 ```
 
-Datos en `.data/busqueda.sqlite3`. Código: `backend/app/novelties/hunt.py`.
+Datos en `.data/busqueda.sqlite3`. Código: `backend/app/novelties/{hunt,ux,factory}.py`.
