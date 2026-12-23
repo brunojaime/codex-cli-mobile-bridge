@@ -9,6 +9,7 @@ import pytest
 from backend.app.application.services import role_connectors as rc
 from backend.app.application.services import role_connectors_extra as extra
 from backend.app.application.services.role_connectors_ops import OPS_CONNECTORS, PendingConnector
+from backend.app.application.services.role_expenses import ExpensesConnector
 from backend.app.novelties.adapters import ADAPTERS, NO_NEWS
 from backend.app.novelties.detector import DEFAULTS, Detector
 from backend.app.novelties.interpreter import Usage
@@ -19,7 +20,7 @@ at = lambda **k: (NOW + timedelta(**k)).isoformat()  # noqa: E731
 
 
 def test_every_connector_has_an_adapter_or_says_why_not():
-    connectors = NATIVE | {c.id for c in (*OPS_CONNECTORS, *extra.EXTRA_CONNECTORS)}
+    connectors = NATIVE | {c.id for c in (*OPS_CONNECTORS, *extra.EXTRA_CONNECTORS, ExpensesConnector)}
     adapters = [a.id for a in ADAPTERS]
     assert len(adapters) == len(set(adapters))
     missing = connectors - set(adapters) - set(NO_NEWS)
@@ -222,6 +223,7 @@ def case_expo():
 def case_searchconsole():
     maps = {"errors": "0", "warnings": "0"}
     f = web(extra.SearchConsoleConnector, {"/sitemaps": {"sitemap": [maps]}, "/sites": {"siteEntry": [{"siteUrl": "https://nienfos.com/", "permissionLevel": "siteOwner"}]}})
+    f._post = lambda *_: (200, {"rows": []})
     return f, put(maps, "errors", "3"), "Google encontró 3 errores en el mapa de nienfos.com", "normal"
 
 
@@ -233,8 +235,16 @@ def case_googlecloud():
 
 def case_zeptomail():
     rows: list = []
-    return web(extra.ZeptoMailConnector, {"bounces": {"data": rows}}), lambda: rows.append(
-        {"request_id": "z1", "mailagent": "Polo", "bounce_type": "hard", "reason": "no existe", "time": at()}), "Rebotó un correo de Polo", "normal"
+    f = web(extra.ZeptoMailConnector, {"is_hb": {"data": rows}, "is_sb": {"data": []}, "is_mailfailure": {"data": []}, "/v1.1/email": {"data": []}},
+            agentes={"k1": "Polo"}, credito={"quedaban": 7000, "visto": at(hours=-1)})
+    f._form = lambda *_: (200, {"access_token": "t", "scope": "Zeptomail.email.READ"})
+    return f, lambda: rows.append({"email_reference": "z1", "agent_key": "k1", "subject": "Turno", "sent_time": at()}), "Rebotó un correo de Polo", "normal"
+
+
+def case_gastos():
+    month = lambda m: {"mes": m, "cierra": True, "nienfos": "USD 121,50"}  # noqa: E731
+    f = Fake("gastos", {"resumenes": [month("2026-10")], "dudosos": [{}, {}]})
+    return f, lambda: f.data["resumenes"].append(month("2026-11")), "Llegó el resumen de la tarjeta: Nienfos gastó USD 121,50; 2 gastos", "normal"
 
 
 def case_anthropic():
@@ -452,3 +462,15 @@ def test_a_new_whatsapp_contact_is_one_line(tmp_path):
     clock[0] = NOW + timedelta(minutes=5)
     d.poll("whatsapp")
     assert [i["title"] for s in sent for i in s["items"] if i["level"] != "registro"] == [title]
+
+
+def test_low_mail_credit_warns_once_and_stays_open(tmp_path):
+    f, _ = CASES["zeptomail"]()[:2]
+    clock, sent = [NOW], []
+    d = detector(tmp_path, f, clock, sent)
+    d.poll("zeptomail")
+    f._config["credito"]["quedaban"] = 1500
+    d.poll("zeptomail")
+    d.poll("zeptomail")
+    low = [i for s in sent for i in s["items"] if "poco crédito" in i["title"]]
+    assert len(low) == 1 and low[0]["level"] == "urgente"
