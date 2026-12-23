@@ -488,6 +488,24 @@ def test_a_check_that_recovered_is_no_longer_pending_and_breaking_again_is_news(
     assert [i["level"] for s in sent for i in s["items"]] == ["normal", "registro", "normal"]
 
 
+@pytest.mark.parametrize("warning, left", [
+    ("polo: hubo más de 100 movimientos, se muestran los últimos.", 0), ("Hay 60 PR abiertos: se muestran 50.", 0),
+    ("No pude leer los datos de: fallas de polo.", 1), ("Hubo cambios en 25 repos: se muestran los 20 más recientes.", 1)])
+def test_a_busy_repo_does_not_keep_a_fixed_check_pending(tmp_path, warning, left):
+    """Pasó el 23/12 con el arreglo ya instalado: el aviso de «más de 100 movimientos» hacía conservar lo viejo para siempre."""
+    runs = [{"tarea": "ci", "rama": "main", "hora": at(minutes=m), "enlace": f"https://github.com/x/{m}", "despues_anduvo": False} for m in (-9, -5)]
+    connector, clock, sent = Fake("github", {"repos": [{"repo": "polo", "fallas": runs}], "pr_abiertos": []}), [NOW], []
+    d = detector(tmp_path, connector, clock, sent)
+    d.poll("github")
+    pending = sent[-1]["open"]
+    assert len(pending) == 1
+    connector.data["repos"][0]["fallas"], connector.warnings = [], [warning]
+    clock[0] = NOW + timedelta(minutes=40)
+    d.poll("github")
+    kept = pending if sent[-1]["open"] is None else sent[-1]["open"]
+    assert len(kept) == left
+
+
 def test_a_new_whatsapp_contact_is_one_line(tmp_path):
     connector, happen, title, _ = CASES["whatsapp"]()
     clock, sent = [NOW], []

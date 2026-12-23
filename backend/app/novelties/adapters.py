@@ -376,6 +376,13 @@ class Apps(Adapter):
 
 class GitHub(Adapter):
     id, every, role = "github", 30 * MIN, "ingeniera"
+    # Estas listas cortadas no dicen nada de las comprobaciones: en un repo movido son lo normal y no vuelven incompleta la lectura.
+    _BUSY = re.compile(r"mas de \d+ movimientos|pr abiertos: se muestran")
+
+    def poll(self, read, now, memo):
+        poll = super().poll(read, now, memo)
+        poll.partial = [w for w in poll.partial if not self._BUSY.search(plain(w))]
+        return poll
 
     def query(self, now, memo):
         return {"dias": _days(now, memo, 4, 14)}
