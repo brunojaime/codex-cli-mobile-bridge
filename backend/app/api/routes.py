@@ -8789,11 +8789,13 @@ async def post_voice_turn_text(
 class RoleMailRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role_id: str
-    para: list[str]
+    # Con «novedad», lo que no se manda sale del correo que ya traía ese aviso.
+    novedad: str | None = None
+    para: list[str] = []
     cc: list[str] = []
     cco: list[str] = []
-    asunto: str
-    texto: str
+    asunto: str = ""
+    texto: str = ""
     adjuntos: list[str] = []
 
 

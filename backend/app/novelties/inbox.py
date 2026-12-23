@@ -15,6 +15,7 @@ from typing import Callable
 
 from backend.app.novelties.dates import ART, friendly
 from backend.app.novelties.detector import private_db, utcnow
+from backend.app.novelties.drafts import MAIL
 from backend.app.novelties.model import COMING, FACTS, LEVELS, LOG, MISSING, NORMAL, URGENT, clean, iso
 
 ROLES = ("encargado", "vendedora", "tesorero", "ingeniera")
@@ -49,9 +50,11 @@ def _text(value, limit: int) -> str:
 class Inbox:
     def __init__(self, path: Path, notify: Callable[[dict], None], *, now: Callable[[], datetime] = utcnow,
                  act: Callable[[dict], dict | None] = lambda _item: None,
-                 learn: Callable[[str, dict], dict | None] = lambda _source, _row: None, cap: Callable[[], int] = lambda: DAILY_CAP) -> None:
+                 learn: Callable[[str, dict], dict | None] = lambda _source, _row: None, cap: Callable[[], int] = lambda: DAILY_CAP,
+                 offer: Callable[[dict], bool] = lambda _proposal: True) -> None:
+        # ``offer``: si esta máquina puede ofrecer esa propuesta (un correo, sólo donde se pueden preparar correos).
         # ``cap``: cuántos avisos comunes por día. Pasado el tope, lo que no es urgente espera al resumen de la mañana siguiente.
-        self._cap = cap
+        self._cap, self._offer = cap, offer
         self._db = private_db(path, SCHEMA)
         # ``learn``: la memoria mira cada novedad nueva; puede sumarle una línea («detail») o cambiar si se avisa («level»).
         self._notify, self._now, self._act, self._learn = notify, now, act, learn
@@ -85,6 +88,8 @@ class Inbox:
         pref = self._pref(topic, source)
         level = LOG if pref == NEVER else NORMAL if pref == ALWAYS and row["level"] == LOG else row["level"]
         proposal = row.get("proposal") if isinstance(row.get("proposal"), dict) and not row.get("suspicious") else None
+        if proposal and not self._offer(proposal):
+            proposal = None
         learned = {}
         if not row.get("suspicious"):
             try:
@@ -187,7 +192,7 @@ class Inbox:
         lines = [self._line(r) for r in rows]
         notice = {"id": _notice_id([r["uid"] for r in rows]), "role": role, "level": level, "digest": False, "count": len(rows),
                   "summary": _join([r["title"] for r in rows]), "content": "\n".join(lines[:20]) + (f"\n- Y {len(lines) - 20} más." if len(lines) > 20 else ""),
-                  "items": [r["uid"] for r in rows]}
+                  "items": [r["uid"] for r in rows], "drafts": _drafts(rows)}
         self._send(notice, now)
         if level == NORMAL:
             self._meta(f"aviso:{role}", iso(now))
@@ -220,7 +225,8 @@ class Inbox:
         if coming:
             blocks.append("Viene:\n" + _list([f"- {r['title']}. [{r['key']}]" for r in coming], SHOW))
         notice = {"id": _notice_id([f"resumen {here.date()}"]), "role": "encargado", "level": NORMAL, "digest": True, "count": len(news),
-                  "summary": _join([r["title"] for r in (news or fresh or coming)]), "content": "\n\n".join(blocks), "items": [r["uid"] for r in news]}
+                  "summary": _join([r["title"] for r in (news or fresh or coming)]), "content": "\n\n".join(blocks), "items": [r["uid"] for r in news],
+                  "drafts": _drafts(news)}
         self._send(notice, now)
         self._db.executemany("UPDATE open SET told_at=? WHERE key=?", [(iso(now), r["key"]) for r in missing if not r["told_at"]])
         return notice
@@ -241,6 +247,8 @@ class Inbox:
             text += f" (Propuesta: agendar {_when(p['start'])}.)" if p.get("start") else " (Habla de reunirse; falta día y hora.)"
         elif p and p.get("type") == "retomar":
             text += " (Propuesta: seguir con lo que esperaba esto.)"
+        elif p and p.get("type") == MAIL and not r["answer"]:
+            text += " (Ya dejé escrito un correo para que lo apruebes.)"
         return f"{text} [{r['uid']}]"
 
     # -- consultas y respuestas -----------------------------------------------------
@@ -249,6 +257,20 @@ class Inbox:
             r = self._db.execute("SELECT * FROM items WHERE uid=?", (uid,)).fetchone()
             return None if r is None else {**dict(r), "proposal": json.loads(r["proposal"]) if r["proposal"] else None,
                                            "result": json.loads(r["result"]) if r["result"] else None}
+
+    def still(self, covers: list[list[str]]) -> bool:
+        """Lo que cuenta un borrador sigue exactamente igual en la fuente: nadie pagó, contestó ni cambió la fecha o el importe."""
+        with self._lock:
+            return bool(covers) and all((row := self._db.execute("SELECT title FROM open WHERE key=?", (key,)).fetchone()) is not None
+                                        and row["title"] == _text(title, 200) for key, title in covers)
+
+    def drafts(self, *, hours: int = 48) -> list[dict]:
+        """Los avisos ya contados con un correo que Bruno todavía no aprobó ni descartó, del más viejo al más nuevo."""
+        since = iso(self._now() - timedelta(hours=hours))
+        with self._lock:
+            rows = self._db.execute("SELECT uid FROM items WHERE proposal IS NOT NULL AND answer IS NULL AND told_at>=? ORDER BY told_at, created, rowid",
+                                    (since,)).fetchall()
+            return [i for i in (self.item(r["uid"]) for r in rows) if i["proposal"].get("type") == MAIL]
 
     def answer(self, uid: str, value: str, *, detail: str | None = None, result: dict | None = None) -> dict | None:
         with self._lock:
@@ -299,6 +321,12 @@ class Inbox:
 
 def _notice_id(uids: list[str]) -> str:
     return "n" + hashlib.sha256("|".join(sorted(uids)).encode()).hexdigest()[:11]
+
+
+def _drafts(rows: list) -> int:
+    """Cuántos correos listos trae el aviso: varias deudas de un cliente van en uno solo."""
+    found = [json.loads(r["proposal"]) for r in rows if r["proposal"] and not r["answer"]]
+    return len({(p["about"], p["contact"] or str(p["covers"])) for p in found if p.get("type") == MAIL})
 
 
 def _list(lines: list[str], show: int) -> str:

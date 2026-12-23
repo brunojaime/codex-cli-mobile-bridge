@@ -443,11 +443,12 @@ class PushNotificationService:
             raise PushError("Este aviso ya fue leído.", 410)
         role_id = notice.get("role_id") or DEFAULT_ROLE
         label = ROLE_LABELS.get(role_id, "")
+        ready = " Con el correo ya escrito." if notice.get("drafts") else ""
         return {
             "event_id": event["id"],
             "test": False,
             "title": f"{label} · {notice['project_name']}" if label else notice["project_name"],
-            "body": spoken_excerpt(notice.get("summary") or "", 160) or "Tocá para verlas.",
+            "body": (spoken_excerpt(notice.get("summary") or "", 160 - len(ready)) or "Tocá para verlas.") + ready,
             "summary": notice["project_name"],
             "session_id": session["id"],
             "workspace_path": session["workspace_path"],
