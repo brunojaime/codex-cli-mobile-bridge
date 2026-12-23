@@ -164,7 +164,7 @@ def test_backend_serves_notifications_only_when_opted_in(tmp_path):
                 **extra,
             )
         )
-        return {route.path for route in app.routes}
+        return set(app.openapi()["paths"])
 
     assert "/notifications/config" not in paths()
     mounted = paths(push_serve_in_backend=True)
