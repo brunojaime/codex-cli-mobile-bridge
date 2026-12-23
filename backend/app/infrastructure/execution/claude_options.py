@@ -7,6 +7,7 @@ import re
 import tomllib
 
 from backend.app.domain.entities.codex_options import CodexRunOptions
+from backend.app.infrastructure.execution import execution_guard
 
 
 NON_TOOL_FEATURES = frozenset({"apps", "plugins", "multi_agent"})
@@ -87,6 +88,8 @@ def translate_options(options: CodexRunOptions | None, *, workdir: str | None) -
         args += ["--strict-mcp-config"]
     if search == "disabled":
         args += ["--disallowedTools", "WebSearch,WebFetch"]
+    if options.guarded:
+        args += ["--settings", execution_guard.settings()]
     context = []
     if options.search_enabled:
         if readonly == "read-only" or no_tools or search == "disabled":

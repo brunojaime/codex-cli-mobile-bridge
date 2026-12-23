@@ -37,6 +37,7 @@ from uuid import uuid4
 
 from backend.app.novelties.dates import ART
 from backend.app.novelties.model import FACTS
+from backend.app.domain.entities.codex_options import CodexRunOptions
 from backend.app.domain.execution_origin import (
     LEGACY_EXECUTION_PREFIX,
     clean_request_title,
@@ -553,6 +554,8 @@ def delegation_meta_for_session(state_path: str | None, session_id: str | None) 
                 "role_id": record.get("role") or DEFAULT_ROLE,
                 "project_name": record.get("project_name"),
                 "automatic": bool(record.get("automatic")),
+                "silent": bool(record.get("silent")),
+                "sent_back": record.get("sent_back"),
             }
     return None
 
@@ -647,6 +650,10 @@ class DelegationService:
         self._remote_sender: Callable[[dict, str, str], None] | None = None
         # La prueba de que lo que preguntaba una ejecución ya está hecho, si la hay (novelties/closing.py).
         self.already_done: Callable[[dict], str | None] = lambda _d: None
+        # Las fallas que se corrigen solas (novelties/fixes.py): qué se le dice a cada ejecución, qué se contesta a la que cierra con una sin
+        # corregir (vacío: nada) y qué ve cada rol. Se llaman con el candado tomado: no pueden pedir el de la otra parte.
+        self.work_rules: Callable[[str], str] = lambda _id: ""
+        self.unfixed: Callable[[dict, str], str] = lambda _d, _content: ""
 
     # -- estado durable ----------------------------------------------------------
     def _load(self) -> dict:
@@ -807,9 +814,11 @@ class DelegationService:
         origin_session_id: str | None = None,
         automatic: str | None = None,
         silent: bool = False,
+        guarded: bool = False,
     ) -> LaunchResult:
         """``automatic``: el título de un trabajo que lanzó el regulador, no Bruno. Lleva su propio encargo y no avisa de noche.
-        ``silent``: tampoco avisa al terminar, porque su resultado se cuenta en otro lado. Si pide una decisión, avisa igual."""
+        ``silent``: tampoco avisa al terminar, porque su resultado se cuenta en otro lado. Si pide una decisión, avisa igual.
+        ``guarded``: el servidor le frena producción, terceros y plata."""
         brief = (brief or "").strip()
         if len(brief) < 10:
             raise ValueError("El pedido de la ejecución está vacío: armalo con todo lo acordado.")
@@ -824,7 +833,8 @@ class DelegationService:
         role = role if role in ROLE_NAMES else DEFAULT_ROLE
         kind = "platform" if directory.is_platform(project) else "project"
         lines = [line for line in (transcript or []) if line.strip()]
-        rules = EXECUTION_RULES.format(extra=(PLATFORM_EXTRA if kind == "platform" else "") + ROLE_EXTRA.get(role, ""))
+        execution_id = uuid4().hex[:12]
+        rules = EXECUTION_RULES.format(extra=(PLATFORM_EXTRA if kind == "platform" else "") + ROLE_EXTRA.get(role, "") + self.work_rules(execution_id))
         execution = f"{brief}\n\n{rules}" if automatic else EXECUTION_BRIEF.format(
             role_name=ROLE_NAMES[role],
             project=project.display,
@@ -843,11 +853,11 @@ class DelegationService:
                 origin_role=role,
             )
             job = self._messages.submit_message(
-                brief, session_id=session.id, execution_message=execution
+                brief, session_id=session.id, execution_message=execution, **self._guard(guarded)
             )
             now = _iso(self._now())
             record = {
-                "id": uuid4().hex[:12],
+                "id": execution_id,
                 "project": project.name,
                 "project_name": project.display,
                 "workspace_path": project.path,
@@ -856,6 +866,7 @@ class DelegationService:
                 "request": automatic or brief,
                 "automatic": bool(automatic),
                 "silent": bool(automatic and silent),
+                "guarded": guarded,
                 "session_id": session.id,
                 "origin_session_id": origin_session_id,
                 "status": WORKING,
@@ -877,6 +888,10 @@ class DelegationService:
             session.id,
             record["id"],
         )
+
+    @staticmethod
+    def _guard(on: object) -> dict:
+        return {"codex_options": CodexRunOptions(guarded=True)} if on else {}
 
     def _refine_title_later(self, session_id: str, fallback: str, brief: str) -> None:
         """Pide al modelo liviano un título corto; si falla queda el limpio."""
@@ -1011,7 +1026,7 @@ class DelegationService:
             if record is None or not record.get("automatic") or self._messages.get_session(record["session_id"]) is None:
                 raise ValueError("Ese trabajo ya no está.")
             last = self._last_assistant(record["session_id"])
-            job = self._messages.submit_message(message, session_id=record["session_id"], execution_message=message)
+            job = self._messages.submit_message(message, session_id=record["session_id"], execution_message=message, **self._guard(record.get("guarded")))
             # Lo último que dijo antes de frenarse no es el resultado de esta vuelta.
             record.update(last_job_id=getattr(job, "id", None), status=WORKING, paused=False, waits_for=None, question=None,
                           seen_message_id=getattr(last, "id", None), updated_at=_iso(self._now()))
@@ -1562,8 +1577,27 @@ class DelegationService:
         finished.sort(key=lambda item: str(getattr(item[1], "updated_at", "") or ""))
         for record, message, status in finished:
             record["seen_message_id"] = message.id
+            if status == "completed" and self._summary_requests is None and self._send_back(record, message):  # No en la pasada de prueba.
+                data["_dirty"] = True
+                continue
             created.append(self._settle(data, record, message, status))
         return created
+
+    def _send_back(self, record: dict, message) -> bool:
+        """Cerró contando una falla que ni corrigió ni entregó: sigue trabajando, y a Bruno no le llega todavía."""
+        content = str(getattr(message, "content", "") or "")
+        if not is_done(content) or marker_line(content, DECISION_MARKER) or self._messages.get_session(record["session_id"]) is None:
+            return False
+        try:
+            text = self.unfixed(record, content)
+            if not text:
+                return False
+            job = self._messages.submit_message(text, session_id=record["session_id"], execution_message=text, **self._guard(record.get("guarded")))
+        except Exception:  # noqa: BLE001 - si no se pudo, el resultado llega como siempre.
+            logging.getLogger(__name__).exception("no pude devolver la ejecución %s", record["id"])
+            return False
+        record.update(last_job_id=getattr(job, "id", None), status=WORKING, sent_back=message.id, updated_at=_iso(self._now()))
+        return True
 
     def _settle(self, data: dict, record: dict, message, status: str) -> dict:
         content = str(getattr(message, "content", "") or "")

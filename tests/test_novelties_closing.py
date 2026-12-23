@@ -292,6 +292,17 @@ def test_a_decision_already_solved_stops_being_listed_until_the_question_changes
     assert "producción" in team.desk.inbox.view()["falta"][0]["que"]
 
 
+def test_a_decision_asked_in_the_digest_is_not_also_listed_as_missing(tmp_path):
+    ask = {"id": "e1", "proyecto": "Nienfos Platform", "rol": "ingeniera", "pregunta": ASK, "hora": NOW.isoformat()}
+    team = Team(tmp_path, Fake("bridge", {"esperan_decision": [ask], "detenidas": []}), adapters=[Bridge()])
+    team.clock[0] = (team.clock[0] + timedelta(days=1)).astimezone(ART).replace(hour=7)
+    team.look("bridge")
+    assert team.desk.close(found("e1", SEEMS, "cambios", kind="decision", titulo=targets([], [ask], [], [])[0].title))["propuestos"] == 1
+    team.clock[0] += timedelta(hours=1, minutes=5)
+    digest = next(n for n in team.desk.inbox.tick() if n["digest"])
+    assert digest["content"].count("Play Console") == 1 and "Falta:" not in digest["content"]
+
+
 def test_all_the_questions_come_in_one_notice(tmp_path):
     for morning in (False, True):
         team = Team(tmp_path / str(morning))
