@@ -35,7 +35,7 @@ Tercera tanda (`role_connectors_extra.py`):
 | `reuniones` | Grabaciones que entraron y en qué quedó cada una | |
 | `gastos` | Gastos de la tarjeta ICBC: resumen del Gmail de Bruno, Mercado Pago y recibos. Nienfos / personal (no se nombra) / dudoso | `meses=3` |
 | `searchconsole` | Clics, impresiones y mapas por sitio; búsquedas, páginas e indexación (página por página) | `ver`, `sitio`, `dias`, `url` |
-| `zeptomail` | Correos que mandan las apps, rebotes y crédito estimado. ZeptoMail no da por API ni el motivo del rebote ni el crédito | `dias=7` |
+| `zeptomail` | Correos que mandan las apps, rebotes con su categoría y crédito estimado: ZeptoMail no da el crédito por API | `dias=7` |
 | `googlecloud`, `anthropic`, `mercadolibre`, `facebook`, `web`, `bancos` | Programados y probados con simulador: falta el permiso | |
 
 Lo que se detecta solo está en [novedades.md](novedades.md).
