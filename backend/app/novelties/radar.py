@@ -558,6 +558,10 @@ class Radar:
     def _send(self, topic: str, title: str, detail: str, key: str, level: str = NORMAL) -> None:
         self._notify({"source": "radar", "open": None, "items": [{"uid": mark("aviso", topic, key), "role": "ingeniera", "level": level, "topic": f"radar:{topic}", "title": clean(title, 200), "detail": clean(detail, 400)}]})
 
+    def titles(self) -> list[str]:
+        with self._lock:
+            return [r["title"] for r in self._db.execute("SELECT title FROM cards")]
+
     # -- mostrar -------------------------------------------------------------------
     def view(self, *, everything: bool = False) -> dict:
         with self._lock:

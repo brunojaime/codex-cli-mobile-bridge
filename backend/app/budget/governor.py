@@ -2,7 +2,7 @@
 
 - Sólo lanza con el dato de uso fresco, sin consumo extra pago encendido y si el trabajo entra en lo automático de hoy.
 - Si lo que corre se pasa, o Bruno vuelve a chatear mientras se usaba su reserva, lo frena y lo retoma cuando haya lugar.
-- Cola vacía: no inventa trabajo; lo avisa una vez por día.
+- Cola vacía: no inventa trabajo. Si la búsqueda (novelties/hunt.py) está encendida, sale ella; si no, lo avisa una vez por día.
 """
 from __future__ import annotations
 
@@ -113,6 +113,9 @@ class Governor:
         self._lock = threading.RLock()
         self._blind_since: datetime | None = None
         self.guides: dict[str, str] = {}  # Lo que necesita saber un trabajo según de dónde vino.
+        self.silent: set[str] = set()     # De dónde vienen los que no avisan al terminar: su resultado se cuenta en otro lado.
+        self.holds: Callable[[str], bool] = lambda _source: False  # Lo que está en la cola pero apagado.
+        self.seeks: Callable[[], bool] = lambda: False             # Si con la cola vacía sale solo a buscar.
         self._rows: dict[str, tuple[datetime, list]] = {}
         self._budget = Budget(False, "Recién arranco: todavía no leí el uso.")
         self._state: dict = {}
@@ -188,6 +191,17 @@ class Governor:
         with self._lock:
             row = self._db.execute("SELECT state FROM queue WHERE id=?", (id,)).fetchone()
         return row["state"] if row else None
+
+    def titles(self) -> list[str]:
+        with self._lock:
+            return [r["title"] for r in self._db.execute("SELECT title FROM queue ORDER BY created DESC LIMIT 400")]
+
+    def spare(self) -> tuple[int, float]:
+        """Cuántos trabajos esperan y cuántos puntos automáticos quedan hoy después de todo lo que ya está en la cola."""
+        with self._lock:
+            waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"])]
+            room = 0.0 if self._too_much(self._budget) else self._budget.auto_left
+            return len(waiting), room - sum(self.estimate(i) for i in [*waiting, *self._items(RUNNING)])
 
     def change(self, id: str, action: str) -> dict:
         with self._lock:
@@ -354,7 +368,7 @@ class Governor:
                 return
             others = sum(1 for d in self._delegation.board() if d["status"] == WORKING and d["id"] not in {i["delegation"] for i in running})
             room = budget.auto_left - sum(self.estimate(i) for i in running)
-            waiting = self._items(READY, PAUSED)
+            waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"])]
             if len(running) < int(self._rule()["simultaneas"]) and len(running) + others < 3:
                 fits = next((i for i in waiting if self.estimate(i) <= room), None)
                 if fits is None and waiting and budget.days_left == 1 and room >= .5:
@@ -362,7 +376,7 @@ class Governor:
                 if fits is not None:
                     self._launch(fits, room)
                     return
-            if not waiting and not running and budget.auto_left >= LEFTOVER:
+            if not waiting and not running and budget.auto_left >= LEFTOVER and not self.seeks():
                 self._empty(budget)
 
     @staticmethod
@@ -378,7 +392,7 @@ class Governor:
                 self._set(item["id"], state=RUNNING, note="", launched=now)
                 return
             brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points) + self.guides.get(item["source"], "")
-            launched = self._delegation.launch(item["project"], brief, role="ingeniera", automatic=item["title"])
+            launched = self._delegation.launch(item["project"], brief, role="ingeniera", automatic=item["title"], **({"silent": True} if item["source"] in self.silent else {}))
             self._set(item["id"], state=RUNNING, delegation=launched.delegation_id, chat=launched.session_id, started=now, launched=now)
         except Exception as exc:  # noqa: BLE001 - un trabajo que no arranca no frena a los demás.
             log.error("lanzar %s: %s", item["id"], type(exc).__name__)
@@ -419,7 +433,7 @@ class Governor:
             self._meta("tropiezos", "0")
             if status == FINISHED:
                 self._set(item["id"], state=DONE, note=note, ended=now)
-                if item["source"] == "motor":
+                if item["source"] in ("motor", "idea"):
                     self._decide(item["id"], "hecha", note)
             elif status == FAILED and work and item["tries"] < 1:
                 self._set(item["id"], state=PAUSED, tries=item["tries"] + 1, note=note, ended=now)

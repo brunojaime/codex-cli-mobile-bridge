@@ -806,8 +806,10 @@ class DelegationService:
         transcript: list[str] | None = None,
         origin_session_id: str | None = None,
         automatic: str | None = None,
+        silent: bool = False,
     ) -> LaunchResult:
-        """``automatic``: el título de un trabajo que lanzó el regulador, no Bruno. Lleva su propio encargo y no avisa de noche."""
+        """``automatic``: el título de un trabajo que lanzó el regulador, no Bruno. Lleva su propio encargo y no avisa de noche.
+        ``silent``: tampoco avisa al terminar, porque su resultado se cuenta en otro lado. Si pide una decisión, avisa igual."""
         brief = (brief or "").strip()
         if len(brief) < 10:
             raise ValueError("El pedido de la ejecución está vacío: armalo con todo lo acordado.")
@@ -853,6 +855,7 @@ class DelegationService:
                 "role": role,
                 "request": automatic or brief,
                 "automatic": bool(automatic),
+                "silent": bool(automatic and silent),
                 "session_id": session.id,
                 "origin_session_id": origin_session_id,
                 "status": WORKING,
@@ -1601,6 +1604,7 @@ class DelegationService:
         record["updated_at"] = now
         # Un resultado anterior sin ver de la misma ejecución queda reemplazado.
         self._mark_seen(data, record["id"])
+        told = now if record.get("silent") and kind != "decision" else None
         notice = {
             "id": uuid4().hex[:12],
             "delegation_id": record["id"],
@@ -1615,10 +1619,10 @@ class DelegationService:
             "automatic": bool(record.get("automatic")),
             "content": content[-RESULT_CONTENT_CHARS:],
             "created_at": now,
-            "announced_at": None,
-            "seen_at": None,
+            "announced_at": told,
+            "seen_at": told,
             # Compatibilidad con la app 1.0.0+202 (avisos de a uno).
-            "delivered_at": None,
+            "delivered_at": told,
             "origin_host": record.get("origin_host"),
             "origin_label": record.get("origin_label"),
         }
