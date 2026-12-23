@@ -4023,6 +4023,12 @@ class BudgetRequest(BaseModel):
     frenar: bool = False
 
 
+class HuntAnswerRequest(BaseModel):
+    role: str | None = None
+    sirve: bool
+    motivo: str = Field(default="", max_length=200)
+
+
 class RadarOutcomeRequest(BaseModel):
     estado: Literal["probando", "adoptada", "descartada"]
     resultado: str = Field(default="", max_length=1000)

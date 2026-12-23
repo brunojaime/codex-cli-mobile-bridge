@@ -382,7 +382,7 @@ class Memory:
             return self._db.execute("DELETE FROM prefs WHERE id=?", (id,)).rowcount
 
     # -- oportunidades -----------------------------------------------------------------
-    def propose(self, *, title: str, kind: str, why: str, evidence: list[str], effort: str, step: str, role: str) -> dict | None:
+    def propose(self, *, title: str, kind: str, why: str, evidence: list[str], effort: str, step: str, role: str, state: str = "nueva") -> dict | None:
         """Una oportunidad nueva. ``None`` si se parece a una ya propuesta o a algo que Bruno descartó."""
         title, why = clean(title, 110), clean(why, 260)
         evidence = [clean(e, 140) for e in evidence if isinstance(e, str) and e.strip()][:5]
@@ -396,7 +396,7 @@ class Memory:
                 return None
             id = "o" + _mark(title, now)[:9]
             self._db.execute("INSERT INTO opportunities VALUES(?,?,?,?,?,?,?,?,?,NULL,?,?)", (
-                id, title, kind, why, json.dumps(evidence, ensure_ascii=False), effort, clean(step, 200), role, "nueva", now, now))
+                id, title, kind, why, json.dumps(evidence, ensure_ascii=False), effort, clean(step, 200), role, state, now, now))
             return self.opportunity(id)
 
     def opportunity(self, id: str) -> dict | None:

@@ -41,7 +41,8 @@ es exacto (la pantalla); **el reparto es una estimación**: cada chat pesa segú
 ## La cola
 
 Cada trabajo lleva motivo, evidencia, tamaño y cuándo está terminado; sin eso no entra. Lo chico que propone el motor de
-oportunidades entra solo. Si está vacía y sobran 2 puntos o más, avisa una vez por día y no inventa nada. El tamaño se estima con el
+oportunidades entra solo. Con poco en la cola y cupo de sobra sale la
+[búsqueda propia](busqueda.md); si está apagada y la cola queda vacía con 2 puntos o más, avisa una vez por día y no inventa nada. El tamaño se estima con el
 promedio de los últimos trabajos iguales. Hasta dos a la vez, tres contando lo que mandó Bruno. Una falla se reintenta una vez.
 
 ## Permisos que nadie contesta
