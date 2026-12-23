@@ -8,9 +8,10 @@ import time
 import uuid
 from pathlib import Path
 
+from prompt_text import said_by_user
+
 
 _SLEEP_PREFIX = re.compile(r"^sleep:(\d+(?:\.\d+)?):(.*)$", re.DOTALL)
-_WRAPPED_USER_FAIL_PREFIX = "You are the primary builder Codex.\n\nUser request:\nfail:"
 
 
 def _state_path() -> Path:
@@ -333,14 +334,12 @@ def main() -> int:
             )
             return 1
 
-    if prompt.startswith("fail:"):
-        print(prompt.split(":", maxsplit=1)[1], file=sys.stderr)
-        return 1
-    if prompt.startswith(_WRAPPED_USER_FAIL_PREFIX):
-        print(prompt[len(_WRAPPED_USER_FAIL_PREFIX) :], file=sys.stderr)
+    request = said_by_user(prompt)
+    if request.startswith("fail:"):
+        print(request.split(":", maxsplit=1)[1], file=sys.stderr)
         return 1
 
-    sleep_match = _SLEEP_PREFIX.match(prompt)
+    sleep_match = _SLEEP_PREFIX.match(request)
     if sleep_match is not None:
         time.sleep(float(sleep_match.group(1)))
         prompt = sleep_match.group(2)

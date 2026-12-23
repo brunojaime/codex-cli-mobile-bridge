@@ -1,6 +1,7 @@
 from pathlib import Path
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import pytest
@@ -17,7 +18,19 @@ spec=importlib.util.spec_from_file_location('project_video',FILE)
 project=importlib.util.module_from_spec(spec);spec.loader.exec_module(project)
 
 
-def test_cross_project_discovery(tmp_path):
+@pytest.fixture
+def equipped_home(tmp_path_factory,monkeypatch):
+    """Un equipo con la habilidad y el motor de video instalados, sin depender del que corre las pruebas."""
+    home=tmp_path_factory.mktemp('home')
+    skills=home/'.codex/skills';skills.mkdir(parents=True)
+    shutil.copytree(ROOT/'scripts/local_video/skill/local-feature-videos',skills/'local-feature-videos')
+    engine=home/'.local/share/rd-video-lab/venv/bin/python';engine.parent.mkdir(parents=True);engine.touch()
+    monkeypatch.setenv('HOME',str(home))
+    monkeypatch.setattr(project.prepare,'__kwdefaults__',{**project.prepare.__kwdefaults__,'python':engine})
+    return home
+
+
+def test_cross_project_discovery(tmp_path,equipped_home):
     for name in ['project-a','project-b']:
         workspace=tmp_path/name;workspace.mkdir()
         skills=discover_codex_skills(Path.home(),repo_root=workspace)
@@ -59,7 +72,7 @@ def test_optional_video_handoff(tmp_path,monkeypatch):
     assert with_video_handoff(with_video_handoff('x'))==with_video_handoff('x')
 
 
-def test_project_video_request(tmp_path):
+def test_project_video_request(tmp_path,equipped_home):
     projects=[tmp_path/'a',tmp_path/'b']
     for workspace in projects:
         workspace.mkdir()
@@ -81,7 +94,7 @@ def test_project_video_request(tmp_path):
     with pytest.raises(ValueError):project.prepare(projects[0],'file-link','X','test:explicit')
 
 
-def test_approved_video_defaults(tmp_path):
+def test_approved_video_defaults(tmp_path,equipped_home):
     normal=project.prepare(tmp_path,'default','Función','test:explicit',feature_ready=True)['request']
     assert normal['voice']=='voz-1' and normal['music']['mode']=='light-keys'
     assert normal['music']['level_db_below_voice']==18 and normal['music']['duck_db']==4
@@ -93,11 +106,23 @@ def test_approved_video_defaults(tmp_path):
     assert missing['status']=='blocked_resources' and missing['blockers'] and not missing['render_started']
 
 
-def test_reusable_pipeline_skill(tmp_path):
-    source=ROOT/'scripts/local_video/skill/local-feature-videos';installed=Path.home()/'.codex/skills/local-feature-videos'
+SKILL_SOURCE=ROOT/'scripts/local_video/skill/local-feature-videos'
+INSTALLED_SKILL=Path.home()/'.codex/skills/local-feature-videos'
+SKILL_VALIDATOR=Path.home()/'.codex/skills/.system/skill-creator/scripts/quick_validate.py'
+
+
+@pytest.mark.skipif(not INSTALLED_SKILL.exists(),reason='este equipo no tiene instalada la habilidad local-feature-videos')
+def test_installed_skill_matches_the_repo():
     for name in ['SKILL.md','pipeline.md','music.md','default-music-plan.json']:
-        assert (source/name).read_bytes()==(installed/name).read_bytes()
-    subprocess.run([sys.executable,str(Path.home()/'.codex/skills/.system/skill-creator/scripts/quick_validate.py'),str(installed)],check=True,capture_output=True)
+        assert (SKILL_SOURCE/name).read_bytes()==(INSTALLED_SKILL/name).read_bytes()
+
+
+@pytest.mark.skipif(not SKILL_VALIDATOR.exists(),reason='este equipo no tiene el validador de habilidades de Codex (.system/skill-creator)')
+def test_skill_passes_the_codex_validator():
+    subprocess.run([sys.executable,str(SKILL_VALIDATOR),str(SKILL_SOURCE)],check=True,capture_output=True)
+
+
+def test_reusable_pipeline_skill(tmp_path):
     for name in ['one','two']:
         workspace=tmp_path/name;workspace.mkdir()
         result=project.prepare(workspace,'feature','Nueva función','test:explicit')

@@ -7,6 +7,7 @@ from pathlib import Path
 import statistics
 import time
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from backend.app.api.routes import router, get_message_service
@@ -28,7 +29,12 @@ from backend.app.infrastructure.persistence.in_memory_chat_repository import (
     InMemoryChatRepository,
 )
 
-REPORT = Path(__file__).resolve().parents[1] / "reports/bridge-performance-20261010"
+
+
+@pytest.fixture(autouse=True)
+def report_dir(tmp_path_factory, monkeypatch):
+    # Las métricas de cada corrida no se escriben en el repo.
+    monkeypatch.setitem(globals(), "REPORT", tmp_path_factory.mktemp("performance"))
 
 
 class SummaryService:
@@ -98,7 +104,6 @@ def test_compact_api_preserves_metadata_and_full_detail(tmp_path):
         == ("Custom instruction " * 500).strip()
     )
     assert detail["auto_reviewer_prompt"] == session.auto_reviewer_prompt
-    REPORT.mkdir(exist_ok=True)
     (REPORT / "payload-metrics.json").write_text(
         json.dumps(
             {

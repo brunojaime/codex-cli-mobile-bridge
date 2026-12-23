@@ -10,7 +10,7 @@ import pytest
 from backend.app.api.work_hub import install_work_hub
 
 
-def build(transport, environment="prod"):
+def build(transport, hub_url="http://127.0.0.1:8118"):
     app = FastAPI()
 
     @app.post("/feedback-batches/start-session")
@@ -24,8 +24,9 @@ def build(transport, environment="prod"):
     install_work_hub(
         app,
         SimpleNamespace(
-            work_hub_url="http://127.0.0.1:8118",
-            bridge_environment=environment,
+            work_hub_url=hub_url,
+            work_hub_environment="prod",
+            bridge_environment="prod",
             api_port=8000,
         ),
         transport=transport,
@@ -65,19 +66,22 @@ def test_all_three_entries_use_same_hub_without_forwarding_credentials():
         client.post("/feedback-batches/start-session", json=feedback).status_code == 202
     )
     assert json.loads(requests[1].content) == feedback
-    assert client.post(
-        "/feedback-batches/start-session", json={"executionMode": "execute"}
-    ).json()["local_execute"]
-    assert len(requests) == 2
+    # El feedback directo también es del coordinador de PROD, no sólo el encolado.
+    direct = {"executionMode": "execute"}
+    assert (
+        client.post("/feedback-batches/start-session", json=direct).status_code == 202
+    )
+    assert json.loads(requests[2].content) == direct
+    assert len(requests) == 3
     assert client.get("/work", headers={"x-bridge-work-hop": "1"}).status_code == 503
 
 
-def test_dev_keeps_coordinator_local_and_outage_returns_retryable_failure():
+def test_without_hub_stays_local_and_outage_returns_retryable_failure():
     def unavailable(request):
         raise httpx.ConnectError("offline", request=request)
 
     transport = httpx.MockTransport(unavailable)
-    assert build(transport, "dev").get("/work").json() == {"local": True}
+    assert build(transport, hub_url="").get("/work").json() == {"local": True}
     response = build(transport).post(
         "/work/backlog", json={"source_key": "keep-this-key"}
     )
@@ -85,12 +89,26 @@ def test_dev_keeps_coordinator_local_and_outage_returns_retryable_failure():
     assert "misma identidad" in response.json()["detail"]
 
 
+def test_hub_must_be_the_prod_coordinator():
+    with pytest.raises(ValueError, match="DEV work coordinator"):
+        install_work_hub(
+            FastAPI(),
+            SimpleNamespace(
+                work_hub_url="http://127.0.0.1:8118",
+                work_hub_environment="dev",
+                bridge_environment="prod",
+                api_port=8000,
+            ),
+        )
+
+
 def test_hub_cannot_proxy_back_to_itself():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="point back to this backend"):
         install_work_hub(
             FastAPI(),
             SimpleNamespace(
                 work_hub_url="http://127.0.0.1:8000",
+                work_hub_environment="prod",
                 bridge_environment="prod",
                 api_port=8000,
             ),

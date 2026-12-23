@@ -23,6 +23,7 @@ from backend.app.application.services.cloudflare_preview_service import (
     HttpCloudflareClient,
     project_preview_worker_name,
 )
+from backend.app.application.services.script_environment import script_environment
 from backend.app.infrastructure.config.settings import Settings
 
 
@@ -118,7 +119,7 @@ class SubprocessWebPreviewCommandRunner:
             completed = subprocess.run(
                 list(argv),
                 cwd=str(cwd) if cwd is not None else None,
-                env={**os.environ, **env} if env else None,
+                env=script_environment(env),
                 check=False,
                 capture_output=True,
                 text=True,
@@ -829,7 +830,7 @@ class WebPreviewDeployService:
                 message="web preview manifest build.output_dir is missing.",
             )
         env = {
-            **os.environ,
+            **script_environment(),
             "REQUIRE_WEB_BUILD_OUTPUT": "true",
             "APP_RUNTIME_PROFILE": "preview",
             "API_RUNTIME": "cloudflare_preview",
