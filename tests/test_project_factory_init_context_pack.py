@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from fixtures.requirements import needs_flutter
 from backend.app.application.services.project_factory_generator_service import (
     ProjectFactoryGeneratedFile,
     ProjectFactoryGenerationResult,
@@ -35,6 +36,7 @@ from backend.app.infrastructure.persistence.in_memory_chat_repository import (
 )
 
 
+@needs_flutter
 def test_context_pack_writes_ready_json_markdown_attaches_chat_and_persists(
     tmp_path: Path,
 ) -> None:
@@ -112,6 +114,7 @@ def test_context_pack_rerun_keeps_hash_and_chat_attachment_idempotent(
     assert len(repository.list_messages("chat-1")) == 1
 
 
+@needs_flutter
 def test_context_pack_blocked_json_markdown_includes_retry_actions(
     tmp_path: Path,
 ) -> None:
@@ -148,6 +151,7 @@ def test_context_pack_blocked_json_markdown_includes_retry_actions(
     assert "## Current Blockers\n\n- `cloudflare_preview_provision`" in markdown
 
 
+@needs_flutter
 def test_context_pack_treats_queued_github_repo_as_pending_not_blocked(
     tmp_path: Path,
 ) -> None:
