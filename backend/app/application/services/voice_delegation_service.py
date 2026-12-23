@@ -145,12 +145,11 @@ EXECUTION_BRIEF = (
 
 # Nadie contesta un permiso en una ejecución que corre sola: se rechaza y sigue por otro lado. No saltea ningún permiso.
 UNANSWERED = (
-    "Nadie puede contestar este pedido ahora, así que no está permitido. No lo saltees: buscá otra forma de hacer lo mismo dentro de lo "
+    "Bruno todavía no contestó este pedido, así que por ahora no está permitido. No lo saltees: buscá otra forma de hacer lo mismo dentro de lo "
     "permitido (por ejemplo, borrar con rutas literales en vez de una variable con comodín) o seguí con otra parte del trabajo. Si era "
     "producción, terceros, plata, permisos de personas o borrar datos, dejalo listo y pedilo al final con «" + DECISION_MARKER + "»."
 )
-ANSWER_WITHIN = timedelta(minutes=10)            # Lo que pidió Bruno: tiene este rato para contestar desde el teléfono.
-ANSWER_WITHIN_AUTOMATIC = timedelta(minutes=2)
+ANSWER_WITHIN = timedelta(minutes=10)            # El rato que tiene Bruno para contestar desde el teléfono, con el aviso ya mandado.
 QUIET_FROM, QUIET_TO = 22, 8                     # Lo automático no avisa de noche; queda en pendientes.
 
 # Lo escribe el programa, no Bruno: no amplía lo que ya estaba acordado.
@@ -738,7 +737,8 @@ class DelegationService:
             "cancelled": bool(d.get("cancelled")) and d["status"] == FAILED,
             "session_id": d["session_id"],
             "status": d["status"],
-            "status_text": STATUS_SPOKEN.get(d["status"], d["status"]),
+            "status_text": "Espera tu respuesta" if d.get("asked") and d["status"] == WORKING else STATUS_SPOKEN.get(d["status"], d["status"]),
+            "needs_answer": bool(d.get("asked")) and d["status"] == WORKING,
             "done": d["status"] == FINISHED,
             "summary": d.get("summary"),
             "question": d.get("question"),
@@ -950,6 +950,8 @@ class DelegationService:
                 record["id"],
             )
 
+    on_unanswered = None  # callable(job_id, request_id): la mesa de permisos lo anota.
+
     # -- trabajo automático (regulador de cupo) ---------------------------------------
     def _live_jobs(self, record: dict) -> list:
         """Lo que está corriendo de verdad en ese chat: si Bruno contestó ahí, ya no es el trabajo que se lanzó."""
@@ -1021,8 +1023,8 @@ class DelegationService:
         if asked.get("id") != request_id:
             record["asked"] = asked = {"id": request_id, "since": _iso(self._now())}
             data["_dirty"] = True
-        limit = ANSWER_WITHIN_AUTOMATIC if record.get("automatic") else ANSWER_WITHIN
-        if self._now() - (_parse(asked["since"]) or self._now()) < limit:
+        # Una pregunta o un plan los contesta Bruno y nadie más.
+        if waiting.get("kind", "permission") != "permission" or self._now() - (_parse(asked["since"]) or self._now()) < ANSWER_WITHIN:
             return
         try:
             self._messages.respond_interaction(job.id, request_id, {"action": "deny", "message": UNANSWERED})
@@ -1031,6 +1033,8 @@ class DelegationService:
         record.pop("asked", None)
         record["unanswered"] = int(record.get("unanswered") or 0) + 1
         data["_dirty"] = True
+        if self.on_unanswered is not None:
+            self.on_unanswered(job.id, request_id)
 
     # -- novedades de afuera ---------------------------------------------------------
     def waiting_for(self, fact: str, text: str) -> list[dict]:
@@ -1506,6 +1510,9 @@ class DelegationService:
                 continue
             if record["status"] != WORKING:
                 continue
+            if record.get("asked") and not self._child_busy(record):
+                record.pop("asked", None)
+                data["_dirty"] = True
             if self._messages.get_session(record["session_id"]) is None:
                 record["status"] = FAILED
                 record["summary"] = "El chat de la ejecución ya no existe."

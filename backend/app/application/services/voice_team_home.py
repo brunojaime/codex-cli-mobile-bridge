@@ -75,9 +75,12 @@ class RemoteTeam:
         self._url = url.rstrip("/")
         self._timeout = timeout
 
-    def _call(self, method: str, path: str, form: dict[str, str] | None = None) -> Any:
+    def _call(self, method: str, path: str, form: dict[str, str] | None = None, *, payload: dict | None = None) -> Any:
         data = urllib.parse.urlencode(form).encode() if form is not None else None
-        request = urllib.request.Request(self._url + path, data=data, method=method)
+        headers = {}
+        if payload is not None:
+            data, headers = json.dumps(payload, ensure_ascii=False).encode(), {"Content-Type": "application/json"}
+        request = urllib.request.Request(self._url + path, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=self._timeout) as response:
                 raw = response.read()
@@ -114,6 +117,22 @@ class RemoteTeam:
 
     def retry(self, submission_id: str) -> dict:
         return self._call("POST", f"/message-outbox/{submission_id}/retry", {})
+
+    def waiting(self) -> list[dict]:
+        """Lo que espera a Bruno en esa máquina."""
+        return [run for run in self._call("GET", "/runs/overview")["runs"] if run.get("pending")]
+
+    def answer(self, job_id: str, request_id: str, decision: dict) -> bool:
+        quote = urllib.parse.quote
+        try:
+            self._call("POST", f"/jobs/{quote(job_id, safe='')}/interactions/{quote(request_id, safe='')}", payload=decision)
+        except fs.FleetHttpError as exc:
+            if exc.status in {404, 409}:
+                return False
+            if exc.status is None:
+                raise ValueError(f"La {self.label} no responde: no sé si le llegó. Mirá de nuevo en un momento.") from None
+            raise ValueError(f"La {self.label} no aceptó la respuesta.") from None
+        return True
 
     def job(self, job_id: str) -> dict:
         return self._call("GET", f"/response/{urllib.parse.quote(job_id)}")

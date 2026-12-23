@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.app.application.services.voice_delegation_service import ANSWER_WITHIN, ANSWER_WITHIN_AUTOMATIC, FINISHED, STOPPED, WORKING
+from backend.app.application.services.voice_delegation_service import ANSWER_WITHIN, FINISHED, STOPPED, WORKING
 from backend.app.budget import ledger
 from backend.app.budget.governor import DONE, OUT, PAUSED, READY, RUNNING, STUCK, Governor
 from backend.app.budget.plan import Reading, Spend, compute, edges, steady
@@ -325,7 +325,7 @@ def waiting(id):
     return [{"status": "waiting", "kind": "permission", "interaction": json.dumps({"request_id": id})}]
 
 
-@pytest.mark.parametrize("automatic,limit", [("Un trabajo automático", ANSWER_WITHIN_AUTOMATIC), (None, ANSWER_WITHIN)])
+@pytest.mark.parametrize("automatic,limit", [("Un trabajo automático", ANSWER_WITHIN), (None, ANSWER_WITHIN)])
 def test_a_permission_nobody_answers_is_denied_with_a_way_out(tmp_path, automatic, limit):
     clock = [datetime(2026, 12, 23, 1, 33, tzinfo=ART)]
     _, delegation, bridge = _setup(tmp_path, clock)
@@ -413,7 +413,7 @@ def test_after_bruno_answers_in_the_chat_it_can_still_be_stopped_and_unblocked(t
     d.bridge.respond_interaction = lambda *a: answers.append(a)
     job.activities = waiting("r9")
     d.delegation.refresh()
-    d.clock[0] += ANSWER_WITHIN_AUTOMATIC
+    d.clock[0] += ANSWER_WITHIN
     d.delegation.refresh()
     assert [a[0] for a in answers] == [job.id]
     d.governor.pause(stop=True)

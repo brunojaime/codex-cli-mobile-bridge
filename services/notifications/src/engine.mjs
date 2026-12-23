@@ -22,7 +22,7 @@ export function createEngine({db,environment,projectId,origin,credential,bridgeI
   if(!event||event.cancelled_at)return false;
   if(event.kind==='device.test')return event.installation_id===installation;
   // Una novedad no es la respuesta de un chat: haber leído ese chat no la da por leída.
-  if(event.kind==='novelty')return true;
+  if(event.kind==='novelty'||event.kind==='permission')return true;
   const session=one('SELECT workspace_path,archived_at FROM sessions WHERE id=?',event.session_id);
   if(!session||session.archived_at)return false;
   const stamp=event.ready_at??event.created_at;
@@ -54,6 +54,7 @@ export function createEngine({db,environment,projectId,origin,credential,bridgeI
    let title='Codex Mobile',body='Tenés una respuesta lista para leer.',readyAt=event.ready_at??event.created_at;
    if(event.kind==='device.test')body='Las notificaciones de este teléfono están funcionando.';
    else if(event.kind==='novelty')body='Hay novedades.';
+   else if(event.kind==='permission')body='Un trabajo te necesita.';
    else {
     const session=one('SELECT * FROM sessions WHERE id=?',event.session_id);
     if(!session||session.archived_at){sql.prepare('UPDATE bridge_push_events SET cancelled_at=? WHERE id=?').run(now(),event.id);continue;}
