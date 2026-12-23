@@ -19,61 +19,81 @@ def zepto(answer, scope="Zeptomail.email.READ", status=200, **config):
     return c, seen
 
 
+def letter(ref, sent="2026-12-22T23:00:00-03:00", app="Polo", **more):
+    return {"request_id": f"r-{ref}", "email_info": {"email_reference": ref, "from": {"name": app, "address": "x@nienfos.com"}, "processed_time": sent, **more}}
+
+
+def logs(*rows):
+    return {"metadata": {"offset": 0, "count": 50}, "data": {"logs": list(rows)}, "status": "success"}
+
+
 def test_zeptomail_counts_bounces_and_estimates_credit():
-    mails = [{"email_reference": f"m{i}", "agent_key": "k1", "sent_time": "2026-12-22T20:00:00Z"} for i in range(130)]
+    # Los primeros 30 son de antes del último dato del panel. «m49» se repite: entró un correo mientras se leía.
+    mails = [letter(f"m{i}", "2026-12-22T21:00:00-03:00" if i < 30 else "2026-12-22T23:00:00-03:00") for i in range(130)]
+    mails.insert(50, mails[49])
+    bounced = mails[0] | {"email_info": mails[0]["email_info"] | {"subject": "Turno"},
+                          "email_delivery_details": {"hardbounce": [{"category": "User not found", "reason": "5.1.1 ana@x.test", "recipient": "ana@x.test"}]}}
 
     def answer(url):
         if "is_hb" in url:
-            return 200, {"data": [mails[0] | {"subject": "Turno"}]}
+            return 200, logs(bounced)
+        if "is_sb" in url:
+            return 200, logs(bounced)
         if "is_" in url:
-            return 200, {"data": []}
+            return 200, logs()
         start = int(url.split("offset=")[1].split("&")[0])
-        return 200, {"data": mails[start:start + 100]}
+        return 200, logs(*mails[start:start + 50])
 
-    c, seen = zepto(answer, agentes={"k1": "Polo"}, credito={"quedaban": 7093, "visto": "2026-12-22T22:00:00-03:00", "vence": "2027-04-12T23:59:00-03:00"})
+    c, seen = zepto(answer, credito={"quedaban": 7093, "visto": "2026-12-22T22:00:00-03:00", "vence": "2027-04-12T23:59:00-03:00"})
     r = c.read({})
     assert r.data["enviados"] == 130 and r.data["por_app"] == {"Polo": 130}
-    assert r.data["rebotes"] == [{"id": "m0", "app": "Polo", "tipo": "rebote definitivo", "asunto": "Turno", "hora": r.data["rebotes"][0]["hora"]}]
-    assert r.data["credito"] == {"quedan_aprox": 6963, "poco": False, "vence": r.data["credito"]["vence"]}
-    assert any("El crédito es una cuenta" in w for w in r.warnings) and any("motivo del rebote" in w for w in r.warnings)
+    assert r.data["rebotes"] == [{"id": "m0", "app": "Polo", "tipo": "rebote definitivo", "motivo": "User not found", "asunto": "Turno", "hora": r.data["rebotes"][0]["hora"]}]
+    assert r.data["credito"] == {"quedan_aprox": 6993, "poco": False, "vence": r.data["credito"]["vence"]}
+    assert any("El crédito es una cuenta" in w for w in r.warnings) and "ana@" not in str(r.data)
+    assert len(seen) == 8 and all("limit=50" in u for u in seen)  # El crédito sale de lo ya leído.
+    full = [letter(f"n{i}") for i in range(400)]  # Justo ocho páginas: la siguiente viene vacía y ahí termina.
+    exact = zepto(lambda url: (200, logs()) if "is_" in url else (200, logs(*full[(at := int(url.split("offset=")[1].split("&")[0])):at + 50])))[0].read({})
+    assert exact.data["enviados"] == 400 and not any("cortada" in w for w in exact.warnings)
+    before = zepto(answer, credito={"quedaban": 7093, "visto": "2026-12-01T22:00:00-03:00"})[0].read({})
+    assert before.data["credito"]["quedan_aprox"] == 6963
     assert all(u.startswith("https://cpaas.zoho.com/v1.1/email?") for u in seen)
 
 
 def test_zeptomail_refuses_wider_access_and_says_when_it_ignores_the_credit():
     for scope in ("Zeptomail.email.ALL", "Zeptomail.email.READ,ZohoMail.messages.CREATE", ""):
-        c, seen = zepto(lambda _u: (200, {"data": []}), scope=scope)
+        c, seen = zepto(lambda _u: (200, logs()), scope=scope)
         with pytest.raises(ConnectorError) as failure:
             c.read({})
         assert failure.value.code == "permiso_excesivo" and not seen
     old = {"quedaban": 9000, "visto": (NOW - timedelta(days=61)).isoformat()}
-    r = zepto(lambda _u: (200, {"data": []}), credito=old)[0].read({})
+    r = zepto(lambda _u: (200, logs()), credito=old)[0].read({})
     assert r.data["credito"] is None and any("No sé cuánto crédito" in w for w in r.warnings)
     with pytest.raises(ConnectorError):
-        zepto(lambda _u: (200, {"data": []}), status=400)[0].read({})
+        zepto(lambda _u: (200, logs()), status=400)[0].read({})
     with pytest.raises(ConnectorError):
-        zepto(lambda _u: (200, {"data": []}))[0]._get("/v1.1/email/template")
+        zepto(lambda _u: (200, logs()))[0]._get("/v1.1/email/template")
 
 
 EL_404 = {"error": {"code": "EL_404", "message": "Email log not found"}, "status": "failure"}
 
 
 def test_zeptomail_without_bounces_is_zero():
-    mail = {"email_reference": "m", "agent_key": "k", "sent_time": "2026-12-22T20:00:00Z"}
-    for empty in ((200, {"data": []}), (400, EL_404), (200, EL_404)):
-        r = zepto(lambda url, empty=empty: empty if "is_" in url else (200, {"data": [mail]}))[0].read({})
+    mail = letter("m")
+    for empty in ((200, logs()), (400, EL_404), (200, EL_404)):
+        r = zepto(lambda url, empty=empty: empty if "is_" in url else (200, logs(mail)))[0].read({})
         assert r.data["enviados"] == 1 and r.data["rebotes"] == []
         assert zepto(lambda _u, empty=empty: empty)[0].read({}).data["enviados"] == 0
 
 
 def test_zeptomail_never_takes_the_unknown_for_zero(caplog):
-    mail = {"subject": "Turno de Ana", "to": "ana@x.test"}
+    mail = letter("m", subject="Turno de Ana", to=[{"address": "ana@x.test"}])
     for answer, code in (((200, {"status": "success"}), "respuesta"), ((200, {"data": None}), "respuesta"), ((200, {"data": {"ana@x.test": mail}}), "respuesta"),
-                         ((200, {"data": ["x"]}), "respuesta"), ((200, None), "respuesta"), ((200, {"data": [], "error": {"code": "XX_1"}}), "respuesta"),
+                         ((200, {"data": []}), "respuesta"), ((200, {"data": {}}), "respuesta"), ((200, logs("x")), "respuesta"), ((200, logs({"request_id": "r"})), "respuesta"), ((200, None), "respuesta"), ((200, logs() | {"error": {"code": "XX_1"}}), "respuesta"),
                          ((400, {"error": {"code": "LE_101", "message": "ana@x.test"}}), "servicio"), ((500, EL_404), "servicio"),
                          ((401, None), "acceso_rechazado"), ((403, EL_404), "sin_permiso"), ((429, None), "rate_limited")):
         # También cuando sólo falla el filtro de rebotes: no se informa «sin rebotes».
         for only in ("", "is_mailfailure"):
-            c, _ = zepto(lambda url, answer=answer, only=only: answer if only in url else (200, {"data": [mail]}))
+            c, _ = zepto(lambda url, answer=answer, only=only: answer if only in url else (200, logs(mail)))
             with pytest.raises(ConnectorError) as failure:
                 c.read({})
             assert failure.value.code == code
