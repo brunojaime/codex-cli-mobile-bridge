@@ -2487,7 +2487,8 @@ class MessageService:
                  "content": item.content}
                 for item in self._repository.list_messages(session.id)
                 if item.status == ChatMessageStatus.COMPLETED and item.content
-                and agent_id != AgentId.REVIEWER
+                # Revisor y resumen reciben en su pedido el tramo que les toca.
+                and agent_id not in (AgentId.REVIEWER, AgentId.SUMMARY)
             ]
             if history:
                 transcript = json.dumps(history, ensure_ascii=False)
@@ -5713,8 +5714,11 @@ class MessageService:
                     return workspace
             return workspaces[0]
 
+        # Los workspaces se listan con la ruta real; quien llama puede traer una
+        # que pasa por un enlace simbólico (en macOS, todo /tmp y /var).
+        wanted = {workspace_path, str(Path(workspace_path).expanduser().resolve())}
         for workspace in workspaces:
-            if workspace.path == workspace_path:
+            if workspace.path in wanted:
                 return workspace
 
         raise ValueError(f"Workspace {workspace_path} was not found.")
