@@ -46,6 +46,8 @@ from backend.app.application.services.workspace_execution_order import workspace
 from backend.app.api.session_list_routes import build_session_list_router
 from backend.app.api.project_secret_routes import build_secret_router
 from backend.app.api.schemas import (
+    RadarOutcomeRequest,
+    RadarSourceRequest,
     AgentConfigurationRequest,
     AgentProfileCreateRequest,
     AgentProfileImportRequest,
@@ -361,6 +363,7 @@ from backend.app.application.services.permission_desk import PermissionDesk
 from backend.app.application.services.voice_delegation_service import is_quiet
 from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, permission_push, permission_push_off, push_event
 from backend.app.novelties.inbox import BadNews
+from backend.app.novelties.radar import GUIDE as RADAR_GUIDE, BadCard, Radar
 from backend.app.api import claude_usage_routes
 from backend.app.budget.governor import Governor, restart_waiting
 from backend.app.application.services.role_connectors import (
@@ -8313,6 +8316,7 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
         push=push_event(settings.chat_store_path, service.any_role_session),
     )
     desk.budget = _start_budget(container, desk, delegation)
+    desk.radar = _start_radar(container, desk)
     service.attach_news(desk)
 
     def loop() -> None:
@@ -8324,6 +8328,25 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
                 logging.getLogger(__name__).exception("news tick failed")
 
     Thread(target=loop, name="voice-news", daemon=True).start()
+
+
+def _start_radar(container: AppContainer, desk: NoveltyDesk) -> Radar:
+    """El radar tecnológico. Sin «radar» en la configuración no lee nada. Lo que hay que pensar va a la cola del regulador."""
+    url = f"http://127.0.0.1:{container.settings.api_port}"
+    radar = Radar(path=Path(container.settings.voice_mode_state_path).parent / "radar.sqlite3", config=desk._config, now=desk._now, queue=desk.budget.add,
+                  notify=desk.inbox.receive, url=url)
+    desk.budget.guides["radar"] = RADAR_GUIDE.format(url=url)
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(300)
+            try:
+                radar.tick()
+            except Exception:
+                logging.getLogger(__name__).exception("radar tick failed")
+
+    Thread(target=loop, name="tech-radar", daemon=True).start()
+    return radar
 
 
 def _start_budget(container: AppContainer, desk: NoveltyDesk, delegation: DelegationService) -> Governor:
@@ -9166,6 +9189,68 @@ async def change_budget_work(work_id: str, action: Literal["primero", "sacar", "
     def run() -> dict:
         _voice_mode_service(container).budget_order(payload.role, action)
         return budget.change(work_id, action)
+    return await run_in_threadpool(_memory_call, run)
+
+
+def _radar(container: AppContainer) -> Radar:
+    radar = _news_desk(container).radar
+    if radar is None:
+        raise HTTPException(status_code=404, detail="El radar no está en esta máquina.")
+    return radar
+
+
+@router.get("/voice/radar")
+async def get_radar(todo: bool = False, container: AppContainer = Depends(get_container)) -> dict:
+    """What is new in technology: adopted, being tried, watched, and which sources could not be read."""
+    radar = _radar(container)
+    return await run_in_threadpool(lambda: radar.view(everything=todo))
+
+
+@router.get("/voice/radar/novedades")
+async def get_radar_news(container: AppContainer = Depends(get_container)) -> dict:
+    radar = _radar(container)
+    return {"novedades": await run_in_threadpool(radar.pending)}
+
+
+@router.post("/voice/radar/leer")
+async def read_radar(request: Request, container: AppContainer = Depends(get_container)) -> dict:
+    """The daily read, now. Only from this machine; no model involved."""
+    _only_this_machine(request)
+    radar = _radar(container)
+    return await run_in_threadpool(lambda: radar.read(everything=True))
+
+
+@router.post("/voice/radar/fichas", status_code=201)
+async def deliver_radar(request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    _only_this_machine(request)
+    radar = _radar(container)
+    try:
+        return await run_in_threadpool(radar.deliver, payload)
+    except (BadCard, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/voice/radar/fichas/{card_id}")
+async def settle_radar_card(card_id: str, request: Request, payload: RadarOutcomeRequest, container: AppContainer = Depends(get_container)) -> dict:
+    _only_this_machine(request)
+    radar = _radar(container)
+    try:
+        return await run_in_threadpool(radar.settle, card_id, payload.estado, payload.resultado)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Esa ficha no existe.") from exc
+    except BadCard as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/voice/radar/fuentes")
+async def change_radar_source(payload: RadarSourceRequest, container: AppContainer = Depends(get_container)) -> dict:
+    radar = _radar(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).budget_order(payload.role, "fuente")
+        if payload.accion == "sumar":
+            return {"fuente": radar.add_source(name=payload.nombre, kind=payload.tipo or "", url=payload.url or "", front=payload.frente or "otros", why="La pidió Bruno.", origin="nombrado")["name"]}
+        return radar.silence(payload.nombre, payload.accion == "silenciar")
     return await run_in_threadpool(_memory_call, run)
 
 
