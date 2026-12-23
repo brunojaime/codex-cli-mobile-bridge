@@ -365,7 +365,8 @@ from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, permi
 from backend.app.novelties.inbox import BadNews
 from backend.app.novelties.radar import GUIDE as RADAR_GUIDE, BadCard, Radar
 from backend.app.api import claude_usage_routes
-from backend.app.novelties.hunt import BUILD as HUNT_BUILD, GUIDE as HUNT_GUIDE, IDEA, SEARCH, BadHunt, Hunt
+from backend.app.novelties.factory import Factory
+from backend.app.novelties.hunt import BUILD as HUNT_BUILD, CANNED, CANNED_SUPPORTS, GUIDE as HUNT_GUIDE, IDEA, SEARCH, BadHunt, Hunt
 from backend.app.budget.governor import Governor, restart_waiting
 from backend.app.application.services.role_connectors import (
     EXTERNAL_NOTE,
@@ -8352,10 +8353,13 @@ def _start_hunt(container: AppContainer, desk: NoveltyDesk) -> Hunt:
     """La búsqueda propia. Sin «busqueda» en la configuración no hace nada. Buscar y armar son trabajos de la cola del regulador."""
     url, budget = f"http://127.0.0.1:{container.settings.api_port}", desk.budget
     hunt = Hunt(path=Path(container.settings.voice_mode_state_path).parent / "busqueda.sqlite3", config=desk._config, now=desk._now, governor=budget, memory=desk.memory,
-                notify=desk.inbox.receive, radar_titles=desk.radar.titles, signals=desk.signals)
-    budget.guides[SEARCH] = HUNT_GUIDE.format(url=url)
+                notify=desk.inbox.receive, radar_titles=desk.radar.titles, signals=desk.signals, radar_queries=desk.radar.queries, add_source=desk.radar.add_source,
+                home=lambda: Path(container.settings.projects_root) / "nienfos-platform")
+    hunt.factory = budget.runners[CANNED] = Factory(host=lambda: str(hunt.rule()["equipo_fabrica"]), brief=hunt.order)
+    desk.radar.explored = lambda: hunt.active
+    budget.guides[SEARCH] = HUNT_GUIDE.format(url=url, canned=CANNED_SUPPORTS)
     budget.guides[IDEA] = HUNT_BUILD.format(url=url, excluded=", ".join(hunt.rule()["excluidos"]) or "los clientes")
-    budget.silent, budget.holds, budget.seeks = {SEARCH, IDEA}, hunt.holds, lambda: hunt.active
+    budget.silent, budget.holds, budget.seeks = {SEARCH, IDEA, CANNED}, hunt.holds, lambda: hunt.active
 
     def loop() -> None:
         while True:

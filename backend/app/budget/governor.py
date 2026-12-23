@@ -193,6 +193,12 @@ class Governor:
             row = self._db.execute("SELECT state FROM queue WHERE id=?", (id,)).fetchone()
         return row["state"] if row else None
 
+    def where(self, id: str) -> str | None:
+        """Quién lo está haciendo: la ejecución de este Bridge o el pedido a la fábrica."""
+        with self._lock:
+            row = self._db.execute("SELECT delegation FROM queue WHERE id=?", (id,)).fetchone()
+        return row["delegation"] if row else None
+
     def titles(self) -> list[str]:
         with self._lock:
             return [r["title"] for r in self._db.execute("SELECT title FROM queue ORDER BY created DESC LIMIT 400")]
