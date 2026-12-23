@@ -362,6 +362,9 @@ def test_each_permission_counts_on_its_own_and_a_question_in_front_does_not_hide
     delegation.refresh()
     clock[0] += timedelta(minutes=11)
     delegation.refresh()
+    job.activities = [question]
+    delegation.refresh()
+    assert delegation.board()[0]["needs_answer"]  # La pregunta sigue figurando como «Espera tu respuesta».
     assert answers == told == ["r1", "r2"]  # Los dos juntos. Ni la pregunta, ni el que Bruno contestó justo antes.
 
 

@@ -1013,10 +1013,11 @@ class DelegationService:
     def _answer_unattended(self, data: dict, record: dict) -> None:
         """Un permiso o una pregunta que nadie contesta no puede dejar colgada la ejecución ni el reinicio del Bridge."""
         # Una pregunta o un plan los contesta Bruno y nadie más. Cada permiso cuenta desde que se pidió, haya lo que haya adelante.
-        waiting = [(job, json.loads(a["interaction"])["request_id"]) for job in self._live_jobs(record) for a in job.activities or []
-                   if a.get("status") == "waiting" and a.get("interaction") and a.get("kind", "permission") == "permission"]
+        every = [(job, json.loads(a["interaction"])["request_id"], a.get("kind", "permission")) for job in self._live_jobs(record) for a in job.activities or []
+                 if a.get("status") == "waiting" and a.get("interaction")]
+        waiting = [(job, request) for job, request, kind in every if kind == "permission"]
         before = record.get("asked") or {}
-        asked = {request: before.get(request) or _iso(self._now()) for _, request in waiting}
+        asked = {request: before.get(request) or _iso(self._now()) for _, request, _ in every}
         for job, request in waiting:
             if self._now() - (_parse(asked[request]) or self._now()) < ANSWER_WITHIN:
                 continue
