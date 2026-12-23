@@ -18,15 +18,17 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Callable, Iterable
 
 from backend.app.application.services.role_connectors import BadQuery, ConnectorError, parse_at
 from backend.app.novelties.adapters import ADAPTERS, Adapter
 from backend.app.novelties.interpreter import Model, Usage, interpret
-from backend.app.novelties.model import FACTS, LOG, Item, Poll, iso, uid
+from backend.app.novelties.model import FACTS, LOG, Item, Poll, iso, plain, uid
 
 log = logging.getLogger("novedades")
+ART = ZoneInfo("America/Argentina/Buenos_Aires")
 
 SEEN_DAYS = 120
 MAX_WAIT = 6 * 3600
@@ -52,11 +54,12 @@ def utcnow() -> datetime:
 
 
 def private_db(path: Path, schema: str) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    os.close(fd)
-    os.chmod(path, 0o600)
-    db = sqlite3.connect(path, check_same_thread=False, timeout=15, isolation_level=None)
+    if str(path) != ":memory:":
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        os.chmod(path, 0o600)
+    db = sqlite3.connect(str(path), check_same_thread=False, timeout=15, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(schema)
@@ -88,7 +91,10 @@ def single(path: Path):
 
 class Detector:
     def __init__(self, connectors: Iterable, deliver: Callable[[dict], None], *, path: Path, config: Callable[[], dict] = lambda: dict(DEFAULTS),
-                 model: Model | None = None, adapters: Iterable[Adapter] | None = None, now: Callable[[], datetime] = utcnow) -> None:
+                 model: Model | None = None, adapters: Iterable[Adapter] | None = None, now: Callable[[], datetime] = utcnow,
+                 pending: Callable[[], list[dict]] = lambda: []) -> None:
+        # ``pending``: compromisos abiertos que guarda el Bridge, para reconocer cuándo un mensaje muestra que se cumplieron.
+        self._pending = pending
         self._connectors = {c.id: c for c in connectors}
         self._deliver, self._config, self._model, self._now = deliver, config, model, now
         self._adapters = {a.id: a for a in (adapters if adapters is not None else [a() for a in ADAPTERS])}
@@ -123,6 +129,12 @@ class Detector:
         config, used = self._config(), self.usage()
         return (used["llamadas"] < int(config["tope_modelo_diario"])
                 and used["tokens_entrada"] + used["tokens_salida"] < int(config["tope_tokens_diario"]))
+
+    def spent(self, used: Usage) -> None:
+        self._spent(used)
+
+    def allowed(self) -> bool:
+        return self._allowed()
 
     def status(self) -> dict:
         off, rows = set(self._config()["apagados"]), []
@@ -231,7 +243,23 @@ class Detector:
         """Resume lo escrito por personas. Si la entrega falla, el resumen ya pagado se reutiliza."""
         if not fresh:
             return []
-        lines = interpret([i for i in fresh], lambda i: uid(id, i.key, i.state), self._drafted, self._allowed, self._spent)
+        opened: list[dict] | None = None
+
+        def pending(line: Item) -> list[dict]:
+            nonlocal opened
+            if not line.person:
+                return []
+            if opened is None:
+                try:
+                    opened = list(self._pending())
+                except Exception:  # noqa: BLE001 - sin la lista sólo se pierde el cierre automático.
+                    opened = []
+            # Lo que se debe con esa persona o en ese grupo: por el nombre, o por de dónde salió el compromiso.
+            who = _names(f"{line.person} {line.title}")
+            return [c for c in opened if who & (_names(str(c.get("person") or "")) | _names(str(c.get("origin") or "")))]
+
+        lines = interpret([i for i in fresh], lambda i: uid(id, i.key, i.state), self._drafted, self._allowed, self._spent,
+                          pending, self._now().astimezone(ART).date().isoformat())
         return [self._row(id, line) for line in lines]
 
     def _drafted(self, system: str, prompt: str):
@@ -253,7 +281,9 @@ class Detector:
         members = i.members or [uid(id, i.key, i.state)]
         return {"uid": uid(id, i.key, i.state), "members": members, "source": id, "role": i.role, "level": i.level, "topic": i.topic or id,
                 "title": i.title, "detail": i.detail, "at": i.at, "fact": i.fact if i.fact in FACTS else None, "verified": bool(i.verified),
-                "proposal": i.proposal, "suspicious": i.suspicious, "about": uid(id, i.about, "") if i.about else None}
+                "proposal": i.proposal, "suspicious": i.suspicious, "about": uid(id, i.about, "") if i.about else None,
+                "person": i.person, "origin": i.origin, "people": i.people, "commitments": [] if i.suspicious else i.commitments,
+                "fulfilled": [] if i.suspicious else i.fulfilled}
 
     def _send(self, id: str, rows: list[dict], opened: list[dict] | None) -> None:
         if not rows and opened is None:
@@ -284,6 +314,13 @@ class Detector:
                         busy.add(id)
                         pool.submit(one, id)
                 stop.wait(5)
+
+
+_GENERIC = {"grupo", "mail", "whatsapp", "reunion", "resumen", "escribio", "mando", "nienfos", "con", "del", "los", "las", "una", "que", "por", "para"}
+
+
+def _names(text: str) -> set[str]:
+    return {w for w in plain(text).replace(":", " ").replace(",", " ").split() if len(w) > 2 and w not in _GENERIC}
 
 
 class DeliveryError(Exception):
