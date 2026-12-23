@@ -58,7 +58,7 @@ def expiring(id: str, poll: Poll, expires_at: str | None, now: datetime) -> Poll
         close = ends - now <= EXPIRES_NOW
         title = f"El acceso para leer {id} vence {_day(ends)}"
         poll.open.append(Open("acceso", title, "ingeniera", due=ends.isoformat()))
-        poll.items.append(Item(f"acceso:{ends.date()}:{'cerca' if close else 'pronto'}", title, "ingeniera", level=URGENT if close else NORMAL,
+        poll.items.append(Item(f"acceso:{ends.date()}:{'cerca' if close else 'pronto'}", title, "ingeniera", level=NORMAL,
                                topic=f"fuente:{id}", timed=True, about="acceso", detail="Hay que renovarlo antes de esa fecha o esa fuente deja de leerse."))
     return poll
 
@@ -619,8 +619,8 @@ class MeetingNotes(Adapter):
         poll = Poll()
         for r in data["reuniones"]:
             title = clean(re.sub(r"^resumen\s*[—:-]+\s*", "", r.get("titulo") or "", flags=re.I) or f"Reunión de {r['proyecto']}", 70)
-            text = "\n\n".join(f"{name}:\n{r[key]}" for key, name in (("participantes", "Participantes"), ("acuerdos", "Acuerdos"),
-                                                                    ("proximos", "Próximos pasos")) if r.get(key))
+            text = "\n\n".join(f"{name}:\n{r[key]}" for key, name in (("participantes", "Participantes"), ("proximos", "Próximos pasos"),
+                                                                    ("acuerdos", "Acuerdos")) if r.get(key))  # Lo que no se puede cortar, primero.
             poll.items.append(Item(r["id"], f"Resumen listo: {title}", self.role, level=LOG, at=r.get("hora"), topic="reuniones:resumenes",
                                    raw=text, long=True, person=str(r["proyecto"] or ""), origin=title))
         return poll

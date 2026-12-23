@@ -33,7 +33,7 @@ SYSTEM = (
     "\"las palabras exactas que lo muestran\"}]. Ante la duda, no lo pongas. Hoy es {today}."
 )
 TOPICS = {"reunion", "pregunta", "problema", "pago", "aprobacion", "aviso", "charla"}
-MAX_THREADS, MAX_CHARS, LONG_CHARS = 12, 1200, 9000
+MAX_THREADS, MAX_LONG, MAX_CHARS, LONG_CHARS = 12, 3, 1200, 9000
 KINDS = {"promesa", "pedido"}
 
 
@@ -104,7 +104,7 @@ def merge(messages: list[Item], ids: list[str]) -> Item:
     return Item(key=last.key, state=last.state, title=title, role=last.role, level=level, topic=last.topic, at=last.at,
                 detail=last.detail, thread=last.thread, about=last.about, fact=last.fact, verified=last.verified,
                 proposal=next((m.proposal for m in reversed(messages) if m.proposal), None),
-                suspicious=any(is_suspicious(m.raw) for m in messages), members=ids, person=last.person, origin=last.origin,
+                suspicious=any(is_suspicious(m.raw) for m in messages if not m.long), members=ids, person=last.person, origin=last.origin,
                 people=last.people, long=any(m.long for m in messages))
 
 
@@ -118,7 +118,7 @@ def _found(row: dict, raw: str, pending: dict[str, dict], limit: int) -> tuple[l
     new, done = [], []
     for c in row.get("compromisos") if isinstance(row.get("compromisos"), list) else []:
         if (isinstance(c, dict) and all(isinstance(c.get(k), str) and c[k].strip() for k in ("quien", "que")) and c.get("tipo") in KINDS
-                and _quoted(c.get("cita"), raw) and not is_suspicious(f"{c['que']} {c['cita']}")):
+                and _quoted(c.get("cita"), raw) and not is_suspicious(f"{c['que']} {c['cita']}", meeting=limit > 3)):
             new.append({"who": clean(c["quien"], 60), "to": clean(c.get("a_quien") if isinstance(c.get("a_quien"), str) else "", 60),
                         "what": clean(c["que"], 180), "due": c.get("cuando") if isinstance(c.get("cuando"), str) else None, "kind": c["tipo"]})
     for c in row.get("cumplidos") if isinstance(row.get("cumplidos"), list) else []:
@@ -137,14 +137,29 @@ def interpret(items: list[Item], ids: Callable[[Item], str], model: Model | None
         raw = "\n".join(m.raw for m in messages if m.raw)
         line = merge(messages, [ids(m) for m in messages])
         out.append(line)
-        if raw:
-            asked.append((line, raw[:LONG_CHARS] if line.long else raw[-MAX_CHARS:]))
+        if raw and line.long:
+            # El resumen de una reunión se lee renglón por renglón: lo que le habla al sistema se saca y se avisa; el resto vale.
+            kept = [row for row in raw.splitlines() if not is_suspicious(row, meeting=True)]
+            if len(kept) < len(raw.splitlines()):
+                line.level = NORMAL if line.level == LOG else line.level
+                line.detail = "Ojo: saqué del resumen renglones que intentaban dar órdenes. No se hizo nada con eso."
+            asked.append((line, "\n".join(kept)[:LONG_CHARS]))
+        elif raw:
+            asked.append((line, raw[-MAX_CHARS:]))
         if line.suspicious:
             line.proposal = None
             line.detail = "Ojo: el mensaje intenta dar órdenes. No se hizo nada con eso."
-    for start in range(0, len(asked), MAX_THREADS):
-        batch = [(line, raw) for line, raw in asked[start:start + MAX_THREADS] if not line.suspicious]
-        if not batch or model is None or not allowed():
+    asked = [(line, raw) for line, raw in asked if not line.suspicious and raw.strip()]
+    # Las reuniones van de a pocas: son largas y perder la respuesta de una tanda es perder varias.
+    longs, short = [a for a in asked if a[0].long], [a for a in asked if not a[0].long]
+    batches = ([longs[i:i + MAX_LONG] for i in range(0, len(longs), MAX_LONG)]
+               + [short[i:i + MAX_THREADS] for i in range(0, len(short), MAX_THREADS)])
+    for batch in batches:
+        if model is None:
+            continue
+        if not allowed():
+            for line, _ in batch:
+                line.unread = True
             continue
         waiting = [{c["id"]: c for c in pending(line)[:6]} for line, _ in batch]
         prompt = "\n\n".join(
@@ -153,7 +168,10 @@ def interpret(items: list[Item], ids: Callable[[Item], str], model: Model | None
             + f"\n<<<\n{raw.replace('<<<', '').replace('>>>', '')}\n>>>" for n, (line, raw) in enumerate(batch, 1))
         text, usage = model(SYSTEM.replace("{today}", today or "desconocido"), prompt)
         spent(usage)
-        for n, row in _answers(text, len(batch)).items():
+        answers = _answers(text, len(batch))
+        for n, (line, _) in enumerate(batch, 1):
+            line.unread = n not in answers
+        for n, row in answers.items():
             line, raw = batch[n - 1]
             if not line.long:
                 line.detail = clean(row["resumen"], 220)
