@@ -116,6 +116,7 @@ class Governor:
         self.silent: set[str] = set()     # De dónde vienen los que no avisan al terminar: su resultado se cuenta en otro lado.
         self.holds: Callable[[str], bool] = lambda _source: False  # Lo que está en la cola pero apagado.
         self.seeks: Callable[[], bool] = lambda: False             # Si con la cola vacía sale solo a buscar.
+        self.runners: dict[str, object] = {}  # Lo que no es un chat de este Bridge (la fábrica): se lanza, frena y mide igual.
         self._rows: dict[str, tuple[datetime, list]] = {}
         self._budget = Budget(False, "Recién arranco: todavía no leí el uso.")
         self._state: dict = {}
@@ -243,6 +244,9 @@ class Governor:
             rows = self._local() if not host else self._remote(host)
             if rows is not None:
                 self._rows[host] = (self._now(), rows)
+        for source, runner in self.runners.items():
+            if self._db.execute("SELECT 1 FROM queue WHERE source=? AND delegation IS NOT NULL AND state<>?", (source, OUT)).fetchone():
+                runner.refresh()
 
     def _spends(self) -> list[Spend] | None:
         now, rule = self._now(), self._rule()
@@ -265,8 +269,11 @@ class Governor:
 
     def measure(self) -> Budget:
         readings, self._state = self._usage()
+        away = {w["id"]: w["sessions"] for runner in self.runners.values() for w in runner.board()}
         for item in self._items(RUNNING, DONE, STUCK, PAUSED):
             known = json.loads(item["sessions"])
+            if more := [s for s in away.get(item["delegation"], []) if s not in known]:
+                self._set(item["id"], sessions=json.dumps([*known, *more]))
             session = self._provider(item["chat"]) if item["chat"] and (item["state"] == RUNNING or not known) else None
             if session and session not in known:
                 self._set(item["id"], sessions=json.dumps([*known, session]))
@@ -318,10 +325,14 @@ class Governor:
             return f"Claude rechazó los últimos trabajos: pruebo de nuevo a las {datetime.fromisoformat(until).astimezone(ART):%H:%M}."
         return ""
 
+    def _here(self) -> list[dict]:
+        """Lo que corre en este Bridge. La fábrica corre en otra máquina: un reinicio de acá no la toca."""
+        return [i for i in self._items(RUNNING) if i["source"] not in self.runners]
+
     def _must_yield(self) -> bool:
         """Un reinicio espera y lo único que queda corriendo es lo automático."""
-        active = self._restarting()
-        return active is not None and active <= len(self._items(RUNNING))
+        active, here = self._restarting(), self._here()
+        return bool(here) and active is not None and active <= len(here)
 
     def _stumble(self) -> None:
         """Claude no atiende (límite, sesión, caída): espera cada vez más, hasta dos horas, sin gastar la cola."""
@@ -361,7 +372,7 @@ class Governor:
             running = self._items(RUNNING)
             stop = self._why_stop(budget) if running else ""
             if stop:
-                self._stop(running[-1], stop)
+                self._stop((self._here() if self._must_yield() else running)[-1], stop)
                 return
             why = self.blocked()
             if why or not budget.ok or self._too_much(budget):
@@ -387,9 +398,13 @@ class Governor:
     def _launch(self, item: dict, room: float) -> None:
         now, points = iso(self._now()), min(self.estimate(item), room)
         try:
+            runner = self.runners.get(item["source"])
             if item["delegation"]:
-                self._delegation.continue_automatic(item["delegation"], CONTINUE)
+                runner.resume(item["delegation"]) if runner else self._delegation.continue_automatic(item["delegation"], CONTINUE)
                 self._set(item["id"], state=RUNNING, note="", launched=now)
+                return
+            if runner:
+                self._set(item["id"], state=RUNNING, delegation=runner.launch(item), started=now, launched=now)
                 return
             brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points) + self.guides.get(item["source"], "")
             launched = self._delegation.launch(item["project"], brief, role="ingeniera", automatic=item["title"], **({"silent": True} if item["source"] in self.silent else {}))
@@ -407,15 +422,18 @@ class Governor:
             self._stumble()
 
     def _stop(self, item: dict, why: str) -> None:
-        if self._delegation.stop_automatic(item["delegation"]):
+        runner = self.runners.get(item["source"])
+        if runner.stop(item["delegation"]) if runner else self._delegation.stop_automatic(item["delegation"]):
             self._set(item["id"], state=PAUSED, note=why, ended=iso(self._now()))
 
     def follow(self) -> None:
         """Pasa a la cola lo que hicieron los chats: terminó, se frenó, falló o espera a Bruno."""
-        board = {d["id"]: d for d in self._delegation.board()}
+        board = {d["id"]: d for d in [*self._delegation.board(), *(w for runner in self.runners.values() for w in runner.board())]}
         now = iso(self._now())
         for item in self._items(RUNNING):
             work = board.get(item["delegation"])
+            if work is None and item["source"] in self.runners:
+                continue  # Todavía no se le pudo preguntar a la otra máquina.
             status = work["status"] if work else FAILED
             if status == WORKING:
                 continue
@@ -433,7 +451,7 @@ class Governor:
             self._meta("tropiezos", "0")
             if status == FINISHED:
                 self._set(item["id"], state=DONE, note=note, ended=now)
-                if item["source"] in ("motor", "idea"):
+                if item["source"] in ("motor", "idea", *self.runners):
                     self._decide(item["id"], "hecha", note)
             elif status == FAILED and work and item["tries"] < 1:
                 self._set(item["id"], state=PAUSED, tries=item["tries"] + 1, note=note, ended=now)
