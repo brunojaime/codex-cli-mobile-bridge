@@ -2,6 +2,7 @@
 
 - No existe un pedido de «enviar» para el rol: sólo puede preparar. El borrador que ve Bruno lo escribe este programa con
   los mismos datos que se van a mandar, no el modelo.
+- Un aviso puede traer el correo ya escrito (``novelties/drafts.py``): lo prepara el Bridge al abrirlo y pasa por este mismo camino.
 - El sí vale para ese borrador, una sola vez y por media hora. Otro borrador, o cualquier otra cosa que diga Bruno en esa
   charla, lo anula. Tiene que llegar de su teléfono (``owner_device``).
 - El texto vive sólo en memoria: reiniciar el Bridge es como dejarlo vencer. El registro guarda quién, cuándo, a quién y
@@ -71,7 +72,12 @@ class Draft:
     files: list[tuple[str, bytes]]
     unsaid: list[str]
     created: datetime
-    state: str = "pending"  # pending | sending | sent | failed | uncertain | discarded | expired
+    # El aviso del que salió, de quién se trata y de dónde salió cada dirección que Bruno no escribió.
+    novelty: str = ""
+    contact: str = ""
+    sources: dict[str, str] = field(default_factory=dict)
+    # incomplete: se muestra sin botones, porque falta algo para poder mandarlo (``outcome`` dice qué).
+    state: str = "pending"  # incomplete | pending | sending | sent | failed | uncertain | discarded | expired
     outcome: str = ""
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -137,15 +143,19 @@ def _size(data: bytes) -> str:
 
 def draft_text(d: Draft) -> str:
     """Lo que Bruno aprueba: los mismos datos que se mandan, sin que Markdown esconda nada."""
-    lines = ["**Borrador de correo** · desde la cuenta de Nienfos", f"**Para:** {', '.join(d.to)}"]
+    lines = ["**Borrador de correo** · desde la cuenta de Nienfos", f"**Para:** {', '.join(d.to) or 'falta la dirección'}"]
     if d.cc:
         lines.append(f"**Copia:** {', '.join(d.cc)}")
     if d.bcc:
         lines.append(f"**Copia oculta:** {', '.join(d.bcc)}")
     lines += [f"**Asunto:** {_literal(d.subject)}",
               "**Adjuntos:** " + (", ".join(f"{_literal(n)} ({_size(b)})" for n, b in d.files) if d.files else "ninguno")]
-    if d.unsaid:
-        lines.append(f"⚠️ No escribiste vos esta dirección en la charla: {', '.join(d.unsaid)}. Revisala.")
+    unknown = [a for a in d.unsaid if a not in d.sources]
+    if unknown:
+        lines.append(f"⚠️ No escribiste vos esta dirección en la charla: {', '.join(unknown)}. Revisala.")
+    known = list(dict.fromkeys(d.sources[a] for a in d.unsaid if a in d.sources))
+    if known:
+        lines.append(f"**Dirección:** {' y '.join(known)}")
     head = "  \n".join(lines)
     return f"{head}\n\n" + "\n".join(f"> {_literal(line)}  " if line.strip() else ">" for line in d.text.split("\n"))
 
@@ -255,14 +265,20 @@ class MailDesk:
 
     # -- preparar -----------------------------------------------------------------------------------------
     def prepare(self, *, role_id: str, job_id: str, para: Any, cc: Any, cco: Any, asunto: Any, texto: Any, adjuntos: Any,
-                said: str, attached: set[str], projects: list[str]) -> Draft:
+                said: str, attached: set[str], projects: list[str], novelty: str = "", contact: str = "", sources: dict[str, str] | None = None,
+                missing: list[str] | None = None) -> Draft:
         ready = getattr(self._sender, "ready", None)
+        lacking = ""
         if ready is not None and not ready():
-            raise MailRejected("Todavía falta que Bruno dé el permiso para enviar.")
+            if not novelty:
+                raise MailRejected("Todavía falta que Bruno dé el permiso para enviar.")
+            lacking = "Todavía no lo puedo mandar: falta activar el envío de correos."
         to, copy, hidden = addresses(para, "para"), addresses(cc, "cc"), addresses(cco, "cco")
         copy = [a for a in copy if a not in to]
         hidden = [a for a in hidden if a not in to and a not in copy]
-        if not to:
+        if not to and novelty:
+            lacking = lacking or f"Para mandarlo me falta el correo de {' y '.join(missing or ['esa persona'])}. Decímelo y te lo dejo con el botón."
+        elif not to:
             raise MailRejected("Falta para quién es.")
         if len(to) + len(copy) + len(hidden) > MAX_PEOPLE:
             raise MailRejected(f"Son más de {MAX_PEOPLE} destinatarios.")
@@ -276,22 +292,23 @@ class MailDesk:
         heard = said.lower()
         written = lambda a: re.search(rf"(?<![\w.%+-]){re.escape(a)}(?![\w-]|\.\w)", heard)  # noqa: E731
         draft = Draft(id=uuid4().hex, role_id=role_id, job_id=job_id, to=to, cc=copy, bcc=hidden, subject=subject, text=text,
-                      files=read_files(adjuntos, attached, projects), unsaid=[a for a in [*to, *copy, *hidden] if not written(a)], created=self._now())
+                      files=read_files(adjuntos, attached, projects), unsaid=[a for a in [*to, *copy, *hidden] if not written(a)], created=self._now(),
+                      novelty=novelty, contact=contact, sources=sources or {}, **({"state": "incomplete", "outcome": lacking} if lacking else {}))
         with self._lock:
             self.discard(role_id)
             self._drafts[draft.id] = draft
             for old in list(self._drafts)[:-KEPT]:
                 if self._drafts[old].state != "sending":
                     self._drafts.pop(old)
-        self._note(draft, "preparado")
+        self._note(draft, "incompleto" if lacking else "preparado")
         return draft
 
     def discard(self, role_id: str) -> bool:
         """Hablar de otra cosa, o un borrador nuevo, anula el que estaba."""
         with self._lock:
-            found = [d for d in self._drafts.values() if d.role_id == role_id and d.state == "pending"]
+            found = [d for d in self._drafts.values() if d.role_id == role_id and d.state in ("pending", "incomplete")]
             for d in found:
-                d.state = "discarded"
+                d.state, d.outcome = "discarded", ""
         return bool(found)
 
     def _expire(self, d: Draft) -> None:
@@ -363,7 +380,7 @@ class MailDesk:
 
     # -- registro -----------------------------------------------------------------------------------------------
     def _note(self, d: Draft, result: str, *, strict: bool = False) -> None:
-        row = {"at": self._now().isoformat(), "correo": d.id, "rol": d.role_id, "pedido_por": "Bruno, desde su teléfono" if result != "preparado" else "el rol",
+        row = {"at": self._now().isoformat(), "correo": d.id, "rol": d.role_id, "pedido_por": "Bruno, desde su teléfono" if result not in ("preparado", "incompleto") else "el aviso" if d.novelty else "el rol",
                "para": d.to, "cc": d.cc, "cco": d.bcc, "adjuntos": len(d.files), "huella": d.fingerprint()[:16], "resultado": result}
         try:
             self._audit.parent.mkdir(parents=True, exist_ok=True)
@@ -383,9 +400,9 @@ class MailDesk:
         d = self.last(role_id)
         if d is None or self._now() - d.created > timedelta(hours=2):
             return None
-        state = {"sent": "salió", "failed": "no salió", "uncertain": "no se sabe si salió", "sending": "está saliendo",
+        state = {"incomplete": "se lo mostré sin botones porque falta algo para mandarlo", "sent": "salió", "failed": "no salió", "uncertain": "no se sabe si salió", "sending": "está saliendo",
                  "discarded": "quedó sin efecto, no salió", "expired": "venció, no salió"}.get(d.state, "espera el sí de Bruno")
-        return f"Último correo que preparaste (para {', '.join(d.to)}): {state}."
+        return f"Último correo que preparaste (para {', '.join(d.to) or d.contact or 'alguien sin dirección'}): {state}."
 
 
 def build_mail_desk(config: dict, audit: Path) -> MailDesk | None:
