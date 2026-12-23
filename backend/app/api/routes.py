@@ -47,6 +47,7 @@ from backend.app.api.session_list_routes import build_session_list_router
 from backend.app.api.project_secret_routes import build_secret_router
 from backend.app.api.schemas import (
     HuntAnswerRequest,
+    FaultAnswerRequest,
     RadarOutcomeRequest,
     RadarSourceRequest,
     AgentConfigurationRequest,
@@ -368,6 +369,7 @@ from backend.app.api import claude_usage_routes
 from backend.app.novelties.factory import Factory
 from backend.app.novelties.hunt import BUILD as HUNT_BUILD, CANNED, CANNED_SUPPORTS, GUIDE as HUNT_GUIDE, IDEA, SEARCH, BadHunt, Hunt
 from backend.app.budget.governor import Governor, restart_waiting
+from backend.app.novelties.fixes import FIX, GUIDE as FIX_GUIDE, BadFault, Fixes
 from backend.app.application.services.role_connectors import (
     EXTERNAL_NOTE,
     BadQuery,
@@ -8317,6 +8319,7 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
     desk.budget = _start_budget(container, desk, delegation)
     desk.radar = _start_radar(container, desk)
     desk.hunt = _start_hunt(container, desk)
+    desk.fixes = _start_fixes(container, desk, delegation)
     service.attach_news(desk)
 
     def loop() -> None:
@@ -8371,6 +8374,27 @@ def _start_hunt(container: AppContainer, desk: NoveltyDesk) -> Hunt:
 
     Thread(target=loop, name="own-search", daemon=True).start()
     return hunt
+
+
+def _start_fixes(container: AppContainer, desk: NoveltyDesk, delegation: DelegationService) -> Fixes:
+    """Las fallas claras se corrigen solas en dev. Sin «correcciones» en la configuración no hace nada."""
+    url, budget = f"http://127.0.0.1:{container.settings.api_port}", desk.budget
+    fixes = Fixes(path=Path(container.settings.voice_mode_state_path).parent / "correcciones.sqlite3", config=desk._config, now=desk._now, governor=budget, delegation=delegation,
+                  notify=desk.inbox.receive, home=lambda: Path(container.settings.projects_root) / "nienfos-platform", url=url)
+    budget.guides[FIX], budget.waits = FIX_GUIDE.format(url=url), fixes.waits
+    budget.silent, budget.guarded = {*budget.silent, FIX}, {FIX}
+    delegation.work_rules, delegation.unfixed = fixes.work_rules, fixes.unfixed
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(30)
+            try:
+                fixes.tick()
+            except Exception:
+                logging.getLogger(__name__).exception("fixes tick failed")
+
+    Thread(target=loop, name="own-fixes", daemon=True).start()
+    return fixes
 
 
 def _start_budget(container: AppContainer, desk: NoveltyDesk, delegation: DelegationService) -> Governor:
@@ -9185,8 +9209,8 @@ def _budget(container: AppContainer) -> Governor:
 @router.get("/voice/budget")
 async def get_budget(container: AppContainer = Depends(get_container)) -> dict:
     """What is left today for chats and for automatic work, what is running and what comes next."""
-    budget, hunt = _budget(container), _news_desk(container).hunt
-    return await run_in_threadpool(lambda: budget.view() | ({"busqueda": hunt.status()} if hunt is not None else {}))
+    budget, hunt, fixes = _budget(container), _news_desk(container).hunt, _news_desk(container).fixes
+    return await run_in_threadpool(lambda: budget.view() | ({"busqueda": hunt.status()} if hunt is not None else {}) | ({"correcciones": fixes.view()} if fixes is not None else {}))
 
 
 @router.post("/voice/budget/cola", status_code=201)
@@ -9336,6 +9360,57 @@ async def answer_hunt_idea(idea_id: str, payload: HuntAnswerRequest, container: 
         _voice_mode_service(container).memory_order(payload.role, "sirve" if payload.sirve else "descartar")
         return hunt.answer(idea_id, payload.sirve, payload.motivo)
     return await run_in_threadpool(_hunt_call, run)
+
+
+def _fixes(container: AppContainer) -> Fixes:
+    fixes = _news_desk(container).fixes
+    if fixes is None:
+        raise HTTPException(status_code=404, detail="Las correcciones no están en esta máquina.")
+    return fixes
+
+
+def _fix_call(run: Callable[[], dict]) -> dict:
+    try:
+        return run()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Esa falla no existe.") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/voice/fallas")
+async def get_faults(container: AppContainer = Depends(get_container)) -> dict:
+    """Clear faults that agents found: being fixed, fixed, and the few that wait for Bruno."""
+    return await run_in_threadpool(_fixes(container).view)
+
+
+@router.post("/voice/fallas", status_code=201)
+async def report_fault(request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    """A fault an agent reproduced. The server decides whether it is fixed on its own or Bruno is asked."""
+    _only_this_machine(request)
+    return await run_in_threadpool(_fix_call, lambda: _fixes(container).report(payload))
+
+
+@router.get("/voice/fallas/{fault_id}")
+async def get_fault(fault_id: str, container: AppContainer = Depends(get_container)) -> dict:
+    return await run_in_threadpool(_fix_call, lambda: _fixes(container).detail(fault_id))
+
+
+@router.post("/voice/fallas/{fault_id}/cierre")
+async def close_fault(fault_id: str, request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    """How the chat that fixed it checked it, while it still runs."""
+    _only_this_machine(request)
+    return await run_in_threadpool(_fix_call, lambda: _fixes(container).close(fault_id, payload))
+
+
+@router.post("/voice/fallas/{fault_id}/respuesta")
+async def answer_fault(fault_id: str, payload: FaultAnswerRequest, container: AppContainer = Depends(get_container)) -> dict:
+    """Bruno's yes or no to the only question. A yes is an order like any other: same 409."""
+    service, role = _voice_mode_service(container), payload.role if payload.role in VOICE_DELEGATION_ROLES else None
+    return await run_in_threadpool(_fix_call, lambda: _fixes(container).answer(
+        fault_id, payload.hacer, lambda project, brief: service.launch_execution(role_id=role, project=project, brief=brief)))
 
 
 @router.get("/voice/opportunities")

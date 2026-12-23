@@ -359,6 +359,10 @@ class PushNotificationService:
                 ) or {}
                 if meta.get("automatic") and is_quiet(datetime.now(timezone.utc)):
                     raise PushError("Lo automático no avisa de noche.", 410)
+                if meta.get("sent_back") == row["id"]:
+                    raise PushError("Todavía está corrigiendo lo que encontró.", 410)
+                if meta.get("silent") and NOTICE_KINDS.get(status) != "decision":
+                    raise PushError("Su resultado se cuenta en otro aviso.", 410)
                 role_id = meta.get("role_id") or row["origin_role"] or DEFAULT_ROLE
                 label = ROLE_LABELS.get(role_id)
                 if label:

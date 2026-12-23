@@ -1512,6 +1512,7 @@ class MessageService:
             skill_ids=normalized.skill_ids,
             mcp_server_ids=normalized.mcp_server_ids,
             config_overrides=tuple(overrides),
+            guarded=normalized.guarded,
         ).normalized()
 
     def list_agent_runs(self, session_id: str) -> list[AgentRun]:
