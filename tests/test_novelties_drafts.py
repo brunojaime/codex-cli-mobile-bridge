@@ -90,6 +90,9 @@ def test_an_unanswered_invitation_brings_the_mail_and_yes_sends_it_once(tmp_path
     assert sent.to == ["ana.perez@cliente.com"] and sent.subject == "¿Confirmamos la reunión del miércoles 23/12 a las 11:00?"
     team.say("Sí, envialo", "vendedora")
     assert len(team.zoho.sent) == 1 and team.desk.mail_queue("vendedora") == []
+    # Tampoco pidiéndolo por su identificador.
+    [done] = [i["id"] for i in team.desk.inbox.view()["paso"] if "respondió" in i["que"]]
+    assert team.desk.mail_plan(done) is None
     assert [i["respuesta"] for i in team.desk.inbox.view()["paso"] if "respondió" in i["que"]] == ["hecho"]
 
 
@@ -228,8 +231,9 @@ def test_only_the_phone_and_only_this_draft(tmp_path):
     [notice] = team.delegation.results()
     # Abrir el aviso con un «sí», o confirmar la novedad, no manda nada.
     [plan] = team.desk.mail_queue("tesorero")
-    with pytest.raises(ValueError):
-        team.desk.confirm(plan["id"])
+    with pytest.raises(ValueError, match="Sí, envialo"):
+        team.desk.confirm(plan["id"], start="2026-12-24T15:00")
+    assert team.calendar.events == {}
     team.open()
     assert "sólo vale si lo tocás en tu teléfono" in team.say("Sí, envialo", owner=False)["response"]
     team.clock[0] += timedelta(minutes=31)
