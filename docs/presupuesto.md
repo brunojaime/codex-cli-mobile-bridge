@@ -45,6 +45,11 @@ oportunidades entra solo. Con poco en la cola y cupo de sobra sale la
 [búsqueda propia](busqueda.md); si está apagada y la cola queda vacía con 2 puntos o más, avisa una vez por día y no inventa nada. El tamaño se estima con el
 promedio de los últimos trabajos iguales. Hasta dos a la vez, tres contando lo que mandó Bruno. Una falla se reintenta una vez.
 
+Un **enlatado entero** es un trabajo más de esta cola, pero lo hace la fábrica de la plataforma en la Lenovo: el regulador se lo pide, le
+pregunta cómo va, lo frena y lo retoma por ssh (`~/.local/share/nienfos-fabrica/fabrica pedir|estado|frenar|seguir`), y le cuenta todo lo que gastan sus
+chats, los que la prueban y los que la comparan. Va de a uno y sólo si entra en el cupo automático; si no, espera en la cola. Si la Lenovo
+no contesta, vale lo último que se supo: una red caída no es un trabajo terminado.
+
 ## Permisos que nadie contesta
 
 El Bridge **nunca concede un permiso solo**: Permitir es siempre un toque de Bruno. Cómo se avisa y se contesta:

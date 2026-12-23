@@ -629,6 +629,30 @@ def test_a_canned_product_that_fails_its_reviews_is_never_shown(tmp_path):
     assert state == EMPTY and "hecho con IA" in why and d.told == []
 
 
+def test_the_report_of_the_factory_may_take_a_while_to_arrive_but_not_forever(tmp_path):
+    d = Night(tmp_path, used=40, started=40)
+    shop = Workshop(d)
+    d.hunt.deliver(delivery(d.search(), canned()))
+    d.tick()
+    done = {"status": "done", "resultado": {"estado": "lista", "que_es": "Un turnero.", "para_quien": "floristas", "como_verlo": "https://demo.dev/x", "resultado": "6 recorridos andando", "revision_ux": "docs/reports/enlatados/x/ux/revision-ux.json"}}
+    shop.ideas[next(iter(shop.ideas))] |= done
+    d.tick(), d.hunt.tick()
+    assert states(d)[canned()["titulo"]][0] == QUEUED and d.told == []
+    done["resultado"]["revision_ux"] = d.review()  # Llegó.
+    d.clock[0] += timedelta(minutes=5)
+    d.tick(), d.hunt.tick()
+    assert states(d)[canned()["titulo"]][0] == BUILT
+    late = Night(tmp_path / "otra", used=40, started=40)
+    shop = Workshop(late)
+    late.hunt.deliver(delivery(late.search(), canned()))
+    late.tick()
+    shop.ideas[next(iter(shop.ideas))] |= done | {"resultado": done["resultado"] | {"revision_ux": "docs/reports/enlatados/x/ux/revision-ux.json"}}
+    late.tick(), late.hunt.tick()
+    late.clock[0] += timedelta(minutes=61)
+    late.tick(), late.hunt.tick()
+    assert states(late)[canned()["titulo"]][0] == EMPTY and late.told == []
+
+
 def test_the_factory_is_paused_resumed_and_never_lost_by_a_network_cut_or_a_restart_here(tmp_path):
     d = Night(tmp_path, used=40, started=40)
     shop = Workshop(d)
