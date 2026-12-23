@@ -21,6 +21,7 @@ from backend.app.novelties.detector import private_db, utcnow
 from backend.app.novelties.model import COMING, MISSING, NORMAL, clean, iso, plain
 
 OPEN, DONE, GONE = "abierto", "cumplido", "borrado"
+PROPOSED, CLOSED, REFUSED = "propuesto", "cerrado", "rechazado"  # Un cierre comprobado (closing.py).
 PROMISE, ASK = "promesa", "pedido"
 # Sólo el nombre exacto: «Santiago Fernández» o «el equipo de Sureste» son clientes.
 TEAM = frozenset(("bruno", "bruno jaime", "nienfos", "mariano", "mariano muratore", "santi", "santiago", "santiago dore", "nosotros", "yo",
@@ -48,6 +49,9 @@ CREATE TABLE IF NOT EXISTS prefs(id TEXT PRIMARY KEY, topic TEXT NOT NULL, verdi
 CREATE TABLE IF NOT EXISTS opportunities(id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, why TEXT NOT NULL,
   evidence TEXT NOT NULL, effort TEXT NOT NULL, step TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
   created TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS closings(uid TEXT PRIMARY KEY, target TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, rule TEXT NOT NULL,
+  proof TEXT NOT NULL, state TEXT NOT NULL, at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS closings_target ON closings(target, state);
 CREATE TABLE IF NOT EXISTS forgotten(mark TEXT PRIMARY KEY, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS addresses(key TEXT PRIMARY KEY, email TEXT NOT NULL, at TEXT NOT NULL);
 """
@@ -200,6 +204,8 @@ class Memory:
     def reopen(self, id: str) -> dict:
         with self._lock:
             self._need(id)
+            # Bruno dice que no estaba: esas pruebas no vuelven a proponerse ni a cerrarlo.
+            self._db.execute("UPDATE closings SET state=? WHERE target=? AND state<>?", (REFUSED, id, REFUSED))
             self._db.execute("UPDATE commitments SET state=?, evidence=NULL, closed=NULL, updated=? WHERE id=?", (OPEN, iso(self._now()), id))
             return self.commitment(id)
 
@@ -220,7 +226,15 @@ class Memory:
     def reminders(self) -> dict:
         """Lo que hay que contar ahora: vence hoy, vence mañana, venció, o lleva una semana abierto sin fecha."""
         today, now, items, opened = self._today(), self._now(), [], []
+        seems = {c["target"] for c in self.closings(state=PROPOSED, kind="compromiso")}
+        asks = [c for c in self.commitments() if c["id"] in seems]
+        if asks:
+            opened.append({"key": "cierres", "title": f"{'Un compromiso parece' if len(asks) == 1 else f'{len(asks)} compromisos parecen'} ya cumplido"
+                           f"{'' if len(asks) == 1 else 's'}: falta que digas si {'lo' if len(asks) == 1 else 'los'} cierro", "role": "encargado", "kind": MISSING,
+                           "due": None, "topic": "compromisos:cierres"})
         for c in self.commitments():
+            if c["id"] in seems and not c["due"]:
+                continue  # Va en la línea de arriba: no figura además como algo que falta hacer.
             line, topic = say(c), f"compromisos:{c['person'] or 'varios'}"
             base = {"role": c["role"], "topic": topic, "about": c["id"], "level": NORMAL}
             if c["due"]:
@@ -239,6 +253,33 @@ class Memory:
                 opened.append({"key": c["id"], "title": f"Sin fecha, desde {day_name(datetime.fromisoformat(c['created']).astimezone(ART).date())}: {line}",
                                "role": c["role"], "kind": MISSING, "due": None, "topic": topic})
         return {"items": items, "open": opened}
+
+    # -- cierres comprobados -------------------------------------------------------------
+    def closing(self, *, uid: str, target: str, kind: str, title: str, rule: str, proof: str, sure: bool) -> str | None:
+        """Guarda que algo pendiente figura hecho, con su prueba. Devuelve cómo quedó, o ``None`` si esa prueba ya se contó o Bruno
+        la rechazó. Lo que Bruno dijo una vez que no estaba no se vuelve a cerrar solo: a lo sumo se propone."""
+        with self._lock:
+            if self._db.execute("SELECT 1 FROM closings WHERE uid=?", (uid,)).fetchone():
+                return None
+            refused = self._db.execute("SELECT 1 FROM closings WHERE target=? AND title=? AND state=?", (target, title, REFUSED)).fetchone()
+            state = CLOSED if sure and not refused else PROPOSED
+            if state == PROPOSED and self._db.execute("SELECT 1 FROM closings WHERE target=? AND title=? AND state=?", (target, title, PROPOSED)).fetchone():
+                return None  # Ya se lo propuse con otra prueba y no contestó: no insisto.
+            self._db.execute("INSERT INTO closings VALUES(?,?,?,?,?,?,?,?)", (uid, target, kind, title, rule, clean(proof, 240), state, iso(self._now())))
+            return state
+
+    def closing_of(self, uid: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM closings WHERE uid=?", (uid,)).fetchone()
+            return dict(row) if row else None
+
+    def closings(self, *, state: str, kind: str) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._db.execute("SELECT * FROM closings WHERE state=? AND kind=? ORDER BY at DESC", (state, kind))]
+
+    def settle_closing(self, uid: str, state: str) -> None:
+        with self._lock:
+            self._db.execute("UPDATE closings SET state=? WHERE uid=?", (state, uid))
 
     # -- personas ----------------------------------------------------------------------
     def touch(self, name: str, *, channel: str, at: str | None = None, line: str = "", ref: str = "", kind: str = "") -> None:

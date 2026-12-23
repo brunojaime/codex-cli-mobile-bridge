@@ -645,6 +645,8 @@ class DelegationService:
         self._summary_requests: list[tuple[str, dict, str]] | None = None
         # Manda la respuesta de Bruno a una ejecución que corre en otro equipo.
         self._remote_sender: Callable[[dict, str, str], None] | None = None
+        # La prueba de que lo que preguntaba una ejecución ya está hecho, si la hay (novelties/closing.py).
+        self.already_done: Callable[[dict], str | None] = lambda _d: None
 
     # -- estado durable ----------------------------------------------------------
     def _load(self) -> dict:
@@ -765,6 +767,9 @@ class DelegationService:
 
         def line(d: dict) -> str:
             extra = d.get("question") or d.get("summary") or ""
+            proof = self.already_done(d) if d["status"] == WAITING and d.get("question") else None
+            if proof:
+                extra = f"no se lo preguntes, ya está: {proof}. Preguntaba: {extra}"
             flag = " [resultado sin ver]" if d["id"] in pending else ""
             where = f" · corre en la {d['origin_label']}" if d.get("origin_label") else ""
             return (

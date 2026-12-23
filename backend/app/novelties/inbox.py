@@ -51,8 +51,10 @@ class Inbox:
     def __init__(self, path: Path, notify: Callable[[dict], None], *, now: Callable[[], datetime] = utcnow,
                  act: Callable[[dict], dict | None] = lambda _item: None,
                  learn: Callable[[str, dict], dict | None] = lambda _source, _row: None, cap: Callable[[], int] = lambda: DAILY_CAP,
-                 offer: Callable[[dict], bool] = lambda _proposal: True) -> None:
+                 offer: Callable[[dict], bool] = lambda _proposal: True, settled: Callable[[], set[tuple[str, str]]] = set) -> None:
         # ``offer``: si esta máquina puede ofrecer esa propuesta (un correo, sólo donde se pueden preparar correos).
+        # ``settled``: pendientes (clave, título) que ya se comprobó que están: no se listan. Si el pendiente cambia, vuelve solo.
+        self._settled = settled
         # ``cap``: cuántos avisos comunes por día. Pasado el tope, lo que no es urgente espera al resumen de la mañana siguiente.
         self._cap, self._offer = cap, offer
         self._db = private_db(path, SCHEMA)
@@ -207,9 +209,9 @@ class Inbox:
     def _digest(self, here: datetime, now: datetime) -> dict | None:
         news = [r for role in ROLES for r in self._untold(role, NORMAL)]
         muted = {t for t, v in self.preferences().items() if v == NEVER}
-        said = {r["about"] for r in news}
+        said, settled = {r["about"] for r in news}, self._settled()
         opened = [r for r in self._db.execute("SELECT * FROM open ORDER BY due IS NULL, due, since")
-                  if r["source"] not in muted and r["key"] not in muted]
+                  if r["source"] not in muted and r["key"] not in muted and (r["key"], r["title"]) not in settled]
         missing = [r for r in opened if r["kind"] == MISSING]
         fresh, old = [r for r in missing if not r["told_at"] and r["key"] not in said], [r for r in missing if r["told_at"]]
         coming = [r for r in opened if r["kind"] == COMING and r["key"] not in said]
@@ -285,12 +287,19 @@ class Inbox:
             self._db.executemany("UPDATE items SET told_at=?, answer=COALESCE(answer, 'ya no corresponde') WHERE uid=?",
                                  [(iso(self._now()), u) for u in rows if u not in uids])
 
+    def drop(self, about: str) -> None:
+        """Los avisos de ese pendiente que todavía no se contaron ya no salen."""
+        with self._lock:
+            self._db.execute("UPDATE items SET told_at=?, answer=COALESCE(answer, 'ya no corresponde') WHERE about=? AND told_at IS NULL", (iso(self._now()), about))
+
     def view(self, *, role: str | None = None, hours: int = 24, log: bool = False, limit: int = 100) -> dict:
         since, say = iso(self._now() - timedelta(hours=hours)), lambda text: friendly(text, self._now())
         with self._lock:
             rows = self._db.execute("SELECT * FROM items WHERE created>=? AND (? IS NULL OR role=?) AND (? OR level<>?) ORDER BY created DESC LIMIT ?",
                                     (since, role, role, int(log), LOG, max(1, min(int(limit), 5000)))).fetchall()
             opened = self._db.execute("SELECT * FROM open WHERE (? IS NULL OR role=?) ORDER BY due IS NULL, due, since LIMIT 60", (role, role)).fetchall()
+            settled = self._settled()
+            opened = [r for r in opened if (r["key"], r["title"]) not in settled]
             hidden = self._db.execute("SELECT count(*) FROM items WHERE created>=? AND (? IS NULL OR role=?) AND level=?", (since, role, role, LOG)).fetchone()[0]
         return {
             "paso": [{"id": r["uid"], "fuente": r["source"], "tema": r["topic"], "rol": r["role"], "nivel": r["level"], "que": say(r["title"]), "detalle": say(r["detail"]),

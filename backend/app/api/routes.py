@@ -8981,6 +8981,11 @@ async def answer_novelty(
     desk = _news_desk(container)
 
     def run() -> dict:
+        if desk.is_closing(novelty_id):
+            # Cerrar o reabrir un pendiente pide las mismas palabras que en la memoria: un «sí» suelto no alcanza.
+            if words := desk.closing_order(novelty_id, action):
+                _voice_mode_service(container).memory_order(payload.role, words)
+            return desk.answer_closing(novelty_id, done=action == "confirmar")
         if action == "descartar":
             return desk.discard(novelty_id)
         _voice_mode_service(container).news_order(payload.role)
@@ -9020,7 +9025,8 @@ async def get_memory(sobre: str | None = Query(None, max_length=80), container: 
 
     def run() -> dict:
         closed = [c for c in memory.commitments(state="cumplido", about=sobre, days=14)][:10]
-        return {"nota": EXTERNAL_NOTE, "compromisos": [_commitment_view(c) for c in memory.commitments(about=sobre)],
+        seems = _news_desk(container).seems_done()
+        return {"nota": EXTERNAL_NOTE, "compromisos": [_commitment_view(c) | {"parece_cumplido": seems.get(c["id"])} for c in memory.commitments(about=sobre)],
                 "cumplidos_hace_poco": [_commitment_view(c) for c in closed],
                 "personas": [{"nombre": p["name"], "ultimo_contacto": p["last_at"], "por": p["channel"], "en_que_quedaron": p["line"],
                               "nota": p["note"]} for p in memory.people(sobre, 12 if sobre else 30)],
@@ -9269,6 +9275,16 @@ async def receive_opportunities(payload: dict, request: Request, container: AppC
         return await run_in_threadpool(_news_desk(container).propose, payload)
     except (BadNews, KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="Formato de oportunidades inválido.") from exc
+
+
+@router.post("/voice/closings")
+async def receive_closings(payload: dict, request: Request, container: AppContainer = Depends(get_container)) -> dict:
+    """Pending things the closing check found already done, each with its proof. Delivered by this same machine."""
+    _only_this_machine(request)
+    try:
+        return await run_in_threadpool(_news_desk(container).close, payload)
+    except (BadNews, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Formato de cierres inválido.") from exc
 
 
 @router.get("/voice/opportunities/senales")
