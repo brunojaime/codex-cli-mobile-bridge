@@ -44,6 +44,7 @@ WORK_BRANCH = re.compile(r"^(?:wip|respaldo|resguardo|rescate|archive|backup|mac
 MEDIA = "png jpg jpeg gif webp avif svg mp4 mov webm mp3 wav m4a ogg pdf zip gz tgz ttf otf woff woff2 ico psd glb sqlite sqlite3 db apk aab ipa".split()
 NOT_CODE = ("*.md", "*.mdx", "*.txt", "*.csv", "*.lock", "package-lock.json")
 BLOCKS_ROBOTS = {401, 403, 405, 406, 429, 451, 503}
+ARRIVES = timedelta(hours=1)              # Lo que tarda como mucho en llegar acá el informe que deja la fábrica.
 BRAKE = [timedelta(minutes=m) for m in (15, 30, 60, 120, 240, 1440)]          # Si falla (no si no encuentra): cada vez más, hasta una prueba por día.
 GATHER = timedelta(hours=6)                                              # Cuánto espera lo terminado a que termine lo que corre, para contarlo junto.
 CACHE = Path.home() / ".cache/nienfos-busqueda"
@@ -402,6 +403,10 @@ class Hunt:
         try:
             self.settle(id, found)
         except BadHunt as exc:
+            since = datetime.fromisoformat(self._meta(f"llega:{id}") or iso(self._now()))
+            if "no existe docs/" in str(exc) and self._now() - since < ARRIVES:  # El informe viaja desde la otra máquina: todavía no llegó.
+                self._meta(f"llega:{id}", iso(since))
+                return True
             self._idea(id, state=EMPTY, reason=f"La fábrica terminó, pero no se muestra: {exc}")
         return True
 
