@@ -4,8 +4,8 @@ Lista cerrada de acciones. Solas: retomar una ejecución que esperaba justo ese 
 Nienfos, sin invitados, lo que acordó alguien del equipo con día y hora claros. Todo lo demás se propone y espera el sí de
 Bruno. Ninguna acción escribe a terceros, publica ni mueve plata.
 
-Una invitación sin responder y un cobro vencido traen el correo ya escrito (``drafts.py``). Prepararlo no es mandarlo: entra a la
-mesa de correos cuando Bruno abre el aviso y sale sólo con su «Sí, envialo».
+Una invitación sin responder trae el correo ya escrito (``drafts.py``). Prepararlo no es mandarlo: entra a la mesa de correos
+cuando Bruno abre el aviso y sale sólo con su «Sí, envialo».
 """
 from __future__ import annotations
 
@@ -403,11 +403,7 @@ class NoveltyDesk:
     def _offers(self, proposal: dict) -> bool:
         if proposal.get("type") != MAIL:
             return True
-        config = self._config().get("borradores", True)
-        skip = config.get("sin_cobro") if isinstance(config, dict) else None
-        # Clientes a los que Gestión ya les manda su recordatorio: no se les escribe dos veces por lo mismo.
-        quiet = isinstance(skip, list) and proposal.get("about") == "cobro" and plain(str(proposal.get("contact"))) in {plain(str(s)) for s in skip}
-        return self.can_mail and self._safe and config is not False and not quiet
+        return self.can_mail and self._safe and self._config().get("borradores", True) is not False
 
     def mail_plan(self, uid: str) -> dict | None:
         """El correo de ese aviso, si todavía corresponde. ``to`` puede venir vacío: falta la dirección."""
@@ -415,9 +411,6 @@ class NoveltyDesk:
         p = (item or {}).get("proposal") or {}
         if p.get("type") != MAIL or item["answer"] or item["suspicious"] or not self._offers(p) or not self.inbox.still(p["covers"]):
             return None
-        covers = {key for key, _ in p["covers"]}
-        if p["about"] == "cobro" and any(covers < {k for k, _ in i["proposal"]["covers"]} for i in self.inbox.drafts() if i["proposal"]["about"] == "cobro"):
-            return None  # Venció otra cosa del mismo cliente: el correo más nuevo ya nombra las dos.
         to, missing = list(p["to"]), list(p["missing"])
         sources = {a: "la de la invitación" for a in to}
         known = self.memory.address(p["contact"]) if p["contact"] and not to else None
@@ -436,11 +429,11 @@ class NoveltyDesk:
             self._given.pop(old)
 
     def mail_queue(self, role: str) -> list[dict]:
-        """Los que esperan el sí. El Encargado los ve todos, porque cuenta el resumen de la mañana. Uno por correo, no por deuda."""
+        """Los que esperan el sí. El Encargado los ve todos, porque cuenta el resumen de la mañana. Uno por correo."""
         out, seen = [], set()
         for item in self.inbox.drafts():
             plan = self.mail_plan(item["uid"]) if role in (item["role"], "encargado") else None
-            # Dos clientes pueden deber lo mismo: el texto solo no los distingue.
+            # Dos invitados pueden recibir el mismo texto: solo no los distingue.
             mail = (plan["contact"], *plan["to"], *plan["missing"], plan["text"]) if plan else None
             if plan and mail not in seen:
                 seen.add(mail)
@@ -448,7 +441,7 @@ class NoveltyDesk:
         return out
 
     def mail_done(self, uid: str, answer: str, detail: str | None = None, address: str | None = None) -> None:
-        """Bruno ya decidió sobre ese correo. Las otras deudas que iban en el mismo quedan resueltas con él."""
+        """Bruno ya decidió sobre ese correo."""
         item = self.inbox.item(uid)
         if item is None:
             return
@@ -456,10 +449,7 @@ class NoveltyDesk:
         self._given.pop(uid, None)
         if address and p.get("contact"):
             self.memory.keep_address(p["contact"], address)
-        mine = {key for key, _ in p.get("covers") or []}
-        same = [i["uid"] for i in self.inbox.drafts() if p.get("about") == "cobro" and {k for k, _ in i["proposal"]["covers"]} <= mine]
-        for id in {uid, *same}:
-            self.inbox.answer(id, answer, detail=detail)
+        self.inbox.answer(uid, answer, detail=detail)
 
     # -- con el sí de Bruno ------------------------------------------------------------
     def confirm(self, uid: str, *, start: str | None = None, title: str | None = None) -> dict:

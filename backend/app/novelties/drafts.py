@@ -43,19 +43,3 @@ def invitation(title: str, when: str, guests: list[dict], covers: list[list[str]
             "subject": f"¿Confirmamos la reunión de {when}?".replace("de el ", "del "),
             "text": f"{hello}\n\nTe escribo para confirmar {meeting}, {when} (hora de Argentina). Todavía no vi la respuesta a la invitación del "
                     f"calendario.\n\n¿Te queda bien ese horario? Si no podés, decime cuál te sirve y lo cambiamos.{_SIGN}"}
-
-
-def debt(client: str, rows: list[tuple[str, str, str]], covers: list[list[str]]) -> dict | None:
-    """Un solo correo por cliente con todo lo vencido: (concepto, importe, día en que venció)."""
-    if not rows or is_suspicious(client) or any(is_suspicious(r[0]) for r in rows):
-        return None
-    named = [(_shown(concept, 80), amount, day) for concept, amount, day in rows]
-    if len(named) == 1:
-        concept, amount, day = named[0]
-        subject = f"Pago pendiente: {concept}" if concept else "Pago pendiente"
-        what = f"Te escribo por el pago{f' de «{concept}»' if concept else ''} por {amount}, que venció {day}."
-    else:
-        subject = "Pagos pendientes"
-        what = "Te escribo por estos pagos pendientes:\n\n" + "\n".join(f"- {concept or 'Pago'}: {amount}, venció {day}" for concept, amount, day in named)
-    return {"type": MAIL, "about": "cobro", "contact": client, "to": [], "missing": [client], "covers": covers, "subject": subject,
-            "text": f"Hola,\n\n{what}\n\nSi ya está pago, avisame y lo registro. Si no, ¿me decís para cuándo lo tenés previsto?{_SIGN}"}
