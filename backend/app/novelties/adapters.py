@@ -345,16 +345,23 @@ class GitHub(Adapter):
     id, every, role = "github", 30 * MIN, "ingeniera"
 
     def query(self, now, memo):
-        return {"dias": _days(now, memo, 2, 14)}
+        return {"dias": _days(now, memo, 4, 14)}
 
     def items(self, data, now, memo):
         poll = Poll()
         for repo in data["repos"]:
-            for f in repo.get("fallas") or []:
+            red: set[tuple] = set()
+            for f in sorted(repo.get("fallas") or [], key=lambda f: str(f.get("hora"))):
                 branch = str(f.get("rama") or "")
+                main = branch in {"main", "master"}
+                # Lo que ya venía fallando esta semana no es noticia en cada cambio: queda en «falta».
+                old, what = (f.get("tarea"), branch) in red, f"{repo['repo']}|{branch}|{f.get('tarea')}"
+                red.add((f.get("tarea"), branch))
+                if old and main and not any(o.key == what for o in poll.open):
+                    poll.open.append(Open(what, f"Sigue fallando una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}", self.role))
                 key = str(f.get("enlace") or f"{repo['repo']}|{branch}|{f.get('hora')}")
                 poll.items.append(Item(key, f"Falló una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}", self.role,
-                                       level=NORMAL if branch in {"main", "master"} else LOG, thread=f"{repo['repo']}|{branch}", topic=f"github:{repo['repo']}", at=f.get("hora")))
+                                       level=NORMAL if main and not old else LOG, about=what, thread=f"{repo['repo']}|{branch}", topic=f"github:{repo['repo']}", at=f.get("hora")))
         for p in data.get("pr_abiertos") or []:
             poll.items.append(Item(f"pr:{p.get('repo')}:{p.get('numero')}", f"Cambio para revisar en {p.get('repo')}: {clean(p.get('titulo'), 80)}",
                                    self.role, level=LOG, topic=f"github:{p.get('repo')}"))
@@ -481,17 +488,21 @@ class WhatsApp(Adapter):
         return {"dias": _days(now, memo, 3, 30) if memo.get("read_at") else "90", "limite": "100"}
 
     def items(self, data, now, memo):
-        poll = Poll()
+        known = memo.get("chats")
+        poll = Poll(memo={"chats": sorted({*(known or []), *(str(c["id"]) for c in data["chats"])})})
         for c in data["chats"]:
             who = clean(c.get("nombre") or "Un número sin nombre", 40)
-            poll.items.append(Item(f"nuevo:{c['id']}", f"Contacto nuevo por WhatsApp: {who}", self.role, at=c["ultimo_mensaje"], topic="whatsapp:nuevos"))
-            if c["lo_escribio"] != "el contacto":
+            new, wrote = known is not None and str(c["id"]) not in known, c["lo_escribio"] == "el contacto"
+            # Si además espera respuesta, va una sola línea.
+            poll.items.append(Item(f"nuevo:{c['id']}", f"Contacto nuevo por WhatsApp: {who}", self.role, at=c["ultimo_mensaje"], topic="whatsapp:nuevos",
+                                   level=LOG if wrote else NORMAL))
+            if not wrote:
                 continue
             person = c["atiende"] != "el asistente"
-            poll.items.append(Item(f"{c['id']}|{c['ultimo_mensaje']}", f"{who} escribió al WhatsApp de Nienfos", self.role, at=c["ultimo_mensaje"],
+            poll.items.append(Item(f"{c['id']}|{c['ultimo_mensaje']}", f"{who}{' (contacto nuevo)' if new else ''} escribió al WhatsApp de Nienfos", self.role, at=c["ultimo_mensaje"],
                                    thread=c["id"], raw=f"{who}: {c['texto']}", topic="whatsapp:chats",
                                    proposal=meeting_proposal(c["texto"] or "", who, parse_at(c["ultimo_mensaje"])),
-                                   level=NORMAL if person or talks_about_meeting(c["texto"] or "") else LOG))
+                                   level=NORMAL if new or person or talks_about_meeting(c["texto"] or "") else LOG))
             if person and _ago(c["ultimo_mensaje"], now) >= self.WAIT:
                 poll.open.append(Open(c["id"], f"{who} espera respuesta por WhatsApp desde {_day(parse_at(c['ultimo_mensaje']))}", self.role))
                 poll.items.append(Item(f"{c['id']}|{c['ultimo_mensaje']}|sin", f"{who} sigue sin respuesta por WhatsApp", self.role, topic="whatsapp:sin-responder", about=c["id"]))
