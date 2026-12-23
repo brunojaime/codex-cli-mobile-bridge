@@ -9,6 +9,9 @@
 # Usage: scripts/restart_when_idle.sh --url URL --service UNIT
 #          [--expect-commit PREFIX] [--max-wait SECONDS] [--poll SECONDS] [--system]
 #        scripts/restart_when_idle.sh --url URL --launchd LABEL ...   (macOS: launchctl kickstart)
+#
+# Exit: 0 a new process is healthy (and on --expect-commit); 124 never idle, nothing restarted;
+#       3 new process on another commit; 4 new process not healthy; 5 the restart did not happen; 2 bad usage.
 set -euo pipefail
 
 URL="" SERVICE="" LAUNCHD="" EXPECT="" MAX_WAIT=86400 POLL=10 SCOPE=user
@@ -37,48 +40,74 @@ drain() {
 
 # Mientras se espera, el regulador de cupo no lanza trabajo nuevo: si no, nunca habría un rato libre.
 FLAG="$HOME/.cache/nienfos-presupuesto/reinicio-pendiente"
-trap 'rm -f "$HOME/.cache/nienfos-presupuesto/reinicio-pendiente"' EXIT
+DRAINING=""
+finish() {
+  local code=$?
+  rm -f "$FLAG" 2>/dev/null || true
+  # Si algo falla a mitad de camino, el Bridge no queda en pausa.
+  if [[ -n "$DRAINING" ]]; then
+    for _ in 1 2 3 4 5 6; do drain false >/dev/null 2>&1 && { log "drain released"; break; }; sleep "$STEP"; done
+  fi
+  exit "$code"
+}
+trap finish EXIT
+STEP="${RESTART_STEP_SECONDS:-5}"
+pid() {
+  if [[ -n "$LAUNCHD" ]]; then launchctl list "$LAUNCHD" 2>/dev/null | sed -n 's/.*"PID" = \([0-9]*\);.*/\1/p'
+  elif [[ "$SCOPE" == system ]]; then systemctl show -p MainPID --value "$SERVICE"; else systemctl --user show -p MainPID --value "$SERVICE"; fi || true
+}
 
 deadline=$((SECONDS + MAX_WAIT))
 while :; do
   (( SECONDS < deadline )) || { log "timeout waiting for idle; nothing restarted"; exit 124; }
   active="$(curl -fsS -m 30 "$URL/maintenance/drain" | field active_job_count || echo unknown)"
   if [[ "$active" != "0" ]]; then
-    mkdir -p "${FLAG%/*}" && echo "$active" > "$FLAG"   # Cuántos quedan: si sólo queda lo automático, el regulador lo pausa.
+    { mkdir -p "${FLAG%/*}" && echo "$active" > "$FLAG"; } || true   # Cuántos quedan: si sólo queda lo automático, el regulador lo pausa.
     sleep "$POLL"; continue
   fi
   log "idle; enabling drain"
-  status="$(drain true)"
+  DRAINING=1
+  # Un error acá (disco lleno, 500) no es un reinicio: se suelta la pausa y se vuelve a esperar.
+  if ! status="$(drain true)"; then
+    log "the Bridge refused the drain; waiting again"
+    drain false >/dev/null 2>&1 && DRAINING=""
+    sleep "$POLL"; continue
+  fi
   ready=false
   for _ in 1 2 3 4 5 6; do
     [[ "$(field ready_to_restart <<<"$status")" == "true" ]] && { ready=true; break; }
-    sleep 5
-    status="$(curl -fsS -m 30 "$URL/maintenance/drain")"
+    sleep "$STEP"
+    status="$(curl -fsS -m 30 "$URL/maintenance/drain" || echo '{}')"
   done
   if [[ "$ready" != "true" ]]; then
     log "a job started meanwhile; releasing drain and waiting again"
-    drain false >/dev/null || true
-    continue
+    drain false >/dev/null && DRAINING=""
+    sleep "$POLL"; continue
   fi
-  log "restarting ${SERVICE:-$LAUNCHD}"
-  if [[ -n "$LAUNCHD" ]]; then launchctl kickstart -k "gui/$(id -u)/$LAUNCHD"
-  elif [[ "$SCOPE" == system ]]; then sudo -n systemctl restart "$SERVICE"; else systemctl --user restart "$SERVICE"; fi
+  before="$(pid)"
+  log "restarting ${SERVICE:-$LAUNCHD} (pid ${before:-none})"
+  restarted=true
+  if [[ -n "$LAUNCHD" ]]; then launchctl kickstart -k "gui/$(id -u)/$LAUNCHD" || restarted=false
+  elif [[ "$SCOPE" == system ]]; then sudo -n systemctl restart "$SERVICE" || restarted=false
+  else systemctl --user restart "$SERVICE" || restarted=false; fi
+  [[ "$restarted" == true ]] || { log "the restart command failed"; exit 5; }
   break
 done
 
 for _ in $(seq 1 60); do
   health="$(curl -fsS -m 30 "$URL/health" 2>/dev/null || true)"
-  if [[ -n "$health" ]]; then
+  now="$(pid)"
+  # Una respuesta sólo vale si la da un proceso nuevo.
+  if [[ -n "$health" && -n "$now" && "$now" != "$before" ]]; then
     commit="$(field backend_commit <<<"$health")"
-    log "health ok, backend_commit=$commit"
-    if [[ "$(curl -fsS -m 30 "$URL/maintenance/drain" | field requested)" == "true" ]]; then
-      drain false >/dev/null && log "drain released after restart"
-    fi
+    log "health ok, pid $before -> $now, backend_commit=$commit"
     if [[ -n "$EXPECT" && "$commit" != "$EXPECT"* ]]; then
       log "unexpected commit (wanted $EXPECT)"; exit 3
     fi
     exit 0
   fi
-  sleep 5
+  sleep "$STEP"
 done
+now="$(pid)"
+[[ -n "$now" && "$now" == "$before" ]] && { log "the process never changed"; exit 5; }
 log "backend did not become healthy after restart"; exit 4
