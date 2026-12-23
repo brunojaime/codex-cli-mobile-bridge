@@ -985,6 +985,7 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
       'decision' || 'question' => Icons.help_outline,
       'stopped' => Icons.pause_circle_outline,
       'failed' => Icons.error_outline,
+      'novedad' => Icons.notifications_none,
       _ => Icons.check_circle_outline,
     };
     return Card(
@@ -1035,8 +1036,8 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                 ],
                 if (r.content.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 10),
-                  const Text('Lo que respondió',
-                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                  Text(r.kind == 'novedad' ? 'Detalle' : 'Lo que respondió',
+                      style: const TextStyle(color: Colors.white54, fontSize: 12)),
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxHeight: 220),
                     child: SingleChildScrollView(
