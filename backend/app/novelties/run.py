@@ -1,0 +1,134 @@
+"""El proceso del detector: `python -m backend.app.novelties.run ensayo|real|estado|una-vez`.
+
+«ensayo» lee las fuentes de verdad y sólo anota qué habría avisado. «real» entrega a la bandeja del Bridge.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from backend.app.application.services.role_connectors import (
+    CalendarConnector, ConnectorError, GestionConnector, MailConnector, Reading, load_config)
+from backend.app.application.services.role_connectors_ops import build_ops
+from backend.app.novelties.adapters import ADAPTERS, Mail
+from backend.app.novelties.desk import CONFIG
+from backend.app.novelties.detector import Detector, read_config, single, utcnow
+from backend.app.novelties.inbox import Inbox
+from backend.app.novelties.interpreter import ClaudeReader
+
+HOME = Path(os.environ.get("NOVEDADES_DIR") or "~/.local/share/nienfos-novedades").expanduser()
+BRIDGE = os.environ.get("NOVEDADES_BRIDGE") or "http://127.0.0.1:8000"
+
+
+class BridgeSource:
+    """El tablero del equipo vive en el Bridge: se lee por su dirección local."""
+
+    id, name = "bridge", "el Bridge"
+
+    def __init__(self, url: str = BRIDGE) -> None:
+        self._url = url
+
+    def read(self, params: dict) -> Reading:
+        try:
+            with urllib.request.urlopen(f"{self._url}/voice/connectors/bridge", timeout=20) as answer:
+                body = json.load(answer)
+        except (OSError, ValueError):
+            raise ConnectorError("sin_conexion", "El Bridge no responde.") from None
+        if not body.get("ok"):
+            raise ConnectorError("lectura", str(body.get("motivo") or "El Bridge no pudo leer su tablero."))
+        return Reading("Bridge", body["datos"], list(body.get("avisos") or []))
+
+
+def mail_authentic(config: dict):
+    command = os.path.expanduser(str(config.get("comando") or "nienfos-mail"))
+
+    def check(id: str) -> bool:
+        try:
+            done = subprocess.run([command, "autenticidad", id, "--json"], capture_output=True, text=True, timeout=60, check=False)
+            return done.returncode == 0 and json.loads(done.stdout).get("autentico") is True
+        except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError):
+            return False
+    return check
+
+
+def build(config: dict, bridge: str = BRIDGE) -> tuple[list, list]:
+    section = lambda name: config.get(name) if isinstance(config.get(name), dict) else {}  # noqa: E731
+    connectors = [BridgeSource(bridge), MailConnector(section("correo")), CalendarConnector(section("calendario")),
+                  GestionConnector(section("gestion")), *build_ops(config)]
+    return connectors, [a(mail_authentic(section("correo"))) if a is Mail else a() for a in ADAPTERS]
+
+
+def post(url: str, body: dict) -> dict:
+    request = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(request, timeout=30) as answer:
+        return json.load(answer)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="novedades")
+    parser.add_argument("modo", choices=("ensayo", "real", "estado", "una-vez"))
+    parser.add_argument("--sin-modelo", action="store_true")
+    parser.add_argument("--solo", help="fuentes separadas por coma")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%d/%m %H:%M:%S", stream=sys.stdout)
+    trial = args.modo != "real" and not (args.modo == "estado" and not (HOME / "ensayo").exists())
+    home = HOME / "ensayo" if trial else HOME
+    connectors, adapters = build(load_config())
+    if args.solo:
+        connectors = [c for c in connectors if c.id in args.solo.split(",")]
+    said = home / "habria-avisado.jsonl"
+
+    def write(kind: str, value: dict) -> None:
+        fd = os.open(said, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"hora": utcnow().isoformat(timespec="seconds"), "que": kind, **value}, ensure_ascii=False) + "\n")
+
+    inbox = Inbox(home / "bandeja.sqlite3", lambda notice: write("aviso", notice)) if trial else None
+    deliver = inbox.receive if inbox else lambda body: post(f"{BRIDGE}/voice/novelties", body)
+    detector = Detector(connectors, deliver, path=home / "detector.sqlite3", config=lambda: read_config(CONFIG.expanduser()),
+                        model=None if args.sin_modelo else ClaudeReader(), adapters=adapters)
+    if args.modo == "estado":
+        print(json.dumps(detector.status(), ensure_ascii=False, indent=2))
+        return 0
+    with single(home / "detector.lock"):
+        if args.modo == "una-vez":
+            for id in detector.due():
+                print(json.dumps(detector.poll(id), ensure_ascii=False))
+            return 0
+        stop = threading.Event()
+        for sign in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sign, lambda *_: stop.set())
+
+        def note(result: dict) -> None:
+            if result.get("nuevas") or result.get("error") or result.get("base"):
+                logging.info("%s", json.dumps(result, ensure_ascii=False))
+        if inbox:
+            def ticking() -> None:
+                while not stop.wait(20):
+                    inbox.tick()
+            threading.Thread(target=ticking, daemon=True).start()
+        else:
+            def reporting() -> None:
+                while True:
+                    try:
+                        post(f"{BRIDGE}/voice/novelties/estado", detector.status())
+                    except (OSError, ValueError, urllib.error.URLError):
+                        pass
+                    if stop.wait(60):
+                        return
+            threading.Thread(target=reporting, daemon=True).start()
+        detector.run(stop, note=note)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

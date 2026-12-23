@@ -67,3 +67,16 @@ test('other active chats in a project hold dispatch',async t=>{
  await f.engine.tick();assert.equal(f.sent.length,0);
  f.db.exec("UPDATE sessions SET active_agent_run_id=NULL");await f.engine.tick();assert.equal(f.sent.length,1);
 });
+
+test('a novelty is sent once, without its text, even if another chat of that project is busy',async t=>{
+ const f=fixture(t);await register(f);
+ f.db.prepare("INSERT INTO bridge_push_events(id,event_key,session_id,message_id,job_id,kind,created_at,ready_at) VALUES('nov-1','novelty:1','chat','n1','n1','novelty',?,?)").run(f.time,f.time);
+ await f.engine.tick();await f.engine.tick();
+ assert.equal(f.sent.length,1);
+ assert.equal(JSON.stringify(f.sent[0]).includes('n1'),false);
+});
+test('a novelty never reaches an unverified device',async t=>{
+ const f=fixture(t);await register(f,false);
+ f.db.prepare("INSERT INTO bridge_push_events(id,event_key,session_id,message_id,job_id,kind,created_at,ready_at) VALUES('nov-1','novelty:1','chat','n1','n1','novelty',?,?)").run(f.time,f.time);
+ await f.engine.tick();assert.equal(f.sent.length,0);
+});

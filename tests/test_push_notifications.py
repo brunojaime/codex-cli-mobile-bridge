@@ -333,3 +333,27 @@ def test_ordinary_reply_is_not_a_car_message(tmp_path):
         car_jobs=[{"job_id": "otro", "role_id": "ingeniera"}],
     )
     assert "car_message" not in event
+
+
+def test_novelty_event_opens_the_pending_news_and_expires_when_seen(service, tmp_path):
+    import json
+
+    state = tmp_path / "delegations.json"
+    service.settings.voice_mode_delegation_state_path = str(state)
+    notice = {"id": "n1", "kind": "novedad", "role_id": "tesorero", "project_name": "Novedades",
+              "summary": "Entró un cobro", "content": "- detalle", "seen_at": None}
+    state.write_text(json.dumps({"delegations": [], "notices": [notice]}))
+    current, now = device(service), int(time.time() * 1000)
+    with service.connect() as db:
+        db.execute("INSERT INTO bridge_push_events(id,event_key,session_id,message_id,job_id,kind,created_at) VALUES('e1','novelty:n1','chat-a','n1','n1','novelty',?)", (now,))
+        db.execute(
+            "INSERT INTO nienfos_push_outbox(id,app_id,environment,installation_id,fid,platform,user_id,tenant_id,session_id,event_id,title,body,path,expires_at,created_at,next_at) VALUES('o1','codex-mobile','dev','phone','f','android','u','t','phone','e1','t','b','/',?,?,?)",
+            (now + 60000, now, now),
+        )
+    event = service.event(current, "e1")
+    assert event["title"] == "Tesorero · Novedades" and event["body"] == "Entró un cobro"
+    assert event["delegated"] and event["result_id"] == "n1" and event["session_id"] == "chat-a"
+    assert all(event[k] for k in ("job_id", "message_id", "workspace_path"))  # La app los exige.
+    state.write_text(json.dumps({"delegations": [], "notices": [notice | {"seen_at": "2026-12-22"}]}))
+    with pytest.raises(PushError):
+        service.event(current, "e1")
