@@ -463,6 +463,31 @@ def test_a_check_that_stays_red_is_told_once_and_stays_pending(tmp_path):
     assert len(sent[-1]["open"]) == 1
 
 
+def test_a_check_that_recovered_is_no_longer_pending_and_breaking_again_is_news(tmp_path):
+    """Pasó el 23/12: main de nienfos-platform ya estaba en verde y seguía figurando «sigue fallando»."""
+    fail = lambda n, m: {"tarea": "ci", "rama": "main", "hora": at(minutes=m), "enlace": f"https://github.com/x/{n}", "despues_anduvo": False}  # noqa: E731
+    connector, clock, sent = Fake("github", {"repos": [{"repo": "polo", "fallas": []}], "pr_abiertos": []}), [NOW], []
+    d = detector(tmp_path, connector, clock, sent)
+    failures = connector.data["repos"][0]["fallas"]
+
+    def poll(minute):
+        clock[0] = NOW + timedelta(minutes=minute)
+        d.poll("github")
+        return sent[-1]["open"]
+
+    poll(0)
+    failures.insert(0, fail(1, 39))
+    poll(40)
+    failures.insert(0, fail(2, 79))
+    assert len(poll(80)) == 1
+    for f in failures:
+        f["despues_anduvo"] = True
+    assert poll(120) == []
+    failures.insert(0, fail(3, 159))
+    assert poll(160) == []
+    assert [i["level"] for s in sent for i in s["items"]] == ["normal", "registro", "normal"]
+
+
 def test_a_new_whatsapp_contact_is_one_line(tmp_path):
     connector, happen, title, _ = CASES["whatsapp"]()
     clock, sent = [NOW], []

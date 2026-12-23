@@ -411,13 +411,14 @@ class GitHubConnector(Keyed):
     def _failures(self, token: str, repo: str, since: datetime) -> list[dict]:
         runs = self._get(token, f"/repos/{self._owner}/{repo}/actions/runs", per_page=50,
                          created=f">={since.strftime('%Y-%m-%dT%H:%M:%SZ')}")["workflow_runs"]
-        latest: dict[tuple, dict] = {}
-        for r in runs:  # Vienen de la más nueva a la más vieja.
-            if r.get("status") == "completed":
-                latest.setdefault((r["name"], r.get("head_branch")), r)
-        failed = [r for r in runs if r.get("conclusion") in {"failure", "timed_out", "startup_failure"}]
-        return [self._run(r) | {"despues_anduvo": latest[(r["name"], r.get("head_branch"))].get("conclusion") == "success"}
-                for r in failed[:10]]
+        worked, failed = set(), []
+        for r in runs:  # Vienen de la más nueva a la más vieja: lo que ya anduvo es posterior a la falla.
+            key = (r["name"], r.get("head_branch"))
+            if r.get("conclusion") == "success":
+                worked.add(key)
+            elif r.get("conclusion") in {"failure", "timed_out", "startup_failure"}:
+                failed.append(self._run(r) | {"despues_anduvo": key in worked})
+        return failed[:10]
 
     def _changes(self, token: str, repo: str, since: datetime, warnings: list[str]) -> list[dict]:
         rows = self._get(token, f"/repos/{self._owner}/{repo}/activity", per_page=100,
