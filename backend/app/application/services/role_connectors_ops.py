@@ -363,7 +363,7 @@ class GitHubConnector(Keyed):
              "falta, rama=<rama>")
     API = "https://api.github.com"
     OWNER = "brunojaime"
-    MAX_REPOS = 20
+    MAX_REPOS, RUNS = 20, 50
     # Sólo GET, y sólo estas formas.
     _PATHS = re.compile(
         r"/(user/repos|search/issues|repos/[\w.-]+/[\w.-]+(/(activity|pulls|commits|branches|actions/runs))?)(\?.*)?")
@@ -408,9 +408,15 @@ class GitHubConnector(Keyed):
         return {"tarea": r["name"], "rama": r.get("head_branch"), "resultado": r.get("conclusion") or r.get("status"),
                 "hora": local(r["created_at"]), "enlace": r.get("html_url")}
 
-    def _failures(self, token: str, repo: str, since: datetime) -> list[dict]:
-        runs = self._get(token, f"/repos/{self._owner}/{repo}/actions/runs", per_page=50,
-                         created=f">={since.strftime('%Y-%m-%dT%H:%M:%SZ')}")["workflow_runs"]
+    def _failures(self, token: str, repo: str, since: datetime, main: str = "main") -> list[dict]:
+        ask = {"per_page": self.RUNS, "created": f">={since.strftime('%Y-%m-%dT%H:%M:%SZ')}"}
+        path = f"/repos/{self._owner}/{repo}/actions/runs"
+        runs = self._get(token, path, **ask)["workflow_runs"]
+        if len(runs) >= self.RUNS:
+            # Un repo muy movido llena la página con otras ramas: la principal se pide aparte, para que una falla suya no quede tapada.
+            seen = {r.get("html_url") for r in runs}
+            runs = sorted([*runs, *(r for r in self._get(token, path, branch=main, **ask)["workflow_runs"] if r.get("html_url") not in seen)],
+                          key=lambda r: r["created_at"], reverse=True)
         worked, failed = set(), []
         for r in runs:  # Vienen de la más nueva a la más vieja: lo que ya anduvo es posterior a la falla.
             key = (r["name"], r.get("head_branch"))
@@ -418,7 +424,7 @@ class GitHubConnector(Keyed):
                 worked.add(key)
             elif r.get("conclusion") in {"failure", "timed_out", "startup_failure"}:
                 failed.append(self._run(r) | {"despues_anduvo": key in worked})
-        return failed[:10]
+        return failed[:10] + [f for f in failed[10:] if f["rama"] == main and not f["despues_anduvo"]][:2]
 
     def _changes(self, token: str, repo: str, since: datetime, warnings: list[str]) -> list[dict]:
         rows = self._get(token, f"/repos/{self._owner}/{repo}/activity", per_page=100,
@@ -454,9 +460,9 @@ class GitHubConnector(Keyed):
         names = [r["name"] for r in active]
         jobs: dict[str, Callable[[], Any]] = {"PR abiertos": lambda: self._get(
             token, "/search/issues", q=f"user:{self._owner} is:pr is:open archived:false", sort="updated", per_page=50)}
-        for n in names:
+        for n, main in ((r["name"], r.get("default_branch") or "main") for r in active):
             jobs[n] = lambda n=n: self._changes(token, n, since, warnings)
-            jobs[f"fallas de {n}"] = lambda n=n: self._failures(token, n, since)
+            jobs[f"fallas de {n}"] = lambda n=n, main=main: self._failures(token, n, since, main)
         got = together(jobs, warnings, "los datos")
         pulls = got.get("PR abiertos")
         if pulls and pulls["total_count"] > len(pulls["items"]):
@@ -482,7 +488,7 @@ class GitHubConnector(Keyed):
         got = together({
             "las ramas": lambda: self._changes(token, repo, since, warnings),
             "los PR": lambda: self._get(token, f"{base}/pulls", state="open", per_page=50),
-            "las fallas": lambda: self._failures(token, repo, since),
+            "las fallas": lambda: self._failures(token, repo, since, info["default_branch"]),
         }, warnings, "parte")
         return {
             "repo": repo, "rama_principal": info["default_branch"], "privado": bool(info["private"]), "dias": days,
