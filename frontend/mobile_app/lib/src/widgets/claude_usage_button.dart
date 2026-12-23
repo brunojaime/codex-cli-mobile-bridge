@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import '../ui/app_theme.dart';
+import 'whatsapp_usage_section.dart';
 
 /// Una barra de /usage de Claude Code (p. ej. «Semana, todos los modelos»).
 class ClaudeUsageBar {
@@ -240,26 +241,31 @@ class _ClaudeUsageButtonState extends State<ClaudeUsageButton>
   String? _source;
   bool _loading = false;
   final _sheetStatus = ValueNotifier<ClaudeUsageStatus?>(null);
+  final _whatsapp = ValueNotifier<
+          ({WhatsAppUsage? usage, bool loading, bool unreachable})>(
+      (usage: null, loading: true, unreachable: false));
+  String? _whatsappSource;
+  bool _whatsappLoading = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    unawaited(_refresh());
-    _timer = Timer.periodic(widget.refreshEvery, (_) => unawaited(_refresh()));
+    _refreshAll();
+    _timer = Timer.periodic(widget.refreshEvery, (_) => _refreshAll());
   }
 
   @override
   void didUpdateWidget(covariant ClaudeUsageButton oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.baseUrls.join('|') != widget.baseUrls.join('|')) {
-      unawaited(_refresh());
+      _refreshAll();
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(_refresh());
+    if (state == AppLifecycleState.resumed) _refreshAll();
   }
 
   @override
@@ -268,7 +274,58 @@ class _ClaudeUsageButtonState extends State<ClaudeUsageButton>
     WidgetsBinding.instance.removeObserver(this);
     if (widget.httpClient == null) _client.close();
     _sheetStatus.dispose();
+    _whatsapp.dispose();
     super.dispose();
+  }
+
+  void _refreshAll() {
+    unawaited(_refresh());
+    unawaited(_refreshWhatsApp());
+  }
+
+  /// El contador de WhatsApp lo lee un solo equipo. Se queda con la lectura más nueva:
+  /// un equipo que dejó de leer sigue teniendo su último archivo.
+  Future<void> _refreshWhatsApp() async {
+    if (_whatsappLoading) return;
+    _whatsappLoading = true;
+    final before = _whatsapp.value.usage;
+    WhatsAppUsage? best;
+    try {
+      for (final base in <String>[
+        if (widget.baseUrls.contains(_whatsappSource)) _whatsappSource!,
+        ...widget.baseUrls.where((u) => u != _whatsappSource),
+      ]) {
+        try {
+          final response = await _client
+              .get(Uri.parse('$base/usage/whatsapp'))
+              .timeout(const Duration(seconds: 8));
+          if (response.statusCode != 200) continue;
+          final usage =
+              WhatsAppUsage.fromJson(jsonDecode(utf8.decode(response.bodyBytes)));
+          if (usage == null) continue;
+          final at = usage.updatedAt, bestAt = best?.updatedAt;
+          if (best == null ||
+              (at != null && (bestAt == null || at.isAfter(bestAt)))) {
+            best = usage;
+            _whatsappSource = base;
+          }
+          if (usage.isFresh(DateTime.now())) break;
+        } catch (_) {
+          // Este Bridge no responde o no lo lee: probar el siguiente.
+        }
+      }
+    } finally {
+      _whatsappLoading = false;
+    }
+    if (!mounted) return;
+    // Lo último bueno no se pierde si ahora nadie lo entrega o llega sin dato.
+    final keep = best == null ||
+        (best.updatedAt == null && before?.updatedAt != null);
+    _whatsapp.value = (
+      usage: keep ? before : best,
+      loading: false,
+      unreachable: keep,
+    );
   }
 
   Future<void> _refresh() async {
@@ -307,7 +364,7 @@ class _ClaudeUsageButtonState extends State<ClaudeUsageButton>
 
   void _openSheet() {
     _sheetStatus.value = _status;
-    unawaited(_refresh());
+    _refreshAll();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -318,7 +375,17 @@ class _ClaudeUsageButtonState extends State<ClaudeUsageButton>
         valueListenable: _sheetStatus,
         builder: (context, status, _) => status == null
             ? const SizedBox(height: 120)
-            : ClaudeUsageSheet(status: status),
+            : ValueListenableBuilder(
+                valueListenable: _whatsapp,
+                builder: (context, w, _) => ClaudeUsageSheet(
+                  status: status,
+                  whatsapp: WhatsAppUsageSection(
+                    usage: w.usage,
+                    loading: w.loading,
+                    unreachable: w.unreachable,
+                  ),
+                ),
+              ),
       ),
     );
   }
@@ -411,9 +478,13 @@ class _ClaudeUsageButtonState extends State<ClaudeUsageButton>
 }
 
 class ClaudeUsageSheet extends StatelessWidget {
-  const ClaudeUsageSheet({super.key, required this.status, this.now});
+  const ClaudeUsageSheet(
+      {super.key, required this.status, this.whatsapp, this.now});
 
   final ClaudeUsageStatus status;
+
+  /// El contador de WhatsApp, al pie de la misma hoja.
+  final Widget? whatsapp;
   final DateTime? now;
 
   @override
@@ -501,6 +572,10 @@ class ClaudeUsageSheet extends StatelessWidget {
               'los tokens son los de esta Mac, sin contar lecturas de caché.',
               style: TextStyle(fontSize: 11.5, color: AppPalette.textFaint),
             ),
+            if (whatsapp != null) ...[
+              const Divider(height: 36, color: AppPalette.border),
+              whatsapp!,
+            ],
           ],
         ),
       ),
