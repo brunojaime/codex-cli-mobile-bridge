@@ -16,14 +16,22 @@ Mac, Lenovo, Batata┘
 - Si los chats se pasan, baja lo automático de los días siguientes, nunca los 10.
 - `automático de hoy = libre al empezar − 10 × días que quedan (con hoy) − 4,3 × días posteriores`, mínimo 0.
 - Último día: todo lo automático y, en las últimas 5 horas, también lo que sobró de chats, de a poco. Si Bruno escribió hace
-  menos de 20 minutos no se libera nada, y lo que corre con su reserva se frena y se retoma después. Queda siempre 1 punto.
+  menos de 20 minutos, o hay consumo que no es automático en cualquiera de las tres máquinas, no se libera nada, y lo que corre con su reserva se frena y se retoma después. Queda siempre 1 punto. Ese día un trabajo grande puede empezar con lo que haya y seguir la semana siguiente.
 - El día va de medianoche a medianoche. Como el reinicio es a las 2, el último día sigue hasta las 2.
 
 ## Cuándo no arranca nada
 
 Dato de uso con más de 16 minutos, sin registros de la Mac, consumo extra pago encendido, ventana de 5 horas sobre 85% (hoy la
 pantalla no la muestra), en pausa, el Bridge esperando reinicio, o el trabajo no entra en lo que queda. Una lectura que baja se
-ignora hasta que se repite.
+ignora hasta que se repite; si se confirma, resta (sólo un reinicio cuenta desde cero).
+
+Lo que ya corre se frena, y se retoma después donde quedó, si: se pasa de lo suyo, se enciende el consumo extra pago, no hay dato
+hace 45 minutos, o el Bridge espera para reiniciarse y lo único que queda es lo automático.
+
+Si Claude rechaza el trabajo (límite, sesión, caída), no es culpa del trabajo: queda en pausa sin gastar su reintento y el regulador
+espera 10, 20, 40… hasta 120 minutos antes de probar otra vez.
+Si un trabajo falla enseguida tres veces por otra cosa, queda frenado y deja pasar a los demás. Si Bruno lo frena desde su chat, queda
+frenado hasta que lo pida; si escribe en un chat en pausa, lo siguió él y no se relanza.
 
 ## Qué cuenta como automático
 

@@ -550,3 +550,133 @@ def test_the_routes_are_off_without_configuration_and_need_bruno(tmp_path, monke
     work = {"role": "ingeniera", "titulo": "Un trabajo cualquiera", "por_que": "porque sí", "evidencia": "una nota", "tamano": "chico", "terminado": "cuando esté"}
     assert here.post("/voice/budget/cola", json=work).status_code == 409 and here.post("/voice/budget/seguir", json={"role": "ingeniera"}).status_code == 409
     assert here.post("/voice/budget/pausar", json={}).json()["pausado"] is True
+
+
+# -- segunda revisión independiente ----------------------------------------------------
+
+def test_with_the_last_point_it_does_not_stop_and_relaunch(tmp_path):
+    d = Desk(tmp_path, used=99, started=70)
+    d.add(size="chico")
+    for _ in range(10):
+        d.tick(minutes=1)
+    assert d.bridge.submitted == [] and d.cancelled == []
+
+
+@pytest.mark.parametrize("how", ["registros", "sin fecha", "sin lecturas"])
+def test_it_does_not_keep_running_blind(tmp_path, how):
+    d = Desk(tmp_path)
+    item = d.add()
+    d.tick()
+    if how == "registros":
+        d.local_ok = False
+        d.governor._rows.clear()
+    else:
+        d.governor._usage = lambda: ([] if how == "sin lecturas" else [Reading(d.clock[0], 80, None)], d.state)
+    d.tick(minutes=5)
+    assert d.item(item["id"])["state"] == RUNNING
+    d.tick(minutes=50)
+    assert d.item(item["id"])["state"] == PAUSED
+
+
+def test_a_new_week_does_not_stop_what_is_running(tmp_path):
+    d = Desk(tmp_path, now=RESET - timedelta(minutes=10), used=80, started=78)
+    item = d.add()
+    d.tick(minutes=4)
+    assert d.item(item["id"])["state"] == RUNNING
+    old = Reading(d.clock[0], 80, RESET)
+    d.governor._usage = lambda: ([d.first, old], d.state)
+    d.tick(minutes=20)
+    assert d.item(item["id"])["state"] == RUNNING
+
+
+def test_if_bruno_cancels_it_stays_cancelled(tmp_path):
+    d = Desk(tmp_path)
+    item = d.add()
+    d.tick()
+    d.bridge.finish(d.item(item["id"])["chat"], "Iba por la mitad", status="cancelled")
+    for _ in range(3):
+        d.tick()
+    assert d.item(item["id"])["state"] == STUCK and len(d.bridge.submitted) == 1
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_if_bruno_writes_in_a_paused_chat_it_counts_and_is_not_repeated(tmp_path, ended):
+    d = Desk(tmp_path)
+    item = d.add()
+    d.tick()
+    chat = d.item(item["id"])["chat"]
+    d.governor.pause(stop=True)
+    assert d.item(item["id"])["state"] == PAUSED
+    d.bridge.submit_message("terminalo", session_id=chat, execution_message="terminalo")
+    if ended:
+        d.bridge.finish(chat, "Listo.\nEJECUCIÓN: TERMINADA")
+    d.governor.resume()
+    d.delegation.refresh()
+    d.tick()
+    d.tick()
+    assert d.item(item["id"])["state"] == (DONE if ended else RUNNING) and len(d.bridge.submitted) == 2
+    assert len(d.delegation.results()) == ended
+
+
+def test_a_job_that_always_fails_fast_lets_the_others_through(tmp_path):
+    d = Desk(tmp_path)
+    bad, good = d.add("Trabajo que siempre falla", "chico"), d.add("Trabajo sano que espera", "chico")
+    d.config["presupuesto"]["simultaneas"] = 1
+    for _ in range(60):
+        d.tick(minutes=2)
+        if d.item(bad["id"])["state"] == RUNNING:
+            d.bridge.finish(d.item(bad["id"])["chat"], "Prompt is too long", status="failed")
+        d.delegation.refresh()
+        if d.item(good["id"])["state"] == RUNNING:
+            break
+    assert d.item(good["id"])["state"] == RUNNING
+
+
+def test_a_missing_project_does_not_hold_the_queue_and_a_lost_chat_starts_again(tmp_path):
+    d = Desk(tmp_path)
+    bad, good = d.add("Trabajo sin proyecto", "chico", project="no-existe-xyz"), d.add("Trabajo sano que espera", "chico")
+    d.tick()
+    d.tick()
+    assert d.item(bad["id"])["state"] == STUCK and d.item(good["id"])["state"] == RUNNING
+    d.governor.pause(stop=True)
+    d.governor._set(good["id"], delegation="perdida")
+    d.governor.resume()
+    d.tick()
+    d.tick()
+    assert d.item(good["id"])["state"] == RUNNING and d.governor.blocked() == ""
+
+
+def test_unknown_paid_credits_do_not_launch(tmp_path):
+    d = Desk(tmp_path)
+    d.add()
+    d.state.update(creditos=None)
+    d.tick()
+    assert d.bridge.submitted == [] and "extra pago" in d.governor.blocked()
+
+
+def test_refreshing_only_asks_about_live_jobs(tmp_path):
+    d = Desk(tmp_path)
+    item = d.add()
+    d.tick()
+    chat = d.item(item["id"])["chat"]
+    old = d.bridge.submit_message("vieja", session_id=chat, execution_message="vieja")
+    old.status = "completed"
+    asked, real = [], d.bridge.get_job
+    d.bridge.get_job = lambda id: asked.append(id) or real(id)
+    d.delegation.refresh()
+    assert asked and old.id not in asked
+
+
+GOOD = {"seguir": ["dale, seguí con lo automático para aprovechar la semana", "sigamos con lo automático", "que siga lo automático", "reanudá la cola",
+                   "no hay problema, seguí con lo automático"],
+        "cola": ["sumá a la cola un aviso para los clientes de Polo", "agregá a la cola arreglar el login que no anda", "sumame esto a la cola", "mandalo a la cola"],
+        "sacar": ["sacá de la cola el de Polo, ya no hace falta", "sacalo", "sacá ese"], "primero": ["hacelo primero", "dale prioridad, poné el de WhatsApp primero"],
+        "reintentar": ["probalo de nuevo", "retomalo", "volvé a intentarlo"]}
+BAD = {"seguir": ["desactivá lo automático", "dejá de activar lo automático", "seguí con el presupuesto de Sureste", "seguime contando del cupo", "seguí"],
+       "cola": ["sumá el IVA al presupuesto de Janet", "no lo sumes a la cola", "no me lo mandes a la cola", "¿lo sumás a la cola?"],
+       "primero": ["primero contame cómo va Polo"], "sacar": ["sacá una foto del local", "no lo saques de la cola"], "reintentar": ["aprobado", "probablemente llueva"]}
+
+
+@pytest.mark.parametrize("table,want", [(GOOD, True), (BAD, False)])
+def test_real_sentences_at_the_gate(table, want):
+    assert [(a, t) for a, texts in table.items() for t in texts if asks_for(a, t) is not want] == []

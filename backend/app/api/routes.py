@@ -360,7 +360,7 @@ from backend.app.application.services.voice_speech_guard import (
 from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, push_event
 from backend.app.novelties.inbox import BadNews
 from backend.app.api import claude_usage_routes
-from backend.app.budget.governor import Governor
+from backend.app.budget.governor import Governor, restart_waiting
 from backend.app.application.services.role_connectors import (
     EXTERNAL_NOTE,
     BadQuery,
@@ -8341,7 +8341,8 @@ def _start_budget(container: AppContainer, desk: NoveltyDesk, delegation: Delega
     budget = Governor(
         path=Path(container.settings.voice_mode_state_path).parent / "presupuesto.sqlite3", delegation=delegation, config=desk._config,
         now=desk._now, notify=desk.inbox.receive, last_chat=last_chat, provider=provider,
-        opportunities=desk.memory.opportunities, decide=desk.memory.decide)
+        opportunities=desk.memory.opportunities, decide=desk.memory.decide,
+        restarting=lambda: 999 if messages.backend_drain_status().requested else restart_waiting())
 
     def loop() -> None:
         while True:
