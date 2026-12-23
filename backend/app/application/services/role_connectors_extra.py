@@ -247,6 +247,9 @@ class PayPalConnector(Closed):
         try:
             body = self._get("/v1/reporting/transactions", start_date=stamp(self._now() - timedelta(days=days)),
                              end_date=stamp(self._now()), fields="transaction_info", page_size=100)
+            # Sin movimientos, PayPal no manda la lista: sólo vale como vacío si además dice que son cero.
+            if isinstance(body, dict) and "transaction_details" not in body and body.get("total_items") == 0:
+                body = {**body, "transaction_details": []}
             moves = [t["transaction_info"] for t in self._rows(body, "transaction_details")]
             if int(body.get("total_pages") or 1) > 1:
                 warnings.append(f"Hay {body.get('total_items')} movimientos: esta lista está cortada en {len(moves)}. Pedí menos días.")

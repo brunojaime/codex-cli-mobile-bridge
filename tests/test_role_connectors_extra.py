@@ -108,3 +108,17 @@ def test_paypal_says_when_the_list_is_cut():
     c.access = lambda: {"token": "x", "client_id": "c"}
     r = c.read({})
     assert r.data["movimientos"][0]["sentido"] == "salió" and any("cortada" in w and "240" in w for w in r.warnings)
+
+
+def test_paypal_without_movements_is_zero_only_when_paypal_says_so():
+    def reader(body):
+        c = extra.PayPalConnector({}, get=lambda url, _h: (200, {"items": []} if "disputes" in url else body),
+                                  enter=lambda *_: (200, {"access_token": "t"}), now=lambda: NOW)
+        c.access = lambda: {"token": "x", "client_id": "c"}
+        return c
+
+    # Así contesta PayPal cuando no hubo nada: sin la lista.
+    assert reader({"total_items": 0, "total_pages": 0}).read({}).data["movimientos"] == []
+    for odd in ({}, {"total_items": 4, "total_pages": 1}, {"total_items": 0, "transaction_details": None}):
+        with pytest.raises(ConnectorError):
+            reader(odd).read({})
