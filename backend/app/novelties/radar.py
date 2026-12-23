@@ -33,7 +33,7 @@ TRY, WATCH, NO = "probar", "observar", "descartar"                        # El v
 OPEN, TRYING, ADOPTED = "abierta", "probando", "adoptada"                 # En qué anda.
 FREE, SEED = "libre", "semilla"
 PER_VENDOR, BATCH, LATE = 2, 40, timedelta(days=7)
-MAX_BYTES = 6_000_000
+MAX_BYTES = 25_000_000
 FAILS_TO_TELL = 3
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 AGENT = "Mozilla/5.0 (compatible; lector-de-novedades/1.0)"
@@ -114,8 +114,15 @@ def parse(kind: str, name: str, body: bytes) -> list[dict]:
         version = (data["info"] if kind == "pypi" else data)["version"]
         return [{"key": version, "title": f"{name} {version}", "url": f"https://www.npmjs.com/package/{name}" if kind == "npm" else f"https://pypi.org/project/{name}/", "at": None, "detail": ""}]
     if kind == "html":
-        titles = [_text(t) for t in re.findall(r"<h[1-4][^>]*>(.*?)</h[1-4]>", body.decode("utf-8", "replace"), re.S | re.I)]
-        found = [{"key": plain(t), "title": t, "url": "", "at": None, "detail": ""} for t in dict.fromkeys(titles) if len(t) > 8]
+        # Títulos y puntos de lista, de una página o de su versión en Markdown.
+        page = body.decode("utf-8", "replace")
+        titles = [_text(t) for t in re.findall(r"<h[1-4][^>]*>(.*?)</h[1-4]>", page, re.S | re.I)]
+        points = [_text(t) for t in re.findall(r"<li[^>]*>(.*?)</li>", page, re.S | re.I)]
+        if not titles and "<html" not in page[:2000].lower():
+            titles = [_text(t) for t in re.findall(r"^#{1,4} +(.+)$", page, re.M)]
+            points = [_text(re.sub(r"\]\([^)]*\)", "]", t)) for t in re.findall(r"^ *[-*] +(.+)$", page, re.M)]
+        lines = [t for t in titles if len(t) > 8] + [t for t in points if len(t) >= 40]
+        found = [{"key": plain(t)[:300], "title": t, "url": "", "at": None, "detail": ""} for t in dict.fromkeys(lines)]
     else:
         if b"<!ENTITY" in body:
             raise ValueError("XML con entidades")
@@ -228,7 +235,7 @@ class Radar:
                         self._db.execute("UPDATE sources SET last_try=?, fails=fails+1, error=? WHERE id=?", (iso(now), error, source["id"]))
                         continue
                     first = not source["last_ok"]
-                    for item in items[:200]:
+                    for item in items[:400]:
                         key = mark(source["id"], item["key"])
                         title = clean(item["title"], 200)
                         if self._db.execute("SELECT 1 FROM items WHERE id=?", (key,)).fetchone() or not title:
