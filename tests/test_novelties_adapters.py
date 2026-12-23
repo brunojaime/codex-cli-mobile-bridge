@@ -1,0 +1,429 @@
+"""Un caso por conector con el conector de verdad y su fuente simulada: base, novedad, repetida, sin cambios y caída."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from backend.app.application.services import role_connectors as rc
+from backend.app.application.services import role_connectors_extra as extra
+from backend.app.application.services.role_connectors_ops import OPS_CONNECTORS, PendingConnector
+from backend.app.novelties.adapters import ADAPTERS, NO_NEWS
+from backend.app.novelties.detector import DEFAULTS, Detector
+from backend.app.novelties.interpreter import Usage
+
+NOW = datetime(2026, 12, 22, 18, 0, tzinfo=timezone.utc)  # Martes, 15:00 en Argentina.
+NATIVE = {"bridge", "correo", "calendario", "gestion"}
+at = lambda **k: (NOW + timedelta(**k)).isoformat()  # noqa: E731
+
+
+def test_every_connector_has_an_adapter_or_says_why_not():
+    connectors = NATIVE | {c.id for c in (*OPS_CONNECTORS, *extra.EXTRA_CONNECTORS)}
+    adapters = [a.id for a in ADAPTERS]
+    assert len(adapters) == len(set(adapters))
+    missing = connectors - set(adapters) - set(NO_NEWS)
+    assert not missing, f"Agregá su adaptador o explicá en NO_NEWS por qué no tiene novedades: {missing}"
+    assert not set(NO_NEWS) & set(adapters)
+    assert set(CASES) == set(adapters), "Cada adaptador necesita su caso de prueba."
+
+
+class Fake:
+    """Un conector con la forma de respuesta del real."""
+
+    def __init__(self, id: str, data: dict, warnings: list[str] | None = None) -> None:
+        self.id = self.name = id
+        self.data, self.warnings, self.error = data, warnings or [], None
+        self.asked: list[dict] = []
+
+    def read(self, params):
+        self.asked.append(params)
+        if self.error:
+            raise self.error
+        data = self.data[params["ver"]] if self.id == "meta" else self.data
+        return rc.Reading(self.id, json.loads(json.dumps(data)), list(self.warnings))
+
+
+def web(cls, answers: dict, **config):
+    """El conector real contra respuestas simuladas de su servicio. Falla si pide otra cosa."""
+    def get(url, _headers):
+        for piece, body in answers.items():
+            if piece in url:
+                if isinstance(body, int):
+                    return body, {}
+                return 200, body
+        raise AssertionError(f"Pidió algo no previsto: {url}")
+    connector = cls(config, get=get, now=lambda: NOW)
+    connector.access = lambda: {"token": "x", "origin": "https://nienfos.example"}
+    connector.answers = answers
+    if isinstance(connector, extra.GoogleReader):
+        connector._form = lambda *_: (200, {"access_token": "t", "scope": connector.SCOPE})
+    return connector
+
+
+class Shell(extra.GroupsConnector):
+    def __init__(self, rows):
+        self.rows, self.up = rows, True
+        super().__init__({}, run=lambda *_: (0, json.dumps({"rows": self.rows, "total": len(self.rows), "connection": "connected"})) if self.up else (255, ""))
+
+
+def grupo(id, text, **more):
+    return {"message_id": id, "group_id": "g1", "group_subject": "Panadería web", "push_name": "Carla", "sender_role": "cliente", "kind": "text",
+            "text": text, "received_at": at(minutes=-1), "whatsapp_timestamp": at(minutes=-1)} | more
+
+
+def mp(id, **more):
+    return {"id": id, "operation_type": "regular_payment", "status": "approved", "transaction_amount": 1000, "currency_id": "ARS", "description": "Abono",
+            "collector_id": 7, "payer": {"id": 9}, "date_created": at(minutes=-3), "date_approved": at(minutes=-3), "date_last_updated": at(minutes=-3)} | more
+
+
+class Expo(extra.ExpoConnector):
+    def __init__(self, builds):
+        self.builds = builds
+        super().__init__({}, post=self._answer, now=lambda: NOW)
+        self.access = lambda: {"token": "x"}
+
+    def _answer(self, *_a):
+        return 200, {"data": {"meActor": {"accounts": [{"apps": [{"name": "polo", "builds": self.builds}]}]}}}
+
+
+def paypal(disputes):
+    connector = extra.PayPalConnector({}, get=lambda url, _h: (200, {"items": disputes}) if "disputes" in url else (403, {}),
+                                      enter=lambda *_: (200, {"access_token": "t"}), now=lambda: NOW)
+    connector.access = lambda: {"token": "x", "client_id": "c"}
+    connector.disputes = disputes
+    return connector
+
+
+def put(target, key, value):
+    return lambda: target.__setitem__(key, value)
+
+
+def case_bridge():
+    f = Fake("bridge", {"esperan_decision": [], "en_curso": [], "detenidas": [], "otros_resultados_sin_ver": []})
+    row = {"id": "e1", "proyecto": "Polo", "rol": "ingeniera", "hora": at(hours=-13), "pregunta": "¿Pasa a QA?", "sin_ver": True}
+    return f, lambda: f.data["esperan_decision"].append(row), "Polo espera tu decisión", "normal"
+
+
+def case_correo():
+    f = Fake("correo", {"correos": [{"id": "1-1", "de": "Ana <ana@cliente.com>", "asunto": "viejo", "resumen": "", "hora": at(hours=-3)}]})
+    new = {"id": "1-2", "de": "Ana <ana@cliente.com>", "asunto": "Presupuesto", "resumen": "cuánto sale?", "hora": at()}
+    return f, lambda: f.data["correos"].append(new), "Ana mandó un mail: Presupuesto", "normal"
+
+
+def case_calendario():
+    f = Fake("calendario", {"eventos": []})
+    e = {"id": "ev1", "titulo": "Demo Orilla", "desde": at(days=5), "hasta": at(days=5, hours=1), "dia_completo": False, "invitados": [], "actualizado": at()}
+    return f, lambda: f.data["eventos"].append(e), "Evento nuevo: Demo Orilla, el domingo 27/12 a las 15:00", "normal"
+
+
+def case_gestion():
+    f = Fake("gestion", {"vencidos": [], "por_vencer": [], "previstos_pasados_sin_emitir": []})
+    r = {"cliente": "Panadería", "concepto": "Abono", "vence": "2026-12-20", "importe": "ARS 10.000,00"}
+    return f, lambda: f.data["vencidos"].append(r), "Panadería debe ARS 10.000,00", "normal"
+
+
+def case_mercadopago():
+    rows = [mp(1)]
+    f = web(extra.MercadoPagoConnector, {"/users/me": {"id": 7}, "/v1/payments/search": {"results": rows, "paging": {"total": 1}}})
+    return f, lambda: (rows.append(mp(2, transaction_amount=2500)), f.answers["/v1/payments/search"]["paging"].update(total=2)), \
+        "Entró un cobro de ARS 2.500,00 por Mercado Pago", "normal"
+
+
+def case_whop():
+    rows: list = []
+    f = web(extra.WhopConnector, {"whop": {"data": rows, "pagination": {}}})
+    p = {"id": "p1", "status": "paid", "final_amount": 12, "currency": "usd", "paid_at": int(NOW.timestamp()), "created_at": int(NOW.timestamp())}
+    return f, lambda: rows.append(p), "Tarjeta (Whop): USD 12,00 cobrado", "normal"
+
+
+def case_paypal():
+    f = paypal([])
+    d = {"dispute_id": "D1", "status": "OPEN", "dispute_amount": {"value": "12", "currency_code": "USD"}, "seller_response_due_date": at(days=5), "update_time": at()}
+    return f, lambda: f.disputes.append(d), "Reclamo de PayPal por USD 12,00", "urgente"
+
+
+def case_apps():
+    f = Fake("apps", {"alertas_abiertas": []})
+    a = {"app": "Polo", "servicio": "polo-prod", "ambiente": "prod", "que": "No responde", "gravedad": "crítica", "desde": at()}
+    return f, lambda: f.data["alertas_abiertas"].append(a), "Polo: No responde", "urgente"
+
+
+def case_github():
+    f = Fake("github", {"repos": [{"repo": "polo", "fallas": []}], "pr_abiertos": []})
+    r = {"tarea": "ci", "rama": "main", "hora": at(), "enlace": "https://github.com/x/1"}
+    return f, lambda: f.data["repos"][0]["fallas"].append(r), "Falló una comprobación automática en polo, rama main", "normal"
+
+
+def case_cloudflare():
+    f = Fake("cloudflare", {"publicaron": []})
+    return f, lambda: f.data["publicaron"].append({"servicio": "polo-prod", "ultima": {"hora": at()}}), "Se publicó polo-prod", "registro"
+
+
+def case_servicios():
+    f = Fake("servicios", {"equipos": [{"equipo": "batata", "estado": "encendida"}], "problemas": []})
+    return f, lambda: f.data["equipos"].__setitem__(0, {"equipo": "batata", "estado": "apagada o sin conexión"}), "Batata está apagada", "normal"
+
+
+def case_claude():
+    f = Fake("claude", {"limites": [{"que": "semana", "usado_porcentaje": 40, "se_reinicia": at(days=2)}]})
+    return f, lambda: f.data["limites"][0].update(usado_porcentaje=83), "Claude va por el 83% de «semana»", "normal"
+
+
+def case_drive():
+    f = Fake("drive", {"archivos": []})
+    a = {"id": "d1", "nombre": "Reunión Panadería", "tipo": "documento", "modificado": at(), "nuevo": True}
+    return f, lambda: f.data["archivos"].append(a), "En Drive se agregó «Reunión Panadería»", "normal"
+
+
+def case_tiendas():
+    f = Fake("tiendas", {"apple": [{"app": "Polo", "versiones": [{"version": "1.2", "estado": "en revisión"}]}], "google": []})
+    return f, lambda: f.data["apple"][0]["versiones"][0].update(estado="RECHAZADA"), "Apple: Polo 1.2 está rechazada", "urgente"
+
+
+def case_meta():
+    f = Fake("meta", {"numero": {"plantillas": [{"nombre": "recordatorio_reunion", "estado": "PENDING"}], "numeros": []}, "instagram": {"ultimas": []}})
+    return f, lambda: f.data["numero"]["plantillas"][0].update(estado="APPROVED"), "Meta: la plantilla «recordatorio reunion» está aprobada", "normal"
+
+
+def case_whatsapp():
+    f = Fake("whatsapp", {"chats": []})
+    c = {"id": "c1", "nombre": "Pedro", "ultimo_mensaje": at(), "lo_escribio": "el contacto", "atiende": "una persona", "texto": "hola, me pasás el precio?"}
+    return f, lambda: f.data["chats"].append(c), "Pedro escribió al WhatsApp de Nienfos", "normal"
+
+
+def case_grupos():
+    f = Shell([grupo("m1", "viejo")])
+    return f, lambda: f.rows.append(grupo("m2", "no puedo entrar al panel")), "Carla escribió en el grupo Panadería web", "normal"
+
+
+def case_reuniones():
+    f = Fake("reuniones", {"entregas": []})
+    return f, lambda: f.data["entregas"].append({"id": "r1", "proyecto": None, "estado": "unmatched_project", "error": False}), "Una grabación de reunión quedó sin procesar", "normal"
+
+
+def case_dominios():
+    event = {"eventAction": "expiration", "eventDate": at(days=90)}
+    f = web(extra.DomainsConnector, {"nienfos.com": {"events": [event]}}, lista=["nienfos.com"])
+    return f, put(event, "eventDate", at(days=6, hours=1)), "El dominio nienfos.com vence en 6 días", "urgente"
+
+
+def case_elevenlabs():
+    body = {"tier": "starter", "status": "active", "character_count": 10, "character_limit": 100, "next_character_count_reset_unix": int(NOW.timestamp()) + 9000}
+    return web(extra.ElevenLabsConnector, {"elevenlabs": body}), put(body, "character_count", 85), "ElevenLabs va por el 85% del plan", "normal"
+
+
+def case_expo():
+    f = Expo([])
+    b = {"id": "b1", "platform": "IOS", "status": "ERRORED", "createdAt": at()}
+    return f, lambda: f.builds.append(b), "Compilación de polo", "normal"
+
+
+def case_searchconsole():
+    maps = {"errors": "0", "warnings": "0"}
+    f = web(extra.SearchConsoleConnector, {"/sitemaps": {"sitemap": [maps]}, "/sites": {"siteEntry": [{"siteUrl": "https://nienfos.com/", "permissionLevel": "siteOwner"}]}})
+    return f, put(maps, "errors", "3"), "Google encontró 3 errores en el mapa de nienfos.com", "normal"
+
+
+def case_googlecloud():
+    p = {"projectId": "nienfos-x", "name": "Nienfos X", "lifecycleState": "ACTIVE"}
+    return web(extra.GoogleCloudConnector, {"/v1/projects": {"projects": [p]}}), put(p, "lifecycleState", "DELETE_REQUESTED"), \
+        "Google Cloud: el proyecto Nienfos X está pedido de borrado", "urgente"
+
+
+def case_zeptomail():
+    rows: list = []
+    return web(extra.ZeptoMailConnector, {"bounces": {"data": rows}}), lambda: rows.append(
+        {"request_id": "z1", "mailagent": "Polo", "bounce_type": "hard", "reason": "no existe", "time": at()}), "Rebotó un correo de Polo", "normal"
+
+
+def case_anthropic():
+    rows = [{"starting_at": "2026-12-2%dT00:00:00Z" % d, "results": [{"amount": "100"}]} for d in (0, 1)]
+    return web(extra.AnthropicConnector, {"cost_report": {"data": rows}}), lambda: rows.append(
+        {"starting_at": "2026-12-22T00:00:00Z", "results": [{"amount": "900"}]}), "La API de Anthropic gastó USD 9.00 el 22/12", "normal"
+
+
+def case_mercadolibre():
+    q: list = []
+    return web(extra.MercadoLibreConnector, {"/users/me": {"id": 1}, "questions": {"questions": q}, "orders": {"results": []}}), lambda: q.append(
+        {"id": 5, "item_id": "MLA1", "text": "¿tenés stock?", "date_created": at()}), "Una pregunta nueva en Mercado Libre", "normal"
+
+
+def case_facebook():
+    chats: list = []
+    return web(extra.FacebookConnector, {"/feed": {"data": []}, "/conversations": {"data": chats}}), lambda: chats.append(
+        {"id": "t1", "updated_time": "2026-12-22T18:00:00+0000", "unread_count": 1, "snippet": "hola", "participants": {"data": [{"name": "Rosa"}]}}), \
+        "Rosa escribió por Facebook", "normal"
+
+
+def case_web():
+    rows: list = []
+    return web(extra.WebConnector, {"/api/equipo/consultas": {"items": rows}}), lambda: rows.append(
+        {"id": 1, "name": "Juan", "channel": "formulario", "text": "quiero una app", "at": at()}), "Juan consultó por nienfos.com", "normal"
+
+
+def case_bancos():
+    f = Fake("bancos", {"movimientos": []})
+    m = {"id": "x|1", "banco": "galicia", "concepto": "Transferencia", "sentido": "entró", "importe": "ARS 5,00"}
+    return f, lambda: f.data["movimientos"].append(m), "Banco galicia: entró ARS 5,00", "normal"
+
+
+CASES = {name[5:]: value for name, value in list(globals().items()) if name.startswith("case_")}
+
+
+def detector(tmp_path, connector, clock, sent, model=None, config=None):
+    adapter = next(a for a in ADAPTERS if a.id == connector.id)()
+    return Detector([connector], sent.append, path=tmp_path / "d.sqlite3", config=lambda: {**DEFAULTS, **(config or {})}, model=model,
+                    adapters=[adapter], now=lambda: clock[0])
+
+
+@pytest.mark.parametrize("id", sorted(CASES))
+def test_news_repeated_quiet_down_and_restart(id, tmp_path):
+    connector, happen, title, level = CASES[id]()
+    clock, sent, calls = [NOW], [], []
+    model = lambda *a: (calls.append(a), (None, Usage(1, 1, 1)))[1]  # noqa: E731
+    make = lambda: detector(tmp_path, connector, clock, sent, model)  # noqa: E731
+    news = lambda: [i for s in sent for i in s["items"]]  # noqa: E731
+    d = make()
+    first = d.poll(id)
+    assert first["base"] and not news()  # La primera pasada sólo fija el punto de partida.
+    for _ in range(3):
+        d.poll(id)
+    assert not news() and not calls  # Sin novedades: nada que contar y cero llamadas al modelo.
+
+    happen()
+    # Se corta justo al entregar: no se pierde y no se anota como vista.
+    broken = Detector([connector], lambda _b: 1 / 0, path=tmp_path / "d.sqlite3", adapters=[next(a for a in ADAPTERS if a.id == id)()],
+                      now=lambda: clock[0])
+    assert broken.poll(id)["entregado"] is False
+    d = make()  # Reinicio.
+    d.poll(id)
+    found = [i for i in news() if i["title"].startswith(title)]
+    assert len(found) == 1, [i["title"] for i in news()]
+    assert found[0]["level"] == level
+    count, spent = len(news()), len(calls)
+    make().poll(id)
+    d.poll(id)
+    assert len(news()) == count and len(calls) == spent  # No se repite ni con otro reinicio.
+
+    before = len(sent)
+    connector.read = lambda _p: (_ for _ in ()).throw(rc.ConnectorError("sin_conexion", "No responde."))
+    if hasattr(connector, "news"):
+        connector.news = connector.read
+    waits = [d.poll(id)["espera"] for _ in range(3)]
+    assert waits[0] < waits[1] <= waits[2] or waits[0] >= 6 * 3600  # Espera cada vez más.
+    assert len(sent) == before  # Todavía no molesta por un corte corto...
+    clock[0] += timedelta(hours=1)
+    d.poll(id)
+    d.poll(id)
+    down = [i for s in sent[before:] for i in s["items"]]
+    assert [i["title"].startswith("No puedo leer") for i in down] == [True]  # ...y avisa una sola vez.
+    assert d.status()["fuentes"][0]["estado"] == "falla"
+
+
+@pytest.mark.parametrize("code,told", [("acceso_vencido", 1), ("rate_limited", 0), ("falta_conectar", 0)])
+def test_expired_access_quota_and_missing_permission(code, told, tmp_path):
+    connector = Fake("apps", {"alertas_abiertas": []})
+    sent: list = []
+    d = detector(tmp_path, connector, [NOW], sent)
+    connector.error = rc.ConnectorError(code, "Motivo.")
+    out = [d.poll("apps") for _ in range(2)]
+    assert len(sent) == told
+    assert code != "rate_limited" or out[0]["espera"] >= 600
+    assert d.status()["fuentes"][0]["estado"] == ("falta_conectar" if code == "falta_conectar" else "falla")
+
+
+def test_turns_on_by_itself_when_the_permission_arrives(tmp_path):
+    sent, clock = [], [NOW]
+    waiting = PendingConnector("whatsapp", "WhatsApp", "Falta el permiso.")
+    d = detector(tmp_path, waiting, clock, sent)
+    assert d.due() == [] and d.status()["fuentes"][0]["estado"] == "falta_conectar"
+    d = detector(tmp_path, CASES["whatsapp"]()[0], clock, sent)
+    assert d.due() == ["whatsapp"] and d.poll("whatsapp")["base"]
+
+
+def test_switches_turn_everything_or_one_source_off(tmp_path):
+    connector, *_ = CASES["apps"]()
+    assert detector(tmp_path, connector, [NOW], [], config={"activo": False}).due() == []
+    assert detector(tmp_path, connector, [NOW], [], config={"apagados": ["apps"]}).due() == []
+    assert detector(tmp_path, connector, [NOW], []).due() == ["apps"]
+
+
+def test_a_cut_list_is_reported_and_never_closes_what_was_missing(tmp_path):
+    sent: list = []
+    connector = Fake("grupos", {"mensajes": []}, ["Hay 400 mensajes: se muestran los 300 más nuevos."])
+    d = detector(tmp_path, connector, [NOW], sent)
+    d.poll("grupos")
+    assert sent == [] and d.status()["fuentes"][0]["estado"] == "parcial"
+
+
+def test_own_purchases_are_never_told_as_income(tmp_path):
+    rows = [mp(1)]
+    f = web(extra.MercadoPagoConnector, {"/users/me": {"id": 7}, "/v1/payments/search": {"results": rows, "paging": {"total": 3}}})
+    sent: list = []
+    d = detector(tmp_path, f, [NOW], sent)
+    d.poll("mercadopago")
+    rows += [mp(2, payer={"id": 7}, collector_id=99), mp(1, status="refunded")]
+    d.poll("mercadopago")
+    got = {i["title"]: i["level"] for s in sent for i in s["items"]}
+    assert got == {"Un pago o compra tuya en Mercado Pago": "registro", "Mercado Pago: un cobro de ARS 1.000,00 quedó devuelto": "urgente"}
+
+
+def test_calendar_reminds_moves_and_cancels(tmp_path):
+    clock, sent = [NOW], []
+    e = {"id": "e", "titulo": "Demo", "desde": at(minutes=90), "hasta": at(minutes=120), "dia_completo": False, "actualizado": at(),
+         "invitados": [{"name": "Luz", "response": "needsAction"}]}
+    f = Fake("calendario", {"eventos": [e]})
+    d = detector(tmp_path, f, clock, sent)
+    d.poll("calendario")
+    titles = lambda: [i["title"] for s in sent for i in s["items"]]  # noqa: E731
+    assert titles() == ["Luz todavía no respondió la invitación a Demo, el martes 22/12 a las 16:30"]
+    assert [o["title"] for o in sent[-1]["open"]] == ["Demo, el martes 22/12 a las 16:30", "Luz no respondió la invitación a Demo"]
+    clock[0] += timedelta(minutes=65)
+    d.poll("calendario")
+    d.poll("calendario")
+    assert titles().count("Demo empieza a las 16:30") == 1
+    e["desde"] = at(hours=5)
+    d.poll("calendario")
+    assert any(t.startswith("Cambió de horario: Demo, pasó a el martes 22/12 a las 20:00") for t in titles())
+    f.data["eventos"].clear()
+    d.poll("calendario")
+    assert titles()[-1] == "Se canceló: Demo (el martes 22/12 a las 20:00)"
+
+
+@pytest.mark.parametrize("sender,subject,level,fact,verified", [
+    ("Meta <noreply@developers.facebook.com>", "Tu app fue aprobada", "normal", "meta.revision", True),
+    ("Meta <noreply@meta-aprobaciones.com>", "Tu app fue aprobada", "registro", None, False),
+    ("Meta <noreply@facebook.com.estafa.ru>", "Tu app fue aprobada", "registro", None, False),
+    ("Meta <noreply@developers.facebook.com>", "Tu app se envió correctamente y está pendiente de revisión", "registro", None, False),
+    ("Apple <no_reply@email.apple.com>", "Your app has been rejected", "urgente", None, True),
+    ("Google <no-reply@accounts.google.com>", "Alerta de seguridad", "urgente", None, False),
+    ("Google <no-reply@accounts.google.com>", "Tu código de verificación es 445566", "registro", None, False),
+    ("Prueba <avisos@nienfos.com>", "Bienvenido a la app", "registro", None, False),
+    ("Tienda <newsletter@tienda.com>", "Rebajas", "registro", None, False)])
+def test_mail_rules(sender, subject, level, fact, verified, tmp_path):
+    from backend.app.novelties.adapters import Mail
+    f, sent = Fake("correo", {"correos": [{"id": "0", "de": "a@b.com", "asunto": "x", "resumen": "", "hora": at()}]}), []
+    d = Detector([f], sent.append, path=tmp_path / "d", adapters=[Mail(lambda _id: True)], now=lambda: NOW)
+    d.poll("correo")
+    f.data["correos"].append({"id": "1", "de": sender, "asunto": subject, "resumen": "", "hora": at()})
+    d.poll("correo")
+    [i] = [i for s in sent for i in s["items"]]
+    assert (i["level"], i["fact"], i["verified"]) == (level, fact, verified)
+    assert "445566" not in json.dumps(sent)
+
+
+def test_the_same_alert_with_another_measure_is_not_news(tmp_path):
+    """Encontrado en el ensayo real: «tarda 6.6 s» y después «tarda 27.6 s» se contaban como dos alertas."""
+    alert = {"app": "Polo", "servicio": "polo-prod", "ambiente": "prod", "que": "el 1% más lento tarda 6.6 s (64 pedidos)",
+             "gravedad": "crítica", "desde": at()}
+    connector, clock, sent = Fake("apps", {"alertas_abiertas": []}), [NOW], []
+    d = detector(tmp_path, connector, clock, sent)
+    d.poll("apps")
+    connector.data["alertas_abiertas"] = [alert]
+    for minute, what in ((5, "tarda 6.6 s (64 pedidos)"), (10, "tarda 27.6 s (62 pedidos)"), (15, "tarda 5.7 s (9 pedidos)")):
+        clock[0] = NOW + timedelta(minutes=minute)
+        alert["que"] = f"el 1% más lento {what}"
+        d.poll("apps")
+    news = [i for s in sent for i in s["items"]]
+    assert len(news) == 1 and news[0]["level"] == "normal"

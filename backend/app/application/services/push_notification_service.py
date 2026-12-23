@@ -22,6 +22,7 @@ from backend.app.application.services.voice_delegation_service import (
     ROLE_LABELS,
     delegated_push_text,
     delegation_meta_for_session,
+    news_for_push,
     result_id_for_session,
     spoken_excerpt,
 )
@@ -298,6 +299,8 @@ class PushNotificationService:
                     "title": "Notificaciones activas",
                     "body": "Este teléfono ya puede recibir avisos de tus proyectos.",
                 }
+            if event["kind"] == "novelty":
+                return self._news_event(db, event)
             row = db.execute(
                 "SELECT m.*,s.title,s.workspace_name,s.workspace_path,"
                 # Bridges con la base todavía sin migrar no tienen origin_role.
@@ -398,6 +401,34 @@ class PushNotificationService:
                 "job_id": row["job_id"] or row["id"],
                 **extra,
             }
+
+    def _news_event(self, db, event):
+        notice = news_for_push(
+            getattr(self.settings, "voice_mode_delegation_state_path", None), event["message_id"]
+        )
+        session = db.execute(
+            "SELECT id,workspace_path FROM sessions WHERE id=? AND archived_at IS NULL", (event["session_id"],)
+        ).fetchone()
+        if notice is None or session is None:
+            raise PushError("Este aviso ya fue leído.", 410)
+        role_id = notice.get("role_id") or DEFAULT_ROLE
+        label = ROLE_LABELS.get(role_id, "")
+        return {
+            "event_id": event["id"],
+            "test": False,
+            "title": f"{label} · {notice['project_name']}" if label else notice["project_name"],
+            "body": spoken_excerpt(notice.get("summary") or "", 160) or "Tocá para verlas.",
+            "summary": notice["project_name"],
+            "session_id": session["id"],
+            "workspace_path": session["workspace_path"],
+            "message_id": notice["id"],
+            "job_id": notice["id"],
+            "delegated": True,
+            "notice_kind": "finished",
+            "role_id": role_id,
+            "role_label": label,
+            "result_id": notice["id"],
+        }
 
     def receipt(self, device, event_id):
         event = self.event(device, event_id)

@@ -56,9 +56,12 @@ from backend.app.application.services.voice_decision_options import (  # noqa: E
     strip_options,
 )
 from backend.app.application.services.voice_delegation_service import (  # noqa: E402
+    NEWS,
     is_explicit_order,
+    normalize,
     offer_answer,
 )
+from backend.app.novelties.desk import ABOUT_NOTICES, OPEN_BLOCK, OPEN_RULES  # noqa: E402
 
 
 def short_text(text: str, limit: int) -> str:
@@ -426,6 +429,7 @@ class VoiceModeService:
         idle_rotation: timedelta = IDLE_ROTATION,
         delegation=None,
         connectors=None,
+        news=None,
         bridge_url: str | None = None,
         speech_detector: Callable[[Path], bool | None] | None = None,
     ) -> None:
@@ -442,6 +446,7 @@ class VoiceModeService:
         self._idle_rotation = idle_rotation
         self._delegation = delegation
         self._connectors = connectors
+        self._news = news
         self._bridge_url = bridge_url or "http://127.0.0.1:8000"
         self._local_replies: dict[str, dict] = {}
         # Últimos turnos hablados: un turno cortado en una pausa se une con lo
@@ -462,6 +467,33 @@ class VoiceModeService:
     @property
     def connectors(self):
         return self._connectors
+
+    @property
+    def news(self):
+        return self._news
+
+    def attach_news(self, desk) -> None:
+        self._news = desk
+
+    def any_role_session(self) -> str | None:
+        """Una charla de Equipo existente: el aviso al teléfono necesita apuntar a un chat."""
+        sessions = self._load_state().get("sessions", {})
+        return next((sessions[r.id] for r in VOICE_ROLES if sessions.get(r.id)
+                     and self._message_service.get_session(sessions[r.id]) is not None), None)
+
+    def news_order(self, role_id: str | None) -> None:
+        """Confirmar o deshacer una novedad pide el mismo sí explícito que una ejecución."""
+        _, session_id = self._role_session_for(role_id)
+        if session_id is None:
+            raise PermissionError("Bruno no dijo que sí: preguntáselo primero.")
+        self._check_order(session_id, force=False)
+
+    def news_preference(self, role_id: str | None) -> None:
+        """Dejar de avisar algo también lo decide Bruno, no un mensaje de afuera."""
+        _, session_id = self._role_session_for(role_id)
+        said = normalize(self._last_bruno_words(session_id)) if session_id else ""
+        if not ABOUT_NOTICES.search(said):
+            raise PermissionError("Bruno no pidió cambiar los avisos: preguntáselo primero.")
 
     # -- state -------------------------------------------------------------
     def _load_state(self) -> dict:
@@ -578,6 +610,11 @@ class VoiceModeService:
             if told.get(role.id) != version:
                 parts.append(self._connectors.rules(self._bridge_url))
                 told[role.id] = version
+        if self._news is not None:
+            told = state.setdefault("primed_news", {})
+            if told.get(role.id) != session_id:
+                parts.append(self._news.rules(self._bridge_url, role.id))
+                told[role.id] = session_id
         if carried:
             parts.append(
                 f"Lo que venían hablando antes (resumen de la charla anterior):\n{carried}"
@@ -1186,6 +1223,9 @@ class VoiceModeService:
         asking = f"Ver resultado de {project}"
         if result.get("kind") == "question":
             asking = f"Ver la pregunta que me hiciste en la {result.get('origin_label')}"
+        news = result.get("kind") == NEWS
+        if news:
+            asking = "Ver el resumen del día" if project == "Resumen del día" else "Ver novedades"
         with self._lock:
             state = self._load_state()
             if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
@@ -1211,8 +1251,11 @@ class VoiceModeService:
             elif result.get("origin_label"):
                 block += REMOTE_RESULT_NOTE.format(label=result["origin_label"])
             rules = RESULT_RULES[via].format(project=project)
+            if news:
+                rules, block = OPEN_RULES, OPEN_BLOCK.format(content=self._delegation.news_lines(result_id))
             asked = f"\n\nBruno dice: {text}" if text else ""
-            message = text or transcript or asking
+            # El «sí» que abre un aviso no es un sí a lo que proponen las novedades.
+            message = text or (asking if news else transcript or asking)
             job = self._message_service.submit_message(
                 message,
                 session_id=session_id,

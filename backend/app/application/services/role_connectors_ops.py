@@ -781,7 +781,7 @@ def http_form(url: str, fields: dict[str, str], timeout: float = 25.0) -> tuple[
     except urllib.error.HTTPError as exc:
         return exc.code, None
     except (OSError, ValueError):
-        raise ConnectorError("sin_conexion", "Google no responde.") from None
+        raise ConnectorError("sin_conexion", "No responde (red o servicio caído).") from None
 
 
 def apple_token(key_file: Path, key_id: str, issuer: str, request: str, now: float) -> str:
@@ -1178,6 +1178,21 @@ class DriveConnector:
             data = self._content(token, params["id"], start, warnings)
         return Reading(source="Google Drive de Bruno", data=data, warnings=warnings, expires_at=expires)
 
+    # Para el detector de novedades; ningún rol llega a esto. Google filtra por nombre: lo personal ni se recibe.
+    _WORK = ("Nienfos", "reunión", "relevamiento", "minuta", "transcripción", "presupuesto", "contrato")
+
+    def news(self, params: dict[str, str]) -> Reading:
+        """Nombre y fecha de lo último de reuniones y de Nienfos. No abre archivos."""
+        since = self._now() - timedelta(days=_int(params, "dias", 2, 1, 30))
+        token, expires = self._enter()
+        found = self._get(token, "/files", pageSize=100, orderBy="modifiedTime desc", q=(
+            "trashed=false and (" + " or ".join(f"name contains '{w}'" for w in self._WORK)
+            + f") and modifiedTime > '{since.strftime('%Y-%m-%dT%H:%M:%S')}'"),
+            fields="nextPageToken,files(id,name,mimeType,modifiedTime,createdTime)")
+        rows = [self._row(f) | {"nuevo": (parse_at(f.get("createdTime")) or since) > since} for f in found["files"]]
+        return Reading("Google Drive de Bruno", {"archivos": rows},
+                       ["La lista vino cortada."] if found.get("nextPageToken") else [], expires)
+
     def _content(self, token: str, file_id: str, start: int, warnings: list[str]) -> dict:
         meta = self._get(token, f"/files/{file_id}", fields=self.FIELDS)
         kind = meta["mimeType"].removeprefix("application/vnd.google-apps.")
@@ -1282,7 +1297,9 @@ OPS_CONNECTORS = (AppsConnector, GitHubConnector, CloudflareConnector, ServicesC
 
 def build_ops(config: dict) -> list:
     """Sólo las que esta máquina configuró; las declaradas pendientes dicen qué les falta."""
-    built = [c(config[c.id]) for c in OPS_CONNECTORS if isinstance(config.get(c.id), dict)]
+    from backend.app.application.services.role_connectors_extra import EXTRA_CONNECTORS
+
+    built = [c(config[c.id]) for c in (*OPS_CONNECTORS, *EXTRA_CONNECTORS) if isinstance(config.get(c.id), dict)]
     ready = {c.id for c in built} | {"bridge", "correo", "calendario", "gestion"}
     waiting = config.get("pendientes") if isinstance(config.get("pendientes"), dict) else {}
     return built + [PendingConnector(id, str(p.get("nombre") or id), str(p.get("motivo") or "Falta conectarlo."))
