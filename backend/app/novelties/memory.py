@@ -20,19 +20,25 @@ from backend.app.novelties.dates import ART
 from backend.app.novelties.detector import private_db, utcnow
 from backend.app.novelties.model import COMING, MISSING, NORMAL, clean, iso, plain
 
-OPEN, DONE = "abierto", "cumplido"
+OPEN, DONE, GONE = "abierto", "cumplido", "borrado"
 PROMISE, ASK = "promesa", "pedido"
-TEAM = ("bruno", "nienfos", "mariano", "santi", "santiago", "nosotros", "yo", "el equipo")
+# Sólo el nombre exacto: «Santiago Fernández» o «el equipo de Sureste» son clientes.
+TEAM = frozenset(("bruno", "bruno jaime", "nienfos", "mariano", "mariano muratore", "santi", "santiago", "santiago dore", "nosotros", "yo",
+                  "el equipo", "equipo", "encargado", "vendedora", "tesorero", "ingeniera"))
+# Palabras que están en cualquier título u origen y no identifican a nadie.
+GENERIC = frozenset("whatsapp mail correo grupo web demo reunion llamada meet resumen numero nombre sin cliente clientes nienfos bruno mariano santi "
+                    "santiago equipo app sistema".split())
 ROLES = ("encargado", "vendedora", "tesorero", "ingeniera")
 KINDS = ("robustez", "capacidad", "cliente", "ahorro", "negocio")
 STALE = timedelta(days=7)
-SAME = 0.6  # Cuánto se tienen que parecer dos textos para ser el mismo asunto.
+SAME = 0.7  # Cuánto se tienen que parecer dos textos para ser el mismo asunto.
 _STOP = set("a al con de del el en la las lo los para por que se un una y o su sus le les es ya no si me te mi tu".split())
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS commitments(id TEXT PRIMARY KEY, who TEXT NOT NULL, to_whom TEXT NOT NULL, what TEXT NOT NULL, due TEXT,
   kind TEXT NOT NULL, mine INTEGER NOT NULL, person TEXT NOT NULL, role TEXT NOT NULL, source TEXT NOT NULL, ref TEXT NOT NULL,
-  origin TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT, step TEXT, created TEXT NOT NULL, updated TEXT NOT NULL, closed TEXT);
+  origin TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT, step TEXT, created TEXT NOT NULL, updated TEXT NOT NULL, closed TEXT,
+  first TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS commitments_open ON commitments(state, due);
 CREATE TABLE IF NOT EXISTS people(key TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', last_at TEXT, channel TEXT,
   line TEXT NOT NULL DEFAULT '', ref TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL);
@@ -49,11 +55,20 @@ class BadMemory(ValueError):
 
 
 def words(text: str) -> frozenset[str]:
-    return frozenset(w for w in plain(text).replace(",", " ").replace(".", " ").split() if len(w) > 2 and w not in _STOP)
+    # Los números cuentan aunque sean cortos: «propuesta 1» y «propuesta 2» son cosas distintas.
+    return frozenset(w for w in plain(text).replace(",", " ").replace(".", " ").replace(":", " ").split()
+                     if (len(w) > 2 or any(ch.isdigit() for ch in w)) and w not in _STOP)
 
 
 def alike(a: str, b: str) -> float:
     one, two = words(a), words(b)
+    return len(one & two) / len(one | two) if one and two else 0.0
+
+
+def _same(a: str, b: str, person: str) -> float:
+    """Parecido sin contar el nombre de la persona: «mandarle el presupuesto a Carla» es «mandar el presupuesto»."""
+    drop = set(person.split())
+    one, two = words(a) - drop, words(b) - drop
     return len(one & two) / len(one | two) if one and two else 0.0
 
 
@@ -62,8 +77,14 @@ def person_key(name: str) -> str:
 
 
 def is_team(name: str) -> bool:
+    said = " ".join(plain(name).replace(",", " ").split())
+    return said in TEAM or "nienfos" in said.split()
+
+
+def anonymous(name: str) -> bool:
+    """Un contacto sin nombre no es una persona: no se guarda ni se le atribuye nada."""
     said = plain(name)
-    return any(said == t or said.startswith(t + " ") for t in TEAM)
+    return not said or "sin nombre" in said or not words(said) - GENERIC
 
 
 def _mark(*parts: str) -> str:
@@ -105,19 +126,24 @@ class Memory:
             due = None  # Una fecha imposible es peor que no tener fecha.
         mine = is_team(who) if kind == PROMISE else True  # Un pedido que nos hicieron lo tenemos que resolver nosotros.
         other = to if mine and to and not is_team(to) else who if not is_team(who) else to
-        person, mark = person_key(other), _mark(who, to, what)
+        # Los números sin nombre no son todos la misma persona: cada mensaje queda aparte.
+        person, mark = (f"sin-nombre {str(ref)[:10]}" if anonymous(other) else person_key(other)), _mark(who, to, what)
         now = iso(self._now())
         with self._lock:
-            if self._forgotten(mark):
+            # El mismo asunto: misma persona, misma dirección (quién le debe a quién) y casi las mismas palabras. Lo borrado no vence.
+            for row in self._db.execute("SELECT * FROM commitments WHERE person=? AND mine=? AND kind=? AND (state IN (?,?) OR closed>=?)",
+                                        (person, int(mine), kind, OPEN, GONE, iso(self._now() - timedelta(days=14)))).fetchall():
+                if max(_same(row["what"], what, person), _same(row["first"], what, person)) < SAME:
+                    continue
+                if row["state"] == OPEN and due and due != row["due"] and str(ref)[:64] != row["ref"] and date.fromisoformat(due) >= today:
+                    # Lo mismo con otra fecha, dicho en otro mensaje: se reprogramó.
+                    self._db.execute("UPDATE commitments SET due=?, ref=?, updated=? WHERE id=?", (due, str(ref)[:64], now, row["id"]))
+                    return self.commitment(row["id"]) | {"moved": row["due"] or ""}
                 return None
-            for row in self._db.execute("SELECT * FROM commitments WHERE person=? AND (state=? OR closed>=?)",
-                                        (person, OPEN, iso(self._now() - timedelta(days=14)))):
-                if alike(row["what"], what) >= SAME:
-                    return None
-            id = "c" + _mark(mark, now)[:9]
-            self._db.execute("INSERT INTO commitments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,NULL)", (
+            id = "c" + _mark(mark, now, person)[:9]
+            self._db.execute("INSERT INTO commitments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,NULL,?)", (
                 id, who, to, what, due, kind, int(mine), person, role, clean(source, 20) or "manual", str(ref)[:64], clean(origin, 120),
-                OPEN, clean(step, 160), now, now))
+                OPEN, clean(step, 160), now, now, what))
             return self.commitment(id)
 
     def commitment(self, id: str) -> dict | None:
@@ -128,11 +154,17 @@ class Memory:
     def commitments(self, *, state: str | None = OPEN, about: str | None = None, days: int = 30) -> list[dict]:
         since = iso(self._now() - timedelta(days=days))
         with self._lock:
-            rows = self._db.execute("SELECT * FROM commitments WHERE (? IS NULL OR state=?) AND (state=? OR updated>=?) "
-                                    "ORDER BY due IS NULL, due, created LIMIT 200", (state, state, OPEN, since)).fetchall()
+            rows = self._db.execute("SELECT * FROM commitments WHERE ((? IS NULL AND state<>?) OR state=?) AND (state=? OR updated>=?) "
+                                    "ORDER BY due IS NULL, due, created LIMIT 200", (state, GONE, state, OPEN, since)).fetchall()
         said = words(about or "")
         return [dict(r) | {"mine": bool(r["mine"])} for r in rows
                 if not said or said & (words(r["who"]) | words(r["to_whom"]) | words(r["what"]) | words(r["origin"]))]
+
+    def concerning(self, names: list[str]) -> list[dict]:
+        """Los compromisos abiertos con esas personas o de esa reunión. Por el nombre de la persona o por de dónde salió, nunca por
+        palabras que están en todos lados («WhatsApp», «web») ni por los nombres del equipo: así no se mezclan clientes."""
+        said = frozenset().union(*(words(n) for n in names)) - GENERIC if names else frozenset()
+        return [c for c in self.commitments() if said & ((set(c["person"].split()) | words(c["origin"])) - GENERIC)] if said else []
 
     def correct(self, id: str, **changes) -> dict:
         allowed = {"who": 60, "to_whom": 60, "what": 180, "step": 160}
@@ -167,11 +199,12 @@ class Memory:
             return self.commitment(id)
 
     def forget_commitment(self, id: str) -> None:
-        """Lo borra y recuerda que no lo quiere: la misma fuente no lo vuelve a traer."""
+        """Deja de existir para todos los listados y la misma fuente no lo vuelve a traer. Queda la marca, por si fue un error:
+        «reabrir» lo devuelve."""
         with self._lock:
-            row = self._need(id)
-            self._db.execute("INSERT OR REPLACE INTO forgotten VALUES(?,?)", (_mark(row["who"], row["to_whom"], row["what"]), iso(self._now())))
-            self._db.execute("DELETE FROM commitments WHERE id=?", (id,))
+            self._need(id)
+            now = iso(self._now())
+            self._db.execute("UPDATE commitments SET state=?, closed=?, updated=? WHERE id=?", (GONE, now, now, id))
 
     def _need(self, id: str):
         row = self._db.execute("SELECT * FROM commitments WHERE id=?", (id,)).fetchone()
@@ -193,7 +226,8 @@ class Memory:
                     items.append(base | {"key": f"{c['id']}:vencido:{c['due']}", "title": f"Venció {day_name(due)} y sigue abierto: {line}"})
                 elif left <= 2:
                     opened.append({"key": c["id"], "title": f"{day_name(due).capitalize()}: {line}", "role": c["role"], "kind": COMING, "due": c["due"], "topic": topic})
-                    if left <= 1:
+                    # Lo que se anotó hoy no se recuerda hoy: Bruno lo acaba de decir o de leer.
+                    if left <= 1 and datetime.fromisoformat(c["created"]).astimezone(ART).date() < today:
                         items.append(base | {"key": f"{c['id']}:{'hoy' if left == 0 else 'vispera'}:{c['due']}",
                                              "title": f"Vence {day_name(due)}: {line}", "detail": c["step"] or ""})
             elif now - datetime.fromisoformat(c["created"]) >= STALE:
@@ -206,7 +240,7 @@ class Memory:
         """Hubo contacto con alguien. Guarda cuándo, por dónde y, si hay, una línea de qué se trató."""
         name = clean(name, 60)
         key = person_key(name)
-        if not key or is_team(name) or key.isdigit():
+        if not key or is_team(name) or key.isdigit() or anonymous(name):
             return
         now = iso(self._now())
         with self._lock:
@@ -239,14 +273,20 @@ class Memory:
             return dict(self._db.execute("SELECT * FROM people WHERE key=?", (key,)).fetchone())
 
     def forget_person(self, name: str) -> int:
-        key = person_key(name)
+        """Borra la ficha de alguien. Con el nombre a medias alcanza si hay una sola persona así; si hay varias, pide cuál."""
+        said = set(person_key(name).split())
         with self._lock:
+            keys = [r["key"] for r in self._db.execute("SELECT key FROM people") if said and said <= set(r["key"].split())]
+            names = [r["name"] for r in self._db.execute("SELECT name, key FROM people") if r["key"] in keys]
+            if len(keys) > 1 and person_key(name) not in keys:
+                raise BadMemory("Hay más de una persona así: " + ", ".join(names[:5]) + ". ¿Cuál?")
+            key = person_key(name) if person_key(name) in keys or not keys else keys[0]
             self._db.execute("INSERT OR REPLACE INTO forgotten VALUES(?,?)", (_mark("persona", key), iso(self._now())))
             return self._db.execute("DELETE FROM people WHERE key=?", (key,)).rowcount
 
     def brief(self, names: list[str]) -> str:
         """Para antes de una reunión: en qué quedaron y qué falta con esas personas. Vacío si no hay nada anotado."""
-        said = frozenset().union(*(words(n) for n in names)) - {"reunion", "llamada", "meet", "nienfos"}
+        said = frozenset().union(*(words(n) for n in names)) - GENERIC if names else frozenset()
         if not said:
             return ""
         parts = []
@@ -254,7 +294,7 @@ class Memory:
             if set(p["key"].split()) & said and (p["line"] or p["note"]):
                 when = f" ({day_name(datetime.fromisoformat(p['last_at']).astimezone(ART).date())}, por {p['channel']})" if p["last_at"] and p["channel"] else ""
                 parts.append(f"{p['name']}: {p['line'] or p['note']}{when}" + (f". Nota: {p['note']}" if p["line"] and p["note"] else ""))
-        owed = [c for c in self.commitments() if said & (words(c["who"]) | words(c["to_whom"]) | words(c["origin"]))]
+        owed = self.concerning(names)
         ours, theirs = [say(c) for c in owed if c["mine"]], [say(c) for c in owed if not c["mine"]]
         if ours:
             parts.append("Les debemos: " + "; ".join(ours[:4]))

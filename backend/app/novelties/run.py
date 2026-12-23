@@ -20,6 +20,7 @@ from backend.app.application.services.role_connectors import (
     CalendarConnector, ConnectorError, GestionConnector, MailConnector, Reading, load_config)
 from backend.app.application.services.role_connectors_ops import build_ops
 from backend.app.novelties.adapters import ADAPTERS, Mail
+from backend.app.novelties.dates import ART
 from backend.app.novelties.desk import CONFIG
 from backend.app.novelties.detector import Detector, read_config, single, utcnow
 from backend.app.novelties.inbox import Inbox
@@ -76,21 +77,22 @@ def backfill(connectors: list, adapters: list, detector: Detector, deliver, id: 
 
     connector, adapter, now = next(c for c in connectors if c.id == id), next(a for a in adapters if a.id == id), utcnow()
     poll = adapter.items(connector.read({"dias": str(days), "limite": "10"}).data, now, {})
-    lines = interpret(poll.items, lambda i: uid(id, i.key, i.state), detector._drafted, detector.allowed, detector.spent, today=now.date().isoformat())
-    today, rows, found = now.date().isoformat(), [], 0
-    for line in lines:
+    today = now.astimezone(ART).date().isoformat()
+    lines = interpret(poll.items, lambda i: uid(id, i.key, i.state), detector._drafted, detector.allowed, detector.spent, today=today)
+    rows, found, unread = [], 0, sum(1 for line in lines if line.unread)
+    for line in [line for line in lines if not line.unread]:  # Lo que no se pudo leer queda para el detector, que reintenta.
         for c in line.commitments:
             if c.get("due") and str(c["due"]) < today:
                 c["due"] = None
         found += len(line.commitments)
         rows.append(Detector._row(id, line) | {"level": LOG, "quiet": True})
     saved = deliver({"source": id, "items": rows, "open": None}) if rows else {"nuevas": 0}
-    if found:
+    if found and saved.get("nuevas"):
         deliver({"source": id, "open": None, "items": [{
             "uid": uid(id, f"repaso:{today}", "1"), "role": "vendedora", "level": "normal", "topic": "reuniones:resumenes",
             "title": f"Cargué los compromisos de {sum(1 for l in lines if l.commitments)} reuniones grabadas: {found} en total",
             "detail": "Preguntame qué compromisos tenés y decime cuáles ya están: los cierro o los corrijo."}]})
-    return {"reuniones": len(lines), "compromisos": found, **saved}
+    return {"reuniones": len(lines), "sin_leer": unread, "compromisos": found, **saved}
 
 
 def get(url: str) -> dict:

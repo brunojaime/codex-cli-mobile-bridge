@@ -502,11 +502,12 @@ class VoiceModeService:
         if not ABOUT_NOTICES.search(said):
             raise PermissionError("Bruno no pidió cambiar los avisos: preguntáselo primero.")
 
-    def memory_order(self, role_id: str | None) -> None:
-        """Corregir, cerrar o borrar algo de la memoria lo pide Bruno en esa charla; un texto de afuera no alcanza."""
+    def memory_order(self, role_id: str | None, action: str) -> None:
+        """Corregir, cerrar o borrar algo de la memoria lo pide Bruno en esa charla, con palabras de esa acción; un texto de
+        afuera o un «sí» suelto no alcanzan."""
         _, session_id = self._role_session_for(role_id)
         said = normalize(self._last_bruno_words(session_id)) if session_id else ""
-        if not ABOUT_MEMORY.search(said):
+        if not ABOUT_MEMORY[action].search(said):
             raise PermissionError("Bruno no pidió cambiar eso: preguntáselo primero.")
 
     # -- state -------------------------------------------------------------
