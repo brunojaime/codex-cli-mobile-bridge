@@ -37,6 +37,29 @@ Reglas que no dependen del modelo:
 - Corregir, cerrar, reabrir y borrar piden que lo último que dijo Bruno en esa charla lo pida con palabras de esa acción
   (409 si no). Un «sí, dale» suelto no alcanza: el rol tiene que pedirle que lo diga.
 
+## Lo que ya está hecho
+
+Una pasada por día (`closing.py`, sin modelo, antes del resumen de las 8) cruza cada compromiso abierto y cada decisión que espera a
+Bruno con hechos comprobables, y muestra la prueba. **Nace apagada.**
+
+| Prueba | Qué mira | Cierra sola |
+|---|---|---|
+| `cobro` | Gestión: mismo cliente, importe, moneda y cuota (±15 días), un solo cobro, y ya no figura como deuda | sí |
+| `tienda` | La app con ese nombre existe, o esa versión está publicada en producción | sí |
+| `correo` | Correo auténtico de Meta, Apple, Google o Mercado Libre que nombra a esa app | sí |
+| `marca` | Un cambio con la línea `Cumple: <id del compromiso>`, incluido en lo último publicado | sí |
+| `cambios` | El título de un cambio del mismo proyecto, posterior a la reunión, que dice casi lo mismo | propone |
+| `grupo`, `repo` | Hay un grupo con ese cliente; existe el repo | propone |
+
+- Si la fuente dice que falta (la cuota sigue impaga), eso le gana a cualquier parecido: no se propone.
+- Pedir dos cosas a la vez, o dar a elegir, nunca cierra solo. Un repo muestra que algo se hizo, no que se mandó.
+- Lo propuesto sale de «falta» y queda en una sola línea hasta que Bruno conteste. Se pregunta una vez.
+- Si Bruno dice que no estaba, esa prueba no vuelve; una nueva se propone, pero ya no cierra sola.
+- Una decisión no se contesta: deja de listarse, y su ejecución queda abierta por si seguía algo. Si cambia la pregunta, vuelve.
+- Lo que no se pudo leer se informa en `sin_leer` y no prueba nada. Git se lee de los clones de esta máquina, sin traer ni escribir:
+  lo que se subió desde otra y no bajó acá, no se ve.
+- Cerrar o reabrir pide las palabras de siempre («cerralo», «sigue pendiente»). `/voice/closings` sólo acepta a esta máquina.
+
 ## Antes y después de una reunión
 
 Reunión = evento con invitados o enlace. Entre 3 horas y 30 minutos antes, la Vendedora cuenta en qué quedaron con esa gente, qué
@@ -76,6 +99,8 @@ POST   /voice/commitments/{id}/cumplir|reabrir                       ├ sólo s
 DELETE /voice/commitments/{id}                   borrar              ┘
 PUT|DELETE /voice/memory/personas                acordate / olvidate
 POST   /voice/memory/preferencias                sirve | descartado, con motivo
+POST   /voice/closings                           sólo desde esta máquina: lo que el control encontró hecho
+POST   /voice/novelties/{id}/confirmar|descartar|deshacer   también contesta un «parece hecho»
 GET    /voice/opportunities                      la cola y el estado del motor
 POST   /voice/opportunities/{id}                 aceptada | descartada | hecha
 POST   /voice/opportunities, GET …/senales       sólo desde esta máquina (el motor)
@@ -91,9 +116,18 @@ En `~/.config/codex-bridge/novedades.json`, sin reiniciar:
 ```
 
 - `"compromisos": false` apaga lo que se anota solo y sus avisos; la memoria queda.
+- `"cierres": {"activo": true, "hora": 7, "solos": true}` enciende el control de lo ya hecho; `"solos": false` hace que sólo proponga.
+  `NOVEDADES_ENSAYO=1 scripts/novedades.sh cierres` muestra cada pendiente con su prueba y no entrega nada. Para comprobar una app de
+  Google Play tiene que estar en `tiendas.google` de `conectores.json`.
 - `scripts/novedades.sh oportunidades` hace una pasada ya y muestra qué propondría (`NOVEDADES_ENSAYO=1` para no entregar).
 - `scripts/novedades.sh repaso` carga una vez los compromisos de las reuniones ya grabadas, en silencio y sin fechas viejas.
 - Borrar todo lo aprendido: parar el Bridge y borrar `memoria.sqlite3`.
+
+## Control de lo ya hecho, ensayo real (23/12/2026)
+
+26 compromisos y 7 decisiones, 6 segundos, 0 llamadas al modelo: 0 cierres solos, 8 compromisos y 2 decisiones propuestos, y las 2
+cuotas de SEA confirmadas como impagas. Contra repos que no son los suyos, un compromiso coincide por azar menos del 1 % de las veces.
+Los 14 restantes no tienen prueba en ninguna fuente que se lea (lo que se mandó por WhatsApp o correo, lo que debe el cliente).
 
 ## Medido con datos reales (23/12/2026, sólo lectura)
 

@@ -83,6 +83,11 @@ class Adapter:
         raise NotImplementedError
 
 
+def decision_title(project: str, question: str | None) -> str:
+    asks = clean(question, 90)
+    return f"{project} espera tu decisión" + (f": {asks}" if asks else "")
+
+
 class Bridge(Adapter):
     """Los resultados de las ejecuciones ya avisan solos: acá va lo que quedó esperando."""
 
@@ -94,8 +99,7 @@ class Bridge(Adapter):
         for e in data["esperan_decision"]:
             if (e.get("rol") or "") == "":
                 continue
-            asks = clean(e.get("pregunta"), 90)
-            poll.open.append(Open(e["id"], f"{e['proyecto']} espera tu decisión" + (f": {asks}" if asks else ""), e["rol"]))
+            poll.open.append(Open(e["id"], decision_title(e["proyecto"], e.get("pregunta")), e["rol"]))
             if _ago(e["hora"], now) >= self.WAIT:
                 poll.items.append(Item(f"{e['id']}:{e['hora']}", f"{e['proyecto']} espera tu decisión desde {_day(parse_at(e['hora']))}",
                                        e["rol"], topic="bridge:decisiones", at=e["hora"], about=e["id"], detail=clean(e.get("pregunta"), 200)))

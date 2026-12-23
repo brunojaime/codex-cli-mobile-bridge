@@ -30,7 +30,9 @@ from backend.app.novelties.dates import ART
 from backend.app.novelties.detector import read_config, utcnow
 from backend.app.novelties.drafts import MAIL
 from backend.app.novelties.inbox import DAILY_CAP, BadNews, Inbox, _when
-from backend.app.novelties.memory import OPEN, BadMemory, Memory, day_name, say
+from backend.app.novelties.adapters import decision_title
+from backend.app.novelties.closing import EXACT, EXACT_RULES, RULES as CLOSING_RULES, SEEMS
+from backend.app.novelties.memory import CLOSED, OPEN, PROPOSED, REFUSED, BadMemory, Memory, day_name, say
 from backend.app.novelties.model import LOG, NORMAL, clean, is_suspicious, iso, plain, uid
 
 log = logging.getLogger("novedades")
@@ -66,6 +68,9 @@ MEMORY_RULES = (
     "POST /voice/commitments/<id>/cumplir; sigue pendiente, /<id>/reabrir; borrarlo, DELETE /voice/commitments/<id>?role={role} (en los "
     "demás, {{\"role\": \"{role}\"}}). Lo borrado no vuelve a aparecer; si fue un error, /reabrir lo recupera. El Bridge sólo acepta estos "
     "cambios si lo último que dijo Bruno lo pide con sus palabras (borrar, ya está, cambiar…): si lo rechaza, preguntale, no insistas.\n"
+    "- «Parece hecho» y «parece_cumplido» son indicios que encontró un control, con su prueba: contáselos juntos y preguntale cuáles cierra. Los que "
+    "Bruno diga que ya están: POST {url}/voice/novelties/<id>/confirmar; los que siguen pendientes, /<id>/descartar; si cerré solo "
+    "algo que no estaba, /<id>/deshacer (siempre con {{\"role\": \"{role}\"}}).\n"
     "- Si vos le decís a Bruno que más tarde le avisás o hacés algo, anotalo igual (quien: tu rol, con fecha): una promesa sin "
     "nada que la siga no vale. Si no la podés anotar, no la prometas.\n"
     "- Cuando un compromiso suyo vence pronto, ofrecele preparar el paso que sigue (el borrador del mensaje, el presupuesto, la "
@@ -185,7 +190,8 @@ class NoveltyDesk:
         # Si acá se pueden preparar correos (``role_mail``). Lo prende el servicio de voz.
         self.can_mail = False
         self._given: dict[str, list[str]] = {}  # Direcciones que dio Bruno para un aviso y todavía no aprobó.
-        self.inbox = Inbox(path, self._notify, now=now, act=self._act, learn=self._learn, cap=self._cap, offer=self._offers)
+        self.inbox = Inbox(path, self._notify, now=now, act=self._act, learn=self._learn, cap=self._cap, offer=self._offers, settled=self._settled)
+        delegation.already_done = self._already_done
         self._safe, self._checked = True, None
         self._report: tuple[datetime, dict] | None = None
         self._reminded: datetime | None = None
@@ -309,6 +315,79 @@ class NoveltyDesk:
             return {"detail": _some(notes, 4), "level": NORMAL if row.get("level") == LOG else row.get("level")}
         return None
 
+    # -- lo que ya está hecho ----------------------------------------------------------
+    def close(self, body: dict) -> dict:
+        """Entra lo que comprobó el control (closing.py). Con prueba exacta se cierra y se cuenta; con un indicio se pregunta. Una
+        decisión nunca se contesta: deja de figurar como pendiente y su ejecución queda como estaba, por si seguía algo después."""
+        rows, count = [], {"cerrados": 0, "propuestos": 0}
+        if not self._config().get("compromisos", True) or not self._safe:
+            return count
+        alone = self._config().get("acciones", True) and self._section("cierres").get("solos", True) is True
+        for c in body["cierres"]:
+            target, kind, level, rule = str(c["id"])[:64], c["tipo"], c["nivel"], c["regla"]
+            if kind not in ("compromiso", "decision") or level not in (EXACT, SEEMS) or rule not in CLOSING_RULES or is_suspicious(c["prueba"]):
+                continue
+            title, role = clean(c.get("titulo"), 200), "encargado"
+            if kind == "compromiso":
+                old = self.memory.commitment(target)
+                if old is None or old["state"] != OPEN:
+                    continue
+                title, role = say(old), old["role"]
+            id = uid("cierres", f"{target}|{title}", str(c["marca"]))
+            state = self.memory.closing(uid=id, target=target, kind=kind, title=title, rule=rule, proof=c["prueba"], sure=alone and level == EXACT and rule in EXACT_RULES)
+            if state is None:
+                continue
+            count["cerrados" if state == CLOSED else "propuestos"] += 1
+            if state == CLOSED and kind == "compromiso":
+                self.memory.fulfil(target, clean(c["prueba"], 160))
+            if state == CLOSED and kind == "decision":
+                self.inbox.drop(uid("bridge", target, ""))
+            who, _, question = title.partition(" espera tu Decisión, ")
+            what = title if kind == "compromiso" else f"{who} ya no espera tu respuesta: {question}" if question else title
+            rows.append({"uid": id, "role": role, "level": NORMAL, "topic": "compromisos:cierres" if kind == "compromiso" else "bridge:cierres",
+                         "title": (f"Di por cumplido: {what}" if kind == "compromiso" else what) if state == CLOSED else
+                         f"Parece hecho: {title}" if kind == "compromiso" else f"Puede que esto ya esté: {title}",
+                         "detail": f"{clean(c['prueba'], 240)}. " + ("Si no es así, decímelo y lo reabro." if state == CLOSED else "¿Lo doy por cumplido?" if kind == "compromiso" else "¿Lo saco de pendientes?")})
+        if rows:
+            self.inbox.receive({"source": "cierres", "items": rows, "open": None})
+            self.remind()
+        return count
+
+    def closing_order(self, uid: str, action: str) -> str | None:
+        """Qué tiene que haber dicho Bruno para eso, o ``None`` si no hace falta. Descartar una pregunta no cambia ningún pendiente."""
+        c = self.memory.closing_of(uid)
+        return "cumplir" if action == "confirmar" else None if c and c["state"] == PROPOSED else "reabrir"
+
+    def is_closing(self, uid: str) -> bool:
+        return self.memory.closing_of(uid) is not None
+
+    def answer_closing(self, uid: str, *, done: bool) -> dict:
+        """Lo que contestó Bruno: ya estaba, o sigue pendiente."""
+        c = self.memory.closing_of(uid)
+        if c is None:
+            raise KeyError(uid)
+        if c["kind"] == "compromiso":
+            if done:
+                self.memory.fulfil(c["target"], f"Lo confirmó Bruno. {c['proof']}")
+            else:
+                self.memory.reopen(c["target"])
+        self.memory.settle_closing(uid, CLOSED if done else REFUSED)
+        said = "Dado por cumplido." if done else "Sigue pendiente."
+        self.inbox.answer(uid, "hecho" if done else "descartada", detail=said)
+        self.remind()
+        return {"ok": True, "detalle": said}
+
+    def _settled(self) -> set[tuple[str, str]]:
+        return {(uid("bridge", c["target"], ""), c["title"]) for c in self.memory.closings(state=CLOSED, kind="decision")}
+
+    def _already_done(self, execution: dict) -> str | None:
+        """Para el tablero que lee cada rol: la pregunta que quedó abierta pero ya está resuelta, con su prueba."""
+        title = clean(decision_title(execution["project_name"], execution.get("question")), 200)
+        return next((c["proof"] for c in self.memory.closings(state=CLOSED, kind="decision") if c["target"] == execution["id"] and c["title"] == title), None)
+
+    def seems_done(self) -> dict[str, dict]:
+        return {c["target"]: {"id": c["uid"], "prueba": c["proof"]} for c in self.memory.closings(state=PROPOSED, kind="compromiso")}
+
     # -- oportunidades --------------------------------------------------------------
     def signals(self) -> dict:
         """Lo que el motor de oportunidades puede mirar: líneas ya limpias, agrupadas por tema. Nunca el texto de un mensaje."""
@@ -317,7 +396,7 @@ class NoveltyDesk:
         for row in view["paso"]:
             topic = row["tema"]
             # Lo que intentó dar órdenes no llega al motor ni como señal.
-            if row["fuente"] in ("oportunidades", "compromisos") or topic.startswith("calendario:") or row.get("sospechosa") or is_suspicious(row["que"]):
+            if row["fuente"] in ("oportunidades", "compromisos", "cierres") or topic.startswith("calendario:") or row.get("sospechosa") or is_suspicious(row["que"]):
                 continue
             g = groups.setdefault(topic, {"fuente": row["fuente"], "veces": 0, "ejemplo": row["que"]})
             g["veces"] += 1
