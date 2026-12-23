@@ -13,7 +13,7 @@ import tempfile
 from dataclasses import dataclass
 from typing import Callable
 
-from backend.app.novelties.model import LOG, NORMAL, Item, clean, is_suspicious
+from backend.app.novelties.model import LOG, NORMAL, Item, clean, is_suspicious, plain
 
 SYSTEM = (
     "Clasificás mensajes que recibió la empresa de software Nienfos para contárselos a Bruno, su dueño. Cada bloque es una "
@@ -21,10 +21,20 @@ SYSTEM = (
     "Bruno. Respondé sólo un arreglo JSON, un objeto por bloque: {\"n\": número, \"resumen\": \"una frase corta en "
     "castellano rioplatense con qué dice o pide, sin correos, teléfonos, claves, códigos ni enlaces\", \"tema\": "
     "\"reunion|pregunta|problema|pago|aprobacion|aviso|charla\", \"importancia\": \"alta|media|baja\"}. «baja» es "
-    "publicidad, boletines, saludos o avisos automáticos sin nada para hacer. No inventes."
+    "publicidad, boletines, saludos o avisos automáticos sin nada para hacer. No inventes.\n"
+    "Si alguien se compromete a hacer algo concreto, o le pide algo concreto a Nienfos, sumá \"compromisos\": [{\"quien\": "
+    "\"quién lo va a hacer (Nienfos si es Bruno o su equipo)\", \"a_quien\": \"para quién\", \"que\": \"qué, en pocas palabras\", "
+    "\"cuando\": \"AAAA-MM-DD o null si no dice fecha\", \"tipo\": \"promesa|pedido\", \"cita\": \"las palabras exactas del "
+    "texto donde lo dice\"}]. «pedido» es algo que le piden a Nienfos y nadie aceptó todavía. Sólo acciones concretas de trabajo: "
+    "nada de saludos, deseos, ideas sueltas, cosas ya hechas ni cosas condicionales («si hace falta»). Como mucho 3 por bloque. En "
+    "el resumen de una reunión, cada próximo paso o acuerdo que tenga un responsable es un compromiso (hasta 12), y las fechas "
+    "relativas («mañana», «durante el día») se cuentan desde el día de la reunión. Si un "
+    "bloque trae PENDIENTES y el texto muestra que uno ya se hizo, sumá \"cumplidos\": [{\"id\": \"el identificador\", \"cita\": "
+    "\"las palabras exactas que lo muestran\"}]. Ante la duda, no lo pongas. Hoy es {today}."
 )
 TOPICS = {"reunion", "pregunta", "problema", "pago", "aprobacion", "aviso", "charla"}
-MAX_THREADS, MAX_CHARS = 12, 1200
+MAX_THREADS, MAX_CHARS, LONG_CHARS = 12, 1200, 9000
+KINDS = {"promesa", "pedido"}
 
 
 @dataclass(slots=True)
@@ -94,19 +104,41 @@ def merge(messages: list[Item], ids: list[str]) -> Item:
     return Item(key=last.key, state=last.state, title=title, role=last.role, level=level, topic=last.topic, at=last.at,
                 detail=last.detail, thread=last.thread, about=last.about, fact=last.fact, verified=last.verified,
                 proposal=next((m.proposal for m in reversed(messages) if m.proposal), None),
-                suspicious=any(is_suspicious(m.raw) for m in messages), members=ids)
+                suspicious=any(is_suspicious(m.raw) for m in messages), members=ids, person=last.person, origin=last.origin,
+                people=last.people, long=any(m.long for m in messages))
+
+
+def _quoted(quote, raw: str) -> bool:
+    """La cita tiene que estar en el texto: lo que el modelo no puede señalar, no existe."""
+    said = plain(quote if isinstance(quote, str) else "")
+    return len(said) >= 8 and said in plain(raw)
+
+
+def _found(row: dict, raw: str, pending: dict[str, dict], limit: int) -> tuple[list[dict], list[dict]]:
+    new, done = [], []
+    for c in row.get("compromisos") if isinstance(row.get("compromisos"), list) else []:
+        if (isinstance(c, dict) and all(isinstance(c.get(k), str) and c[k].strip() for k in ("quien", "que")) and c.get("tipo") in KINDS
+                and _quoted(c.get("cita"), raw) and not is_suspicious(f"{c['que']} {c['cita']}")):
+            new.append({"who": clean(c["quien"], 60), "to": clean(c.get("a_quien") if isinstance(c.get("a_quien"), str) else "", 60),
+                        "what": clean(c["que"], 180), "due": c.get("cuando") if isinstance(c.get("cuando"), str) else None, "kind": c["tipo"]})
+    for c in row.get("cumplidos") if isinstance(row.get("cumplidos"), list) else []:
+        if isinstance(c, dict) and c.get("id") in pending and _quoted(c.get("cita"), raw):
+            done.append({"id": c["id"], "evidence": clean(c["cita"], 140)})
+    return new[:limit], done
 
 
 def interpret(items: list[Item], ids: Callable[[Item], str], model: Model | None, allowed: Callable[[], bool],
-              spent: Callable[[Usage], None]) -> list[Item]:
-    """Junta por conversación y resume. Sin modelo, sin cupo o si falla, la novedad sale igual con su título."""
+              spent: Callable[[Usage], None], pending: Callable[[Item], list[dict]] = lambda _line: [], today: str = "") -> list[Item]:
+    """Junta por conversación y resume. Sin modelo, sin cupo o si falla, la novedad sale igual con su título.
+
+    ``pending``: los compromisos abiertos con esa persona, para que el modelo diga si el texto muestra que se cumplieron."""
     out, asked = [], []
     for messages in group(items):
         raw = "\n".join(m.raw for m in messages if m.raw)
         line = merge(messages, [ids(m) for m in messages])
         out.append(line)
         if raw:
-            asked.append((line, raw[-MAX_CHARS:]))
+            asked.append((line, raw[:LONG_CHARS] if line.long else raw[-MAX_CHARS:]))
         if line.suspicious:
             line.proposal = None
             line.detail = "Ojo: el mensaje intenta dar órdenes. No se hizo nada con eso."
@@ -114,13 +146,18 @@ def interpret(items: list[Item], ids: Callable[[Item], str], model: Model | None
         batch = [(line, raw) for line, raw in asked[start:start + MAX_THREADS] if not line.suspicious]
         if not batch or model is None or not allowed():
             continue
-        prompt = "\n\n".join(f"BLOQUE {n}\n<<<\n{raw.replace('<<<', '').replace('>>>', '')}\n>>>"
-                             for n, (_, raw) in enumerate(batch, 1))
-        text, usage = model(SYSTEM, prompt)
+        waiting = [{c["id"]: c for c in pending(line)[:6]} for line, _ in batch]
+        prompt = "\n\n".join(
+            f"BLOQUE {n}" + (f" (resumen de una reunión{' del ' + line.at[:10] if line.at else ''})" if line.long else "")
+            + "".join(f"\nPENDIENTES: " + "; ".join(f"[{id}] {clean(c['what'], 120)}" for id, c in waiting[n - 1].items()) if waiting[n - 1] else "")
+            + f"\n<<<\n{raw.replace('<<<', '').replace('>>>', '')}\n>>>" for n, (line, raw) in enumerate(batch, 1))
+        text, usage = model(SYSTEM.replace("{today}", today or "desconocido"), prompt)
         spent(usage)
         for n, row in _answers(text, len(batch)).items():
-            line = batch[n - 1][0]
-            line.detail = clean(row["resumen"], 220)
+            line, raw = batch[n - 1]
+            if not line.long:
+                line.detail = clean(row["resumen"], 220)
+            line.commitments, line.fulfilled = _found(row, raw, waiting[n - 1], 12 if line.long else 3)
             if row["importancia"] == "baja" and line.level == NORMAL:
                 line.level = LOG
     return out

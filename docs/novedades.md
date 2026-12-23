@@ -1,5 +1,7 @@
 # Novedades: el equipo se entera solo
 
+Compromisos, preparación de reuniones, memoria de personas y oportunidades: [asistente.md](asistente.md).
+
 Un programa mira cada conector a su ritmo, separa lo nuevo y se lo pasa a la bandeja del Bridge, que decide qué contar,
 cuándo y por qué rol. No usa modelo salvo para resumir lo que escribió una persona.
 

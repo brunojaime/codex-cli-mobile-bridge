@@ -22,6 +22,7 @@ NEVER, ALWAYS, USUAL = "nunca", "siempre", "normal"
 GATHER, BETWEEN = timedelta(minutes=10), timedelta(minutes=45)
 WAKE, SLEEP, DIGEST_UNTIL = 8, 22, 14
 SHOW = 8
+DAILY_CAP = 12
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items(uid TEXT PRIMARY KEY, source TEXT NOT NULL, role TEXT NOT NULL, level TEXT NOT NULL, topic TEXT NOT NULL,
@@ -47,9 +48,13 @@ def _text(value, limit: int) -> str:
 
 class Inbox:
     def __init__(self, path: Path, notify: Callable[[dict], None], *, now: Callable[[], datetime] = utcnow,
-                 act: Callable[[dict], dict | None] = lambda _item: None) -> None:
+                 act: Callable[[dict], dict | None] = lambda _item: None,
+                 learn: Callable[[str, dict], dict | None] = lambda _source, _row: None, cap: Callable[[], int] = lambda: DAILY_CAP) -> None:
+        # ``cap``: cuántos avisos comunes por día. Pasado el tope, lo que no es urgente espera al resumen de la mañana siguiente.
+        self._cap = cap
         self._db = private_db(path, SCHEMA)
-        self._notify, self._now, self._act = notify, now, act
+        # ``learn``: la memoria mira cada novedad nueva; puede sumarle una línea («detail») o cambiar si se avisa («level»).
+        self._notify, self._now, self._act, self._learn = notify, now, act, learn
         self._lock = threading.RLock()
 
     # -- entra ------------------------------------------------------------------
@@ -80,9 +85,17 @@ class Inbox:
         pref = self._pref(topic, source)
         level = LOG if pref == NEVER else NORMAL if pref == ALWAYS and row["level"] == LOG else row["level"]
         proposal = row.get("proposal") if isinstance(row.get("proposal"), dict) and not row.get("suspicious") else None
+        learned = {}
+        if not row.get("suspicious"):
+            try:
+                learned = self._learn(source, row) or {}
+            except Exception:  # noqa: BLE001 - la memoria nunca frena un aviso.
+                learned = {}
+        if learned.get("level") in LEVELS and pref != NEVER:
+            level = learned["level"]
         item = {
             "uid": str(row["uid"])[:64], "source": source, "role": row["role"], "level": level, "topic": topic, "title": _text(row["title"], 200),
-            "detail": _text(row.get("detail"), 260), "at": row.get("at") if isinstance(row.get("at"), str) else None, "created": now,
+            "detail": _text(" ".join(t for t in (row.get("detail"), learned.get("detail")) if isinstance(t, str) and t), 420), "at": row.get("at") if isinstance(row.get("at"), str) else None, "created": now,
             "always": int(pref == ALWAYS), "fact": row.get("fact") if row.get("fact") in FACTS else None, "verified": int(row.get("verified") is True),
             "suspicious": int(bool(row.get("suspicious"))), "proposal": json.dumps(proposal, ensure_ascii=False) if proposal else None,
             "about": str(row["about"])[:64] if row.get("about") else None}
@@ -154,7 +167,7 @@ class Inbox:
                     self._meta("resumen", here.date().isoformat())
                 for role in ROLES:
                     rows = self._untold(role, NORMAL)
-                    if not rows:
+                    if not rows or self._count(here) >= self._cap():
                         continue
                     last = self._meta(f"aviso:{role}")
                     waited = now - datetime.fromisoformat(rows[0]["created"]) >= GATHER
@@ -177,7 +190,13 @@ class Inbox:
         self._send(notice, now)
         if level == NORMAL:
             self._meta(f"aviso:{role}", iso(now))
+            here = now.astimezone(ART)
+            self._meta("avisos", f"{here.date().isoformat()}|{self._count(here) + 1}")
         return notice
+
+    def _count(self, here: datetime) -> int:
+        day, _, count = (self._meta("avisos") or "|0").partition("|")
+        return int(count) if day == here.date().isoformat() else 0
 
     def _digest(self, here: datetime, now: datetime) -> dict | None:
         news = [r for role in ROLES for r in self._untold(role, NORMAL)]

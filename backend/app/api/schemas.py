@@ -3994,6 +3994,36 @@ class NoveltyAnswerRequest(BaseModel):
     title: str | None = Field(default=None, max_length=100)
 
 
+class CommitmentRequest(BaseModel):
+    role: str | None = None
+    quien: str | None = Field(default=None, max_length=60)
+    a_quien: str | None = Field(default=None, max_length=60)
+    que: str | None = Field(default=None, max_length=180)
+    cuando: str | None = Field(default=None, max_length=10)
+    tipo: Literal["promesa", "pedido"] = "promesa"
+    paso: str | None = Field(default=None, max_length=160)
+    evidencia: str | None = Field(default=None, max_length=160)
+
+
+class MemoryPersonRequest(BaseModel):
+    role: str | None = None
+    nombre: str = Field(min_length=2, max_length=60)
+    nota: str | None = Field(default=None, max_length=240)
+
+
+class MemoryPreferenceRequest(BaseModel):
+    role: str | None = None
+    tema: str = Field(min_length=3, max_length=120)
+    veredicto: Literal["sirve", "descartado"]
+    motivo: str = Field(default="", max_length=200)
+
+
+class OpportunityDecisionRequest(BaseModel):
+    role: str | None = None
+    estado: Literal["aceptada", "descartada", "hecha", "en_cola"]
+    motivo: str = Field(default="", max_length=200)
+
+
 class VoiceExecutionRequest(BaseModel):
     role: str | None = None
     project: str

@@ -485,6 +485,70 @@ class MeetingsConnector:
         return Reading(source="Entrada de reuniones", data={"entregas": out})
 
 
+class MeetingNotesConnector:
+    """Los resúmenes que deja el programa de reuniones en la máquina donde se graban. Son archivos: sólo se leen.
+
+    De cada resumen salen cuatro partes (participantes, acuerdos, próximos pasos y dudas). La transcripción no se toca.
+    """
+
+    id, name = "relevamientos", "Resúmenes de reuniones"
+    params = frozenset({"dias", "limite", "proyecto"})
+    cache_seconds = 60.0
+    permission = READ_ONLY
+    usage = "relevamientos: qué se acordó en las reuniones grabadas: participantes, acuerdos y próximos pasos (dias=30, proyecto=<nombre>)"
+    REMOTE = r"""
+import json,os,re,sys,time,glob
+root,days,limit=os.path.expanduser(sys.argv[1]),float(sys.argv[2]),int(sys.argv[3])
+os.listdir(root)
+cut=time.time()-days*86400; found=[]
+for f in glob.glob(os.path.join(root,"*","*","entrega","resumen.md")):
+    at=os.stat(f).st_mtime
+    if at>=cut: found.append((at,f))
+found.sort(reverse=True); rows=[]
+want=(("participantes","participantes"),("acuerdos","acuerdos"),("proximos pasos","proximos"),("dudas","dudas"),("pendiente","dudas"))
+fold=lambda t: t.lower().replace("ó","o").replace("á","a").replace("é","e").replace("í","i").replace("ú","u").strip()
+for at,f in found[:limit]:
+    with open(f,encoding="utf-8",errors="replace") as h: text=h.read(200000)
+    parts=re.split(r"(?m)^##\s+(.+)$",text); sections={}
+    for name,body in zip(parts[1::2],parts[2::2]):
+        name=re.sub(r"^[\d.\s]+","",fold(name))
+        key=next((k for start,k in want if name.startswith(start)),None)
+        if key and key not in sections: sections[key]=body.strip()[:4000]
+    job=os.path.dirname(os.path.dirname(f)); title=re.search(r"(?m)^#\s+(.+)$",text)
+    rows.append({"id":os.path.basename(os.path.dirname(job))+"/"+os.path.basename(job),"proyecto":os.path.basename(os.path.dirname(job)),
+                 "titulo":title.group(1)[:200] if title else None,"hora":time.strftime("%Y-%m-%dT%H:%M:%S%z",time.localtime(at)),"secciones":sections})
+print(json.dumps({"rows":rows,"total":len(found)}))
+"""
+
+    def __init__(self, config: dict, run: Callable[[list[str], str], tuple[int, str]] | None = None) -> None:
+        self._host = config.get("equipo") or "lenovo"
+        self._root = config.get("carpeta") or "~/.local/state/relevamiento-reunion"
+        self._run = run or GroupsConnector._ssh
+
+    def probe(self) -> dict[str, str]:
+        return {"dias": "1", "limite": "1"}
+
+    def read(self, params: dict[str, str]) -> Reading:
+        days, limit = _int(params, "dias", 30, 1, 120), _int(params, "limite", 10, 1, 30)
+        if not re.fullmatch(r"[A-Za-z][\w.-]*", self._host) or not re.fullmatch(r"[\w~/.-]+", self._root):
+            raise ConnectorError("configuracion", "La configuración de los resúmenes de reuniones no es válida.")
+        argv = ["python3", "-", self._root, str(days), str(limit)] if self._host == "local" else [
+            "ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes", self._host, f"python3 - '{self._root}' {days} {limit}"]
+        code, out = self._run(argv, self.REMOTE)
+        try:
+            body = json.loads(out) if code == 0 else None
+            rows = body["rows"]
+        except (ValueError, KeyError, TypeError):
+            raise ConnectorError("sin_conexion", f"No pude leer los resúmenes de reuniones en {self._host.capitalize()}: está apagada o "
+                                                 "no contesta.") from None
+        wanted = (params.get("proyecto") or "").casefold()
+        data = [{"id": r["id"], "proyecto": r.get("proyecto"), "titulo": r.get("titulo"), "hora": local(r.get("hora")),
+                 **{k: (r.get("secciones") or {}).get(k) for k in ("participantes", "acuerdos", "proximos", "dudas")}}
+                for r in rows if wanted in (r.get("proyecto") or "").casefold()]
+        return Reading(source=f"Resúmenes de reuniones ({self._host.capitalize()})", data={"dias": days, "cantidad": len(data), "reuniones": data},
+                       warnings=[f"Hay {body['total']} resúmenes: se muestran los {len(rows)} más nuevos."] if body["total"] > len(rows) else [])
+
+
 # -- fuentes que esperan permiso ---------------------------------------------------------------------------------------------
 
 def zoho_session(form, access: dict, scopes: set[str], service: str) -> str:
@@ -844,7 +908,7 @@ class BanksConnector:
 
 
 EXTRA_CONNECTORS = (MercadoPagoConnector, WhopConnector, PayPalConnector, ElevenLabsConnector, ExpoConnector, DomainsConnector,
-                    GroupsConnector, MeetingsConnector, SearchConsoleConnector, GoogleCloudConnector, ZeptoMailConnector,
+                    GroupsConnector, MeetingsConnector, MeetingNotesConnector, SearchConsoleConnector, GoogleCloudConnector, ZeptoMailConnector,
                     AnthropicConnector, MercadoLibreConnector, FacebookConnector, WebConnector, BanksConnector)
 # Programadas y probadas con respuestas simuladas; falta el permiso.
 WAITING = ("searchconsole", "googlecloud", "zeptomail", "anthropic", "mercadolibre", "facebook", "web", "bancos")
