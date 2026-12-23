@@ -119,3 +119,19 @@ def test_forwarded_responses_keep_cors_for_feedback_consumers():
     client = build(httpx.MockTransport(lambda _: httpx.Response(202, json={'backlogId':'one'})))
     response = client.post('/feedback-batches/start-session',json={'executionMode':'backlog'},headers={'origin':'https://product.example'})
     assert response.headers['access-control-allow-origin'] == 'https://product.example'
+
+
+@pytest.mark.parametrize("host", ["ok.test/work/x?", "ok.test/work/x#", "a@b/work?"])
+def test_malformed_host_cannot_change_the_route(host):
+    """GHSA-86qp-5c8j-p5mr: la ruta sale del pedido, nunca de la cabecera Host."""
+    forwarded = []
+
+    def respond(request):
+        forwarded.append(request.url.path)
+        return httpx.Response(200, json={"hub": True})
+
+    client = build(httpx.MockTransport(respond))
+    assert client.get("/health", headers={"host": host}).status_code == 404
+    assert forwarded == []
+    assert client.get("/work", headers={"host": "ok.test/health?"}).json() == {"hub": True}
+    assert forwarded == ["/work"]
