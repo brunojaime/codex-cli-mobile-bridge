@@ -25,6 +25,7 @@ from typing import Callable
 from backend.app.application.services.role_connectors import ConnectorError, parse_at, read_access
 from backend.app.application.services.voice_delegation_service import WORKING
 from backend.app.budget.governor import RULES as BUDGET_RULES
+from backend.app.novelties.hunt import RULES as HUNT_RULES
 from backend.app.novelties.radar import RULES as RADAR_RULES
 from backend.app.novelties.dates import ART
 from backend.app.novelties.detector import read_config, utcnow
@@ -106,6 +107,7 @@ ABOUT_MEMORY = {
     "recordar": re.compile(r"acord|record|anot|guard|tene en cuenta|sabe que|olvid|borr"),
     "preferir": re.compile(r"descart|sirv|no me|interes|gust|no quiero|deja de|no insist|olvid|borr"),
     "aceptar": re.compile(r"acept|constru|hace(?:la|lo|me|lo)\b|hagamos|adelante con|me (?:sirve|gusta|interesa)|sumal|anotal|encol"),
+    "sirve": re.compile(r"(?<!no )(?<!no me )\b(?:sirven?|gustan?|interesan?)\b"),
     "descartar": re.compile(r"descart|no (?:me )?(?:sirve|interesa|gusta|va\b|quiero)|olvid|borr|\bsac[ao]"),
 }
 
@@ -196,6 +198,7 @@ class NoveltyDesk:
         self._report: tuple[datetime, dict] | None = None
         self._reminded: datetime | None = None
         self.radar = None  # El radar tecnológico, si está configurado.
+        self.hunt = None  # La búsqueda propia (hunt.py), si está configurada.
         self.budget = None  # El regulador (backend/app/budget), si está configurado.
         self._scout: tuple[datetime | None, dict] = (None, {})
 
@@ -226,7 +229,8 @@ class NoveltyDesk:
     def rules(self, url: str, role: str) -> str:
         return RULES.format(url=url, role=role) + "\n" + MEMORY_RULES.format(url=url, role=role) + (
             "\n" + BUDGET_RULES.format(url=url, role=role) if self.budget is not None and self.budget.active else "") + (
-            "\n" + RADAR_RULES.format(url=url, role=role) if self.radar is not None and self.radar.active else "")
+            "\n" + RADAR_RULES.format(url=url, role=role) if self.radar is not None and self.radar.active else "") + (
+            "\n" + HUNT_RULES.format(url=url, role=role) if self.hunt is not None and self.hunt.active else "")
 
     def _cap(self) -> int:
         try:
