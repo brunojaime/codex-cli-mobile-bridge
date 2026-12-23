@@ -6,6 +6,7 @@ Bruno. Ninguna acción escribe a terceros, publica ni mueve plata.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -442,6 +443,11 @@ def _some(notes: list[str], limit: int) -> str:
     return " ".join(notes[:limit]) + (f" Y {len(notes) - limit} más: preguntame por los compromisos." if len(notes) > limit else "")
 
 
+def event_id(kind: str, key: str) -> str:
+    """El teléfono sólo acepta identificadores de 32 letras y números: con otro formato descarta el aviso sin mostrarlo."""
+    return hashlib.sha256(f"{kind}:{key}".encode()).hexdigest()[:32]
+
+
 def push_event(database: str, session_id: str | None) -> Callable[[dict], None]:
     """Deja el aviso en la misma cola que ya usa el teléfono; el texto se busca en el Bridge, no viaja por Google."""
     def send(notice: dict) -> None:
@@ -453,5 +459,27 @@ def push_event(database: str, session_id: str | None) -> Callable[[dict], None]:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bridge_push_events'").fetchone():
                 db.execute("INSERT OR IGNORE INTO bridge_push_events(id,event_key,session_id,message_id,job_id,kind,created_at,ready_at) "
                            "VALUES(?,?,?,?,?,'novelty',?,?)",
-                           (f"nov-{notice['id']}", f"novelty:{notice['id']}", session, notice["id"], notice["id"], now, now))
+                           (event_id("novelty", notice["id"]), f"novelty:{notice['id']}", session, notice["id"], notice["id"], now, now))
     return send
+
+
+def permission_push(database: str, session_id: str | None) -> Callable[[dict], None]:
+    """Un permiso en espera, al teléfono, en el momento."""
+    def send(ask: dict) -> None:
+        session = session_id() if callable(session_id) else session_id
+        now = int(time.time() * 1000)
+        with sqlite3.connect(database, timeout=10) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bridge_push_events'").fetchone():
+                db.execute("INSERT OR IGNORE INTO bridge_push_events(id,event_key,session_id,message_id,job_id,kind,created_at,ready_at) "
+                           "VALUES(?,?,?,?,?,'permission',?,?)",
+                           (event_id("permission", ask["key"]), f"permission:{ask['key']}", session if ask["host"] else ask["session"], ask["key"], ask["key"], now, now))
+    return send
+
+
+def permission_push_off(database: str) -> Callable[[str], None]:
+    """Contestado o vencido: el aviso que todavía no salió ya no sale."""
+    def forget(key: str) -> None:
+        with sqlite3.connect(database, timeout=10) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bridge_push_events'").fetchone():
+                db.execute("UPDATE bridge_push_events SET cancelled_at=? WHERE event_key=? AND cancelled_at IS NULL", (int(time.time() * 1000), f"permission:{key}"))
+    return forget
