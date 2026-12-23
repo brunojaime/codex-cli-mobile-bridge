@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import threading
@@ -106,10 +107,12 @@ class Governor:
                  last_chat: Callable[[set[str]], datetime | None] = lambda _skip: None, provider: Callable[[str], str | None] = lambda _s: None,
                  opportunities: Callable[[], list[dict]] = list, decide: Callable[[str, str, str], object] = lambda *_: None,
                  usage: Callable[[], tuple[list[Reading], dict]] = usage_history, local: Callable[[], list | None] = local_ledger,
-                 remote: Callable[[str], list | None] = remote_ledger, restarting: Callable[[], int | None] | None = None) -> None:
+                 remote: Callable[[str], list | None] = remote_ledger, restarting: Callable[[], int | None] | None = None,
+                 free_gb: Callable[[], float] | None = None) -> None:
         self._delegation, self._config, self._now, self._notify = delegation, config, now, notify
         self._last_chat, self._provider, self._opportunities, self._decide = last_chat, provider, opportunities, decide
         self._usage, self._local, self._remote, self._restarting = usage, local, remote, restarting or restart_waiting
+        self._free_gb = free_gb or (lambda: shutil.disk_usage(Path.home()).free / 1024**3)
         self._lock = threading.RLock()
         self._blind_since: datetime | None = None
         self.guides: dict[str, str] = {}  # Lo que necesita saber un trabajo según de dónde vino.
@@ -133,7 +136,7 @@ class Governor:
     # -- configuración -----------------------------------------------------------
     def _rule(self) -> dict:
         section = self._config().get("presupuesto")
-        return {"activo": False, "chats": 10, "simultaneas": 2, "equipos": [], "proyecto": "plataforma", "sesiones": [], "tipos": ["robustez", "capacidad"],
+        return {"activo": False, "chats": 10, "simultaneas": 2, "disco_minimo_gb": 6, "equipos": [], "proyecto": "plataforma", "sesiones": [], "tipos": ["robustez", "capacidad"],
                 **(section if isinstance(section, dict) else {})}
 
     @property
@@ -336,6 +339,9 @@ class Governor:
             return "La ventana de 5 horas está casi llena: espero a que se renueve."
         if self._restarting() is not None:
             return "El Bridge está esperando para reiniciarse."
+        # Cada trabajo clona repositorios (más de 1 GB): con el disco lleno se rompen los chats y hasta el reinicio del Bridge.
+        if (left := self._free_gb()) < self._rule()["disco_minimo_gb"]:
+            return f"Quedan {left:.1f} GB libres en esta máquina: no arranco nada automático hasta que haya {self._rule()['disco_minimo_gb']:g}.".replace(".", ",", 1)
         until = self._meta("espera")
         if until and self._now() < datetime.fromisoformat(until):
             return f"Claude rechazó los últimos trabajos: pruebo de nuevo a las {datetime.fromisoformat(until).astimezone(ART):%H:%M}."

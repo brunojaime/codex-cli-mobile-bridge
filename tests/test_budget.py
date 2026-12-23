@@ -172,12 +172,14 @@ class Desk:
         self.first = Reading(datetime(2026, 12, 22, 23, 58, tzinfo=ART), started, RESET)
         self.spend("bruno", 100 * (used - started) or .01)
         self.opportunities = []
+        self.free_gb = 50.0
         self.governor = Governor(
             path=tmp_path / "presupuesto.sqlite3", delegation=self.delegation, config=lambda: self.config, now=lambda: self.clock[0],
             notify=self.news.append, last_chat=lambda _skip: self.chat, provider=lambda s: f"claude-{s}", opportunities=lambda: self.opportunities,
             decide=lambda id, state, note: [o.update(state=state) for o in self.opportunities if o["id"] == id],
             usage=lambda: ([self.first, Reading(self.clock[0], self.used, RESET)], self.state),
-            local=lambda: [[s, at, "m", usd] for (s, at), usd in self.usd.items()] if self.local_ok else None, restarting=lambda: self.restarting)
+            local=lambda: [[s, at, "m", usd] for (s, at), usd in self.usd.items()] if self.local_ok else None, restarting=lambda: self.restarting,
+            free_gb=lambda: self.free_gb)
 
     def cancel(self, job_id):
         self.cancelled.append(job_id)
@@ -460,6 +462,17 @@ def test_the_gate_wants_an_order_about_that(action, yes):
     for no in ("¿cuánto cupo queda?", "qué hay en la cola", "pausá lo automático", "no arranques nada automático", "no lo sumes a la cola", "sí, dale"):
         assert not asks_for(action, no), no
     assert not asks_for("cola", "fijate primero los mails") and not asks_for("seguir", "fijate primero los mails")
+
+
+def test_nothing_automatic_starts_with_the_disk_almost_full(tmp_path):
+    d = Desk(tmp_path)
+    item = d.add()
+    d.free_gb = 2.7
+    d.tick()
+    assert d.item(item["id"])["state"] == READY and "2,7 GB libres" in d.governor.blocked()
+    d.free_gb = 12
+    d.tick()
+    assert d.item(item["id"])["state"] == RUNNING
 
 
 def test_a_pending_restart_pauses_only_when_nothing_else_is_working(tmp_path):
