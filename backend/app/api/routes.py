@@ -23,7 +23,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -358,6 +358,8 @@ from backend.app.application.services.role_connectors import (
     ConnectorError,
     RoleConnectors,
     build_connectors,
+    config_path,
+    load_config,
 )
 from backend.app.application.services.voice_team_home import (
     TeamSourceSync,
@@ -369,6 +371,8 @@ from backend.app.application.services.voice_stream_service import (
     VoiceStreamService,
 )
 from backend.app.application.services.voice_chat_history import session_title
+from backend.app.api.owner_device import from_owner_phone
+from backend.app.application.services.role_mail import MailDesk, MailRejected, build_mail_desk
 from backend.app.application.services.voice_mode_service import (
     VOICE_ROLES,
     VoiceModeService,
@@ -8217,6 +8221,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
             ),
             delegation=delegation,
             connectors=connectors,
+            mails=_mail_desk(settings),
             bridge_url=f"http://127.0.0.1:{settings.api_port}",
             speech_detector=(
                 analyze_audio_file if settings.voice_mode_speech_guard else None
@@ -8234,6 +8239,14 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
             _start_voice_delegation_loop(service, delegation)
             team_sync.append(_start_team_source_loop(service, delegation))
     return service
+
+
+def _mail_desk(settings) -> MailDesk | None:
+    try:
+        config = load_config() if config_path().exists() else {}
+    except ConnectorError:
+        return None
+    return build_mail_desk(config, Path(settings.voice_mode_state_path).parent / "logs" / "correos-enviados.jsonl")
 
 
 def _voice_summary_model(settings):
@@ -8623,9 +8636,15 @@ async def get_voice_job(
 @router.post("/voice/turn/text", response_model=VoiceTurnResponse, status_code=202)
 async def post_voice_turn_text(
     payload: VoiceTextTurnRequest,
+    request: Request,
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     service = _voice_mode_service(container)
+    from_owner = False
+    if service.mails is not None and len(payload.text) < 40:
+        # Sólo importa para el «Sí, envialo»; al resto no se le suma espera.
+        from_owner = await run_in_threadpool(from_owner_phone, request.scope, service.mails.phones)
+        from_owner = from_owner and not await request.is_disconnected()
     try:
         turn = await run_in_threadpool(
             service.submit_text,
@@ -8638,10 +8657,64 @@ async def post_voice_turn_text(
             rich=payload.rich,
             steer=payload.steer,
             client_id=payload.client_id,
+            from_owner=from_owner,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _voice_turn_response(turn)
+
+
+class RoleMailRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role_id: str
+    para: list[str]
+    cc: list[str] = []
+    cco: list[str] = []
+    asunto: str
+    texto: str
+    adjuntos: list[str] = []
+
+
+@router.post("/voice/mails", status_code=201)
+async def prepare_role_mail(
+    payload: RoleMailRequest, request: Request, container: AppContainer = Depends(get_container),
+) -> dict:
+    """A role prepares a mail. There is no endpoint to send it: only Bruno's «Sí, envialo» does."""
+    _only_this_machine(request)
+    service = _voice_mode_service(container)
+    fields = payload.model_dump()
+    try:
+        return await run_in_threadpool(lambda: service.prepare_mail(fields.pop("role_id"), **fields))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MailRejected as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+class RoleExpenseAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role_id: str = "tesorero"
+    que: str
+    de: str
+
+
+@router.post("/voice/gastos")
+async def answer_role_expense(
+    payload: RoleExpenseAnswer, request: Request, container: AppContainer = Depends(get_container),
+) -> dict:
+    """«Nienfos» o «mío», only right after Bruno said so."""
+    _only_this_machine(request)
+    service = _voice_mode_service(container)
+    try:
+        return {"ok": await run_in_threadpool(service.expense_answer, payload.role_id, payload.que, payload.de)}
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except BadQuery as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/voice/drops", status_code=204)

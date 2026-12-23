@@ -616,6 +616,13 @@ class RoleConnectors:
     def ids(self) -> list[str]:
         return list(self._connectors)
 
+    def connector(self, id: str):
+        return self._connectors.get(id)
+
+    def forget(self, id: str) -> None:
+        """Lo próximo se lee de nuevo (cambió algo de lo que depende)."""
+        self._cache = {k: v for k, v in self._cache.items() if k[0] != id}
+
     # -- estado -----------------------------------------------------------------
     def _load(self) -> dict:
         try:
