@@ -243,10 +243,10 @@ def case_googlecloud():
 
 def case_zeptomail():
     rows: list = []
-    f = web(extra.ZeptoMailConnector, {"is_hb": {"data": rows}, "is_sb": {"data": []}, "is_mailfailure": {"data": []}, "/v1.1/email": {"data": []}},
-            agentes={"k1": "Polo"}, credito={"quedaban": 7000, "visto": at(hours=-1)})
+    f = web(extra.ZeptoMailConnector, {"is_hb": {"data": {"logs": rows}}, "is_sb": {"data": {"logs": []}}, "is_mailfailure": {"data": {"logs": []}}, "/v1.1/email": {"data": {"logs": []}}},
+            credito={"quedaban": 7000, "visto": at(hours=-1)})
     f._form = lambda *_: (200, {"access_token": "t", "scope": "Zeptomail.email.READ"})
-    return f, lambda: rows.append({"email_reference": "z1", "agent_key": "k1", "subject": "Turno", "sent_time": at()}), "Rebotó un correo de Polo", "normal"
+    return f, lambda: rows.append({"email_info": {"email_reference": "z1", "from": {"name": "Polo"}, "subject": "Turno", "processed_time": at()}}), "Rebotó un correo de Polo", "normal"
 
 
 def case_gastos():

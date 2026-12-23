@@ -19,6 +19,7 @@ import sqlite3
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -722,7 +723,8 @@ class ZeptoMailConnector(Closed):
     permission = READ_ONLY
     cache_seconds = 1800.0
     usage = "zeptomail: correos que mandaron las apps, los que rebotaron y crédito que queda, estimado (dias=7)"
-    PAGE, PAGES = 100, 60
+    PAGE, PAGES = 50, 120  # Más de 50 por página lo rechaza (GE_115).
+    AT_ONCE = 4
     KEEP = 60  # Días que ZeptoMail guarda la lista.
 
     def __init__(self, config: dict, get: Get = get_json, form=http_form, now: Callable[[], datetime] = utcnow) -> None:
@@ -736,15 +738,16 @@ class ZeptoMailConnector(Closed):
         return {"Authorization": f"Zoho-oauthtoken {self._session[1]}"}
 
     def _page(self, **query: Any) -> list[dict]:
-        """Los correos de esa página. Vacío sólo si ZeptoMail lo dice de una forma conocida; lo demás es «no pude leer»."""
+        """Los correos de esa página: vienen en ``data.logs`` (su documentación dice ``data``). Vacío sólo si ZeptoMail lo dice de una forma conocida; lo demás es «no pude leer»."""
         try:
             body = self._get("/v1.1/email", **query)
         except _NoEmails:
             return []
         if self._code(body) == "EL_404":
             return []
-        rows = body.get("data") if isinstance(body, dict) and not body.get("error") else None
-        if not isinstance(rows, list) or not all(isinstance(m, dict) for m in rows):
+        data = body.get("data") if isinstance(body, dict) and not body.get("error") else None
+        rows = data.get("logs") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(m, dict) and isinstance(m.get("email_info"), dict) for m in rows):
             raise self._unknown(200, body)
         return rows
 
@@ -766,42 +769,66 @@ class ZeptoMailConnector(Closed):
         return super()._rejected(status, body)
 
     def _emails(self, since: datetime, **only: str) -> tuple[list[dict], bool]:
-        rows: list[dict] = []
+        rows: dict[str, dict] = {}  # Un correo que sale mientras se lee corre las páginas: el repetido se cuenta una vez.
         stamp = lambda at: at.astimezone(ART).strftime("%d/%m/%Y, %I:%M %p")  # noqa: E731
-        for _ in range(self.PAGES):
-            page = self._page(date_from=stamp(since), date_to=stamp(self._now()), offset=len(rows), limit=self.PAGE, **only)
-            rows += page
-            if len(page) < self.PAGE:
-                return rows, True
-        return rows, False
+        until = self._now()
+        ask = lambda page: self._page(date_from=stamp(since), date_to=stamp(until), offset=page * self.PAGE, limit=self.PAGE, **only)  # noqa: E731
+        done = 0
+        with ThreadPoolExecutor(self.AT_ONCE) as pool:
+            while done < self.PAGES:
+                # La primera va sola: casi siempre alcanza. Pasado el final ZeptoMail contesta una lista vacía.
+                pages = list(pool.map(ask, range(done, min(self.PAGES, done + self.AT_ONCE)))) if done else [ask(0)]
+                done += len(pages)
+                rows.update((self._ref(m), m) for page in pages for m in page)
+                if any(len(page) < self.PAGE for page in pages):
+                    return list(rows.values()), True
+        return list(rows.values()), False
+
+    @staticmethod
+    def _ref(mail: dict) -> str:
+        return str(mail["email_info"].get("email_reference") or mail.get("request_id"))
+
+    @staticmethod
+    def _reason(mail: dict) -> str | None:
+        """La categoría del rebote. El texto completo trae la dirección de la persona: queda en el panel."""
+        detail = mail.get("email_delivery_details")
+        for kind in ("hardbounce", "softbounce"):
+            for bounce in (detail.get(kind) if isinstance(detail, dict) else None) or []:
+                if isinstance(bounce, dict) and bounce.get("category"):
+                    return str(bounce["category"])[:60]
+        return None
 
     def read(self, params: dict[str, str]) -> Reading:
         days = _int(params, "dias", 7, 1, 30)
         since = self._now() - timedelta(days=days)
         sent, whole = self._emails(since)
         warnings = [] if whole else [f"Hay más de {len(sent)} correos: la cuenta está cortada."]
-        failed = []
+        failed: dict[str, tuple[str, dict]] = {}
         for kind, flag in (("rebote definitivo", "is_hb"), ("rebote pasajero", "is_sb"), ("no salió", "is_mailfailure")):
-            failed += [(kind, m) for m in self._emails(since, **{flag: "true"})[0]]
-        apps = self._config.get("agentes") if isinstance(self._config.get("agentes"), dict) else {}
-        app = lambda m: apps.get(str(m.get("agent_key")), str(m.get("agent_name") or m.get("agent_key") or "")[:12] or None)  # noqa: E731
+            for m in self._emails(since, **{flag: "true"})[0]:
+                failed.setdefault(self._ref(m), (kind, m))  # Uno que insistió y al final rebotó figura en los dos.
+        app = lambda m: str((m["email_info"].get("from") or {}).get("name") or "")[:40] or None  # noqa: E731
         by_app: dict[str, int] = {}
         for m in sent:
             by_app[app(m) or "sin nombre"] = by_app.get(app(m) or "sin nombre", 0) + 1
-        warnings.append("ZeptoMail no informa el motivo del rebote por este camino: el detalle está en su panel.")
         return Reading(source="ZeptoMail (cuenta Nienfos)", warnings=warnings, data={
-            "dias": days, "enviados": len(sent), "por_app": by_app, "credito": self._credit(warnings), "rebotes": [{
-                "id": str(m.get("email_reference") or m.get("request_id")), "app": app(m), "tipo": kind,
-                "asunto": (m.get("subject") or "")[:80], "hora": local(m.get("sent_time"))} for kind, m in failed]})
+            "dias": days, "enviados": len(sent), "por_app": by_app, "credito": self._credit(warnings, since, sent if whole else None), "rebotes": [{
+                "id": ref, "app": app(m), "tipo": kind, "motivo": self._reason(m),
+                "asunto": str(m["email_info"].get("subject") or "")[:80], "hora": local(m["email_info"].get("processed_time"))}
+                for ref, (kind, m) in failed.items()]})
 
-    def _credit(self, warnings: list[str]) -> dict | None:
+    def _credit(self, warnings: list[str], since: datetime, sent: list[dict] | None) -> dict | None:
         """La API no lo dice: es lo que mostraba el panel un día, menos lo enviado desde entonces."""
         base = self._config.get("credito") if isinstance(self._config.get("credito"), dict) else {}
         seen, ends = parse_at(base.get("visto")), parse_at(base.get("vence"))
         if not seen or not isinstance(base.get("quedaban"), int) or self._now() - seen > timedelta(days=self.KEEP):
             warnings.append("No sé cuánto crédito queda: ZeptoMail no lo informa por este camino y el último dato del panel es viejo.")
             return None
-        used, whole = self._emails(seen)
+        times = [parse_at(m["email_info"].get("processed_time")) for m in sent or []]
+        if sent is not None and seen >= since and all(times):
+            used, whole = [t for t in times if t >= seen], True  # Ya están leídos: no se piden de nuevo.
+        else:
+            used, whole = self._emails(seen)
         if not whole:
             warnings.append("No pude estimar el crédito: hay demasiados correos para contar.")
             return None
