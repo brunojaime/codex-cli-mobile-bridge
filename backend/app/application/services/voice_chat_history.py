@@ -71,7 +71,7 @@ def attachments_of(job) -> list[dict]:
     ]
 
 
-def bubble_view(job, *, detail_chars: int = ACTIVITY_DETAIL_CHARS) -> dict:
+def bubble_view(job, *, detail_chars: int = ACTIVITY_DETAIL_CHARS, appendix: str = "") -> dict:
     """What the reply bubble of the agents' chat shows besides the text."""
     activities: list[dict] = []
     for raw in getattr(job, "activities", None) or []:
@@ -91,7 +91,10 @@ def bubble_view(job, *, detail_chars: int = ACTIVITY_DETAIL_CHARS) -> dict:
         "session_id": getattr(job, "session_id", None),
         "phase": getattr(job, "phase", None),
         "elapsed_seconds": getattr(job, "elapsed_seconds", None),
-        "reply": strip_options(getattr(job, "response", None) or "").strip(),
+        # [appendix]: lo que agrega el Bridge (el borrador de un correo).
+        "reply": "\n\n".join(
+            filter(None, [strip_options(getattr(job, "response", None) or "").strip(), appendix])
+        ),
         "activities": activities,
         "activities_version": hashlib.sha1(signature.encode()).hexdigest()[:16],
     }
@@ -235,7 +238,8 @@ def _session_items(
             if rich and status == "pending":
                 job = message_service.get_job(job_id) or job
             if rich and job is not None:
-                base = {**base, **bubble_view(job, detail_chars=HISTORY_DETAIL_CHARS)}
+                base = {**base, **bubble_view(
+                    job, detail_chars=HISTORY_DETAIL_CHARS, appendix=(view or {}).get("appendix", ""))}
             items.append(
                 _item(role_id, bruno=False, text=text.strip(), at=at,
                       status=status, options=options, **base)

@@ -330,6 +330,9 @@ class ExpensesConnector(GoogleReader):
     cache_seconds = 900.0
     usage = ("gastos: gastos de Nienfos y dudosos de la tarjeta ICBC (meses=3). La tarjeta también la usa Bruno para lo suyo: que esté en la "
              "tarjeta no lo hace gasto de Nienfos. Los dudosos se le muestran a Bruno y contesta «Nienfos» o «mío»; lo personal no se nombra. "
+             ""
+             "cuando conteste, guardalo con: curl -s -X POST …/voice/gastos -H 'content-type: application/json' "
+             "-d '{\"role_id\":\"tesorero\",\"que\":\"<comercio, o id del gasto si se contesta gasto por gasto>\",\"de\":\"nienfos\"}' (o \"mío\"). "
              "Nunca cargues nada en Gestión sin su OK")
 
     def __init__(self, config: dict, get=get_json, form=http_form, now: Callable[[], datetime] = utcnow, mercadopago=None, mail=None,

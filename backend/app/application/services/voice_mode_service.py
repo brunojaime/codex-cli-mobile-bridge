@@ -61,6 +61,7 @@ from backend.app.application.services.voice_delegation_service import (  # noqa:
     normalize,
     offer_answer,
 )
+from backend.app.application.services.role_mail import NO as MAIL_NO, YES as MAIL_YES  # noqa: E402
 from backend.app.novelties.desk import ABOUT_NOTICES, OPEN_BLOCK, OPEN_RULES  # noqa: E402
 
 
@@ -430,6 +431,7 @@ class VoiceModeService:
         delegation=None,
         connectors=None,
         news=None,
+        mails=None,
         bridge_url: str | None = None,
         speech_detector: Callable[[Path], bool | None] | None = None,
     ) -> None:
@@ -447,6 +449,7 @@ class VoiceModeService:
         self._delegation = delegation
         self._connectors = connectors
         self._news = news
+        self._mails = mails
         self._bridge_url = bridge_url or "http://127.0.0.1:8000"
         self._local_replies: dict[str, dict] = {}
         # Últimos turnos hablados: un turno cortado en una pausa se une con lo
@@ -471,6 +474,10 @@ class VoiceModeService:
     @property
     def news(self):
         return self._news
+
+    @property
+    def mails(self):
+        return self._mails
 
     def attach_news(self, desk) -> None:
         self._news = desk
@@ -615,6 +622,14 @@ class VoiceModeService:
             if told.get(role.id) != session_id:
                 parts.append(self._news.rules(self._bridge_url, role.id))
                 told[role.id] = session_id
+        if self._mails is not None:
+            told = state.setdefault("primed_mails", {})
+            if told.get(role.id) != session_id:
+                parts.append(self._mails.rules(self._bridge_url, role.id))
+                told[role.id] = session_id
+            last_mail = self._mails.context(role.id)
+            if last_mail:
+                parts.append(last_mail)
         if carried:
             parts.append(
                 f"Lo que venían hablando antes (resumen de la charla anterior):\n{carried}"
@@ -808,13 +823,13 @@ class VoiceModeService:
             return None
         view = self._view_of_job(job)
         if rich:
-            view.update(voice_chat_history.bubble_view(job))
+            view.update(voice_chat_history.bubble_view(job, appendix=view["appendix"]))
             if view["activities_version"] == known_activities:
                 view["activities"] = None
+        view.pop("appendix")
         return view
 
-    @staticmethod
-    def _view_of_job(job) -> dict:
+    def _view_of_job(self, job) -> dict:
         activities = getattr(job, "activities", None) or []
         raw_commentary = [
             str(activity.get("title") or "")
@@ -834,7 +849,19 @@ class VoiceModeService:
         _, options = extract_options("\n\n".join(blocks))
         commentary = [text for text in map(strip_options, raw_commentary) if text.strip()]
         response = strip_options(job.response) if job.response is not None else None
+        appendix = ""
+        if status == "completed" and self._mails is not None:
+            # El borrador lo escribe el Bridge con los datos que se van a mandar,
+            # y los botones son los suyos aunque el rol proponga otros.
+            mail = self._mails.shown(job.id)
+            if mail is not None:
+                appendix, buttons = mail
+                response = f"{(response or '').rstrip()}\n\n{appendix}".strip()
+                options = buttons or options
+                if commentary:
+                    commentary = [*commentary, appendix]
         return {
+            "appendix": appendix,
             "job_id": job.id,
             "status": status,
             "response": response,
@@ -974,8 +1001,11 @@ class VoiceModeService:
         steer: bool = False,
         client_id: str | None = None,
         attachments: list | None = None,
+        from_owner: bool = False,
     ) -> VoiceTurn:
-        """[own_chat]: Bruno only sees the chat of the role he picked, so his
+        """[from_owner]: it came from Bruno's phone (``owner_device``), the only
+        place where «Sí, envialo» sends a mail.
+        [own_chat]: Bruno only sees the chat of the role he picked, so his
         words never answer an offer that is waiting in another role's chat.
         [steer]: if that role is working, what he says joins the task in
         progress; when it cannot, it is the next turn. [client_id]: the same
@@ -994,6 +1024,7 @@ class VoiceModeService:
                 steer=steer,
                 client_id=client_id,
                 attachments=attachments,
+                from_owner=from_owner,
             ),
         )
 
@@ -1010,6 +1041,7 @@ class VoiceModeService:
         steer: bool,
         client_id: str | None,
         attachments: list | None,
+        from_owner: bool = False,
     ) -> VoiceTurn:
         transcript = (transcript or "").strip()
         if not transcript and not attachments:
@@ -1020,6 +1052,9 @@ class VoiceModeService:
             transcript = f"{previous['transcript'].rstrip()} {transcript}".strip()
             forced_role_id = previous["role_id"]
         elif not attachments:
+            mailed = self._mail_reply(transcript, forced_role_id, from_owner)
+            if mailed is not None:
+                return mailed
             offered = self._offer_reply(
                 transcript,
                 output=output,
@@ -1042,6 +1077,9 @@ class VoiceModeService:
                 transcript, forced_role_id=forced_role_id
             )
             state = self._load_state()
+            if self._mails is not None:
+                # Bruno dijo otra cosa: el borrador que esperaba ya no vale.
+                self._mails.discard(role.id)
             if steer and previous is None and prepared is None:
                 joined = self._steer(
                     state.get("sessions", {}).get(role.id), message, client_id
@@ -1128,6 +1166,112 @@ class VoiceModeService:
         state["last_role"] = role.id
         state["last_at"] = now
         state.setdefault("role_last_at", {})[role.id] = now
+
+    # -- correos: «Sí, envialo» -----------------------------------------------------
+    def prepare_mail(self, role_id: str | None, **fields) -> dict:
+        """El rol deja listo un correo dentro de la respuesta que está dando. No lo puede mandar."""
+        if self._mails is None:
+            raise LookupError("El envío de correos no está activado en esta máquina.")
+        role, session_id = self._role_session_for(role_id)
+        job = self._running_job(session_id)
+        if job is None:
+            raise PermissionError("Bruno no te está pidiendo nada ahora: el correo se prepara mientras le respondés.")
+        said = "\n".join(
+            voice_chat_history.bruno_words(getattr(m, "content", ""))
+            for m in self._message_service.list_messages(session_id)
+            if str(getattr(getattr(m, "role", ""), "value", getattr(m, "role", ""))) == "user"
+        )
+        attached = {
+            path
+            for stored in self._message_service.list_stored_jobs_for_session(session_id)
+            for path in [*(getattr(stored, "image_paths", None) or []), *(getattr(stored, "video_paths", None) or [])]
+        }
+        draft = self._mails.prepare(
+            role_id=role.id, job_id=job.id, said=said, attached=attached,
+            projects=[w.path for w in self._message_service.list_workspaces()], **fields,
+        )
+        return {
+            "borrador": draft.id, "para": draft.to, "cc": draft.cc, "cco": draft.bcc,
+            "no_las_escribio_bruno": draft.unsaid,
+            "sigue": "El Bridge se lo muestra a Bruno con los botones. Todavía no salió nada.",
+        }
+
+    def _mail_reply(self, transcript: str, role_id: str | None, from_owner: bool) -> VoiceTurn | None:
+        """«Sí, envialo» y «No» debajo de un borrador los atiende el Bridge, no el rol."""
+        if self._mails is None:
+            return None
+        said = normalize(transcript).strip(" .!¡")
+        yes = said == normalize(MAIL_YES)
+        if not yes and said != normalize(MAIL_NO):
+            return None
+        role = role_by_id(role_id) or role_by_id(self._load_state().get("last_role")) or role_by_id(DEFAULT_ROLE_ID)
+        draft = self._mails.last(role.id)
+        if draft is None or (not yes and draft.state != "pending"):
+            return None
+        if not yes:
+            self._mails.discard(role.id)
+            return self._mail_turn(role, transcript, "Listo, no lo mando.")
+        job = self._message_service.get_job(draft.job_id)
+        if draft.state != "pending":
+            text = draft.outcome or {
+                "sending": "Ya está saliendo.", "expired": "Ese borrador venció y no se mandó. Pedime que lo prepare de nuevo.",
+            }.get(draft.state, "Ese borrador quedó sin efecto y no se mandó. Pedime que lo prepare de nuevo.")
+        elif not from_owner:
+            text = "No lo mandé: el sí sólo vale si lo tocás en tu teléfono, conectado a la red privada."
+        elif job is None or _job_status(job) != "completed":
+            text = "No lo mandé: el borrador todavía no terminó de mostrarse. Leelo y tocá de nuevo."
+        elif not self._mails.claim(draft):
+            text = draft.outcome or "Ese borrador ya no sirve. Pedime que lo prepare de nuevo."
+        else:
+            turn = self._mail_turn(role, transcript, "Mandándolo…", status="running")
+            threading.Thread(target=self._send_mail, args=(draft, turn.job_id, role.id), name="correo", daemon=True).start()
+            return turn
+        return self._mail_turn(role, transcript, text)
+
+    def _send_mail(self, draft, job_id: str, role_id: str) -> None:
+        try:
+            text = self._mails.send(draft)
+        except Exception:  # noqa: BLE001
+            logger.exception("correo %s", draft.id)
+            text = "No sé si salió: hubo un error. No lo mandé de nuevo; miralo en Enviados."
+        self._local_replies[job_id] = {
+            **self._local_replies.get(job_id, {"job_id": job_id}), "status": "completed", "response": text, "spoken_text": text,
+        }
+        with self._lock:
+            state = self._load_state()
+            for turn in (state.get("history_local") or {}).get(role_id, []):
+                if turn["job_id"] == job_id:
+                    turn["reply"] = text
+            self._save_state(state)
+
+    def _mail_turn(self, role: VoiceRole, transcript: str, text: str, *, status: str = "completed") -> VoiceTurn:
+        with self._lock:
+            state = self._load_state()
+            session_id, _ = self._ensure_session(role, state)
+            self._touch(state, role)
+            turn = self._local_turn(role, "selected", transcript, session_id, text, action="mail")
+            if status != "completed":
+                self._local_replies[turn.job_id].update(status=status, spoken_text="", latest_activity=text)
+            voice_chat_history.remember_local_turn(
+                state, role.id, job_id=turn.job_id, said=transcript, reply=text, at=self._now().isoformat(),
+            )
+            self._save_state(state)
+        return turn
+
+    # -- gastos: «Nienfos» o «mío» ----------------------------------------------------
+    def expense_answer(self, role_id: str | None, target: str, whose: str) -> str:
+        """Lo que decide Bruno sobre un gasto se guarda sólo si acaba de decirlo él."""
+        connector = self._connectors.connector("gastos") if self._connectors is not None else None
+        if connector is None:
+            raise LookupError("Los gastos no están conectados en esta máquina.")
+        _, session_id = self._role_session_for(role_id)
+        said = normalize(self._last_bruno_words(session_id)) if session_id else ""
+        wanted = r"\bnienfos\b" if normalize(whose).strip() == "nienfos" else r"\b(mio|mios|mia|mias|personal|personales)\b"
+        if not re.search(wanted, said):
+            raise PermissionError("Bruno no dijo eso de ese gasto: preguntáselo primero.")
+        answer = connector.answer(target, whose)
+        self._connectors.forget("gastos")
+        return answer
 
     # -- semiautomático: «¿querés que la veamos?» ---------------------------------
     def _offer_reply(
