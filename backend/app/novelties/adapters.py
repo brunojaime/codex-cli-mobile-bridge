@@ -48,6 +48,21 @@ def _days(now: datetime, memo: dict, low: int, high: int) -> str:
     return str(min(high, max(low, (now - last).days + 2)))
 
 
+EXPIRES_SOON, EXPIRES_NOW = timedelta(days=14), timedelta(days=3)
+
+
+def expiring(id: str, poll: Poll, expires_at: str | None, now: datetime) -> Poll:
+    """Un acceso que está por vencer se avisa antes: dos semanas antes y otra vez a los tres días."""
+    ends = parse_at(expires_at)
+    if ends and timedelta(0) < ends - now <= EXPIRES_SOON:
+        close = ends - now <= EXPIRES_NOW
+        title = f"El acceso para leer {id} vence {_day(ends)}"
+        poll.open.append(Open("acceso", title, "ingeniera", due=ends.isoformat()))
+        poll.items.append(Item(f"acceso:{ends.date()}:{'cerca' if close else 'pronto'}", title, "ingeniera", level=URGENT if close else NORMAL,
+                               topic=f"fuente:{id}", timed=True, about="acceso", detail="Hay que renovarlo antes de esa fecha o esa fuente deja de leerse."))
+    return poll
+
+
 class Adapter:
     id = ""
     every = 10 * MIN
@@ -61,7 +76,7 @@ class Adapter:
         poll = self.items(reading.data, now, memo)
         # Una lista cortada o a medias no es «sin novedades».
         poll.partial += [w for w in reading.warnings if _HALF.search(plain(w))]
-        return poll
+        return expiring(self.id, poll, reading.expires_at, now)
 
     def items(self, data: dict[str, Any], now: datetime, memo: dict) -> Poll:
         raise NotImplementedError
@@ -166,8 +181,8 @@ class Mail(Adapter):
         if _BULK.search(user):
             return Item(title=f"Mail automático: {clean(m.get('asunto'), 80)}", role="encargado", level=LOG, **base)
         raw = f"Asunto: {m.get('asunto') or ''}\n{m.get('resumen') or ''}"
-        return Item(title=f"{who} mandó un mail: {clean(m.get('asunto'), 80)}", role="vendedora", raw=raw,
-                    proposal=meeting_proposal(raw, who, parse_at(m.get("hora"))), **base)
+        return Item(title=f"{who} mandó un mail: {clean(m.get('asunto'), 80)}", role="vendedora", raw=raw, person=who,
+                    origin=f"mail de {who}", proposal=meeting_proposal(raw, who, parse_at(m.get("hora"))), **base)
 
 
 def meeting_proposal(text: str, who: str, at: datetime | None) -> dict | None:
@@ -181,6 +196,8 @@ def meeting_proposal(text: str, who: str, at: datetime | None) -> dict | None:
 class Calendar(Adapter):
     id, every, role = "calendario", 5 * MIN, "vendedora"
     SOON = timedelta(minutes=30)
+    PREPARE = timedelta(hours=3)
+    AFTER = (timedelta(minutes=10), timedelta(hours=3))
     DAYS = 14
 
     def query(self, now, memo):
@@ -226,9 +243,20 @@ class Calendar(Adapter):
                     if left <= timedelta(hours=24):
                         poll.items.append(Item(f"{key}:sin:{e['desde']}", f"{who} todavía no {verb} la invitación a {title}, {when}",
                                                self.role, topic="calendario:sin-responder", timed=True, about=f"{key}:sin"))
+            # Una reunión es con alguien: tiene invitados o enlace. Un bloque propio en la agenda no se prepara.
+            people = [title, *(clean(g["name"], 40) for g in e["invitados"] if g.get("name"))]
+            meeting = not e["dia_completo"] and bool(e["invitados"] or e.get("enlace"))
             if not e["dia_completo"] and timedelta(0) < left <= self.SOON:
                 poll.items.append(Item(f"{key}:pronto:{e['desde']}", f"{title} empieza a las {_clock(start)}", self.role,
-                                       level=URGENT, topic="calendario:por-empezar", timed=True))
+                                       level=URGENT, topic="calendario:por-empezar", timed=True, people=people if meeting else []))
+            elif meeting and self.SOON < left <= self.PREPARE:
+                # La bandeja le suma en qué quedaron; si no hay nada anotado, queda sólo en el registro.
+                poll.items.append(Item(f"{key}:antes:{e['desde']}", f"Para {title}, {when}", self.role, topic="calendario:preparacion",
+                                       timed=True, people=people))
+            end = parse_at(e.get("hasta")) if meeting else None
+            if end and self.AFTER[0] <= now - end <= self.AFTER[1]:
+                poll.items.append(Item(f"{key}:despues:{e['desde']}", f"Terminó {title}", self.role, topic="calendario:despues", timed=True,
+                                       people=people, origin=f"reunión {title} del {start.astimezone(ART):%d/%m}"))
         for key, old in (memo.get("events") or {}).items():
             start = parse_at(old["d"])
             # Un evento que ya pasó sale solo de la lista; uno futuro que falta, lo borraron.
@@ -500,13 +528,20 @@ class WhatsApp(Adapter):
                 continue
             person = c["atiende"] != "el asistente"
             poll.items.append(Item(f"{c['id']}|{c['ultimo_mensaje']}", f"{who}{' (contacto nuevo)' if new else ''} escribió al WhatsApp de Nienfos", self.role, at=c["ultimo_mensaje"],
-                                   thread=c["id"], raw=f"{who}: {c['texto']}", topic="whatsapp:chats",
+                                   thread=c["id"], raw=f"{who}: {c['texto']}", topic="whatsapp:chats", person=who, origin=f"WhatsApp de {who}",
                                    proposal=meeting_proposal(c["texto"] or "", who, parse_at(c["ultimo_mensaje"])),
                                    level=NORMAL if new or person or talks_about_meeting(c["texto"] or "") else LOG))
             if person and _ago(c["ultimo_mensaje"], now) >= self.WAIT:
                 poll.open.append(Open(c["id"], f"{who} espera respuesta por WhatsApp desde {_day(parse_at(c['ultimo_mensaje']))}", self.role))
                 poll.items.append(Item(f"{c['id']}|{c['ultimo_mensaje']}|sin", f"{who} sigue sin respuesta por WhatsApp", self.role, topic="whatsapp:sin-responder", about=c["id"]))
         return poll
+
+
+_PROMISE = re.compile(
+    r"\b(?:te|les|le|se) (?:lo |la |los |las )?(?:mando|paso|envio|confirmo|aviso|llamo|escribo|cuento|digo|muestro|comparto|tengo|preparo|armo)\b|"
+    r"\b(?:voy|vamos) a (?:mandar|pasar|enviar|revisar|ver|armar|preparar|subir|arreglar|hacer|llamar|cotizar|presupuestar|terminar|dejar)\w*|"
+    r"\b(?:quedo|quedamos) en\b|\bme comprometo\b|\blo (?:reviso|veo|arreglo|termino|subo|resuelvo|dejo listo)\b|"
+    r"\b(?:manana|el lunes|el martes|el miercoles|el jueves|el viernes|esta semana|la semana que viene) (?:te|les|lo|la|queda|esta|va)\b")
 
 
 def _bruno(m: dict) -> bool:
@@ -532,7 +567,9 @@ class Groups(Adapter):
             what = "" if text and m["tipo"] == "texto" else f" (mandó {'un audio' if m['tipo'] == 'audio' else 'una ' + m['tipo'] if m['tipo'] == 'foto' else 'un ' + str(m['tipo'])})"
             poll.items.append(Item(
                 m["id"], f"{who} escribió en el grupo {group}{what}", self.role, level=LOG if mine else NORMAL, at=m["hora"],
-                thread=str(m["grupo_id"]), topic=f"grupos:{plain(group)}", raw="" if mine or not text else f"{who} en {group}: {text}",
+                thread=str(m["grupo_id"]), topic=f"grupos:{plain(group)}", person=group, origin=f"grupo {group}",
+                # Lo de Bruno no se resume, salvo cuando promete algo: eso hay que seguirlo.
+                raw="" if not text or (mine and not _PROMISE.search(plain(text))) else f"{who}{' (de Nienfos)' if m['equipo'] else ''} en {group}: {text}",
                 proposal=self._meeting(m, group, who, text)))
         for m in last.values():
             if m["equipo"] or _ago(m["hora"], now) < self.WAIT:
@@ -567,6 +604,25 @@ class Meetings(Adapter):
             poll.items.append(Item(d["id"], "Una grabación de reunión quedó sin procesar" if stuck else
                                    f"Se procesó una grabación de {clean(d['proyecto'] or 'una reunión', 40)}", self.role,
                                    state=d["estado"], level=NORMAL if stuck else LOG, topic="reuniones:grabaciones"))
+        return poll
+
+
+class MeetingNotes(Adapter):
+    """De cada reunión grabada salen los compromisos: lo acordado y los próximos pasos, con sus participantes."""
+
+    id, every, role = "relevamientos", 15 * MIN, "vendedora"
+
+    def query(self, now, memo):
+        return {"dias": _days(now, memo, 3, 60), "limite": "10"}
+
+    def items(self, data, now, memo):
+        poll = Poll()
+        for r in data["reuniones"]:
+            title = clean(re.sub(r"^resumen\s*[—:-]+\s*", "", r.get("titulo") or "", flags=re.I) or f"Reunión de {r['proyecto']}", 70)
+            text = "\n\n".join(f"{name}:\n{r[key]}" for key, name in (("participantes", "Participantes"), ("acuerdos", "Acuerdos"),
+                                                                    ("proximos", "Próximos pasos")) if r.get(key))
+            poll.items.append(Item(r["id"], f"Resumen listo: {title}", self.role, level=LOG, at=r.get("hora"), topic="reuniones:resumenes",
+                                   raw=text, long=True, person=str(r["proyecto"] or ""), origin=title))
         return poll
 
 
@@ -714,7 +770,7 @@ class Banks(Adapter):
 
 ADAPTERS: tuple[type[Adapter], ...] = (
     Bridge, Mail, Calendar, Gestion, MercadoPago, Whop, PayPal, Apps, GitHub, Cloudflare, Services, ClaudeUsage, Drive, Stores, Meta,
-    WhatsApp, Groups, Meetings, Domains, ElevenLabs, Expo, SearchConsole, GoogleCloud, ZeptoMail, Expenses, Anthropic, MercadoLibre, Facebook, Web, Banks)
+    WhatsApp, Groups, Meetings, MeetingNotes, Domains, ElevenLabs, Expo, SearchConsole, GoogleCloud, ZeptoMail, Expenses, Anthropic, MercadoLibre, Facebook, Web, Banks)
 
 # Conectores que no pueden traer novedades, con el motivo.
 NO_NEWS: dict[str, str] = {}

@@ -203,6 +203,14 @@ def case_reuniones():
     return f, lambda: f.data["entregas"].append({"id": "r1", "proyecto": None, "estado": "unmatched_project", "error": False}), "Una grabación de reunión quedó sin procesar", "normal"
 
 
+def case_relevamientos():
+    run = lambda *_: (0, json.dumps({"rows": f.rows, "total": len(f.rows)}))  # noqa: E731
+    f = extra.MeetingNotesConnector({}, run=lambda *a: run(*a))
+    f.rows = []
+    return f, lambda: f.rows.append({"id": "polo/20261222-1", "proyecto": "polo", "titulo": "Resumen — Reunión Polo × Nienfos", "hora": at(minutes=-5),
+                                     "secciones": {"acuerdos": "- Nienfos manda el presupuesto el viernes."}}), "Resumen listo: Reunión Polo × Nienfos", "registro"
+
+
 def case_dominios():
     event = {"eventAction": "expiration", "eventDate": at(days=90)}
     f = web(extra.DomainsConnector, {"nienfos.com": {"events": [event]}}, lista=["nienfos.com"])
@@ -387,7 +395,7 @@ def test_calendar_reminds_moves_and_cancels(tmp_path):
     d = detector(tmp_path, f, clock, sent)
     d.poll("calendario")
     titles = lambda: [i["title"] for s in sent for i in s["items"]]  # noqa: E731
-    assert titles() == ["Luz todavía no respondió la invitación a Demo, el martes 22/12 a las 16:30"]
+    assert titles() == ["Luz todavía no respondió la invitación a Demo, el martes 22/12 a las 16:30", "Para Demo, el martes 22/12 a las 16:30"]
     assert [o["title"] for o in sent[-1]["open"]] == ["Demo, el martes 22/12 a las 16:30", "Luz no respondió la invitación a Demo"]
     clock[0] += timedelta(minutes=65)
     d.poll("calendario")

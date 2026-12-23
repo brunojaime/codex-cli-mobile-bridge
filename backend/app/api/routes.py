@@ -177,6 +177,10 @@ from backend.app.api.schemas import (
     VoiceDropReport,
     NoveltyAnswerRequest,
     NoveltyTopicRequest,
+    CommitmentRequest,
+    MemoryPersonRequest,
+    MemoryPreferenceRequest,
+    OpportunityDecisionRequest,
     VoiceDelegationMessageRequest,
     VoiceDelegationReplyResponse,
     VoiceDelegationRequest,
@@ -8868,6 +8872,177 @@ async def answer_novelty(
         raise HTTPException(status_code=503, detail=exc.reason) from exc
     except (PermissionError, ValueError) as exc:
         raise _execution_errors(exc) from exc
+
+
+def _commitment_view(c: dict) -> dict:
+    return {"id": c["id"], "quien": c["who"], "a_quien": c["to_whom"], "que": c["what"], "cuando": c["due"], "tipo": c["kind"],
+            "nuestro": c["mine"], "estado": c["state"], "de_donde": c["origin"], "fuente": c["source"], "paso": c["step"],
+            "evidencia": c["evidence"], "anotado": c["created"]}
+
+
+def _memory_call(run):
+    try:
+        return run()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Eso ya no está en la memoria.") from exc
+    except (PermissionError, ValueError) as exc:
+        raise _execution_errors(exc) from exc
+
+
+@router.get("/voice/memory")
+async def get_memory(sobre: str | None = Query(None, max_length=80), container: AppContainer = Depends(get_container)) -> dict:
+    """Commitments, people and preferences about someone (or every open commitment)."""
+    memory = _news_desk(container).memory
+
+    def run() -> dict:
+        closed = [c for c in memory.commitments(state="cumplido", about=sobre, days=14)][:10]
+        return {"nota": EXTERNAL_NOTE, "compromisos": [_commitment_view(c) for c in memory.commitments(about=sobre)],
+                "cumplidos_hace_poco": [_commitment_view(c) for c in closed],
+                "personas": [{"nombre": p["name"], "ultimo_contacto": p["last_at"], "por": p["channel"], "en_que_quedaron": p["line"],
+                              "nota": p["note"]} for p in memory.people(sobre, 12 if sobre else 30)],
+                "preferencias": [{"id": p["id"], "tema": p["topic"], "veredicto": p["verdict"], "motivo": p["reason"]}
+                                 for p in memory.preferences(sobre)[:30]]}
+    return await run_in_threadpool(run)
+
+
+@router.get("/voice/commitments")
+async def list_commitments(container: AppContainer = Depends(get_container)) -> dict:
+    return {"compromisos": await run_in_threadpool(_news_desk(container).memory.commitments)}
+
+
+@router.post("/voice/commitments", status_code=201)
+async def add_commitment(payload: CommitmentRequest, container: AppContainer = Depends(get_container)) -> dict:
+    """A role writes down what Bruno said in the talk. Duplicates and deleted ones are not saved again."""
+    desk = _news_desk(container)
+    if not payload.quien or not payload.que:
+        raise HTTPException(status_code=422, detail="Falta quién o qué.")
+
+    def run() -> dict:
+        saved = desk.memory.commit(who=payload.quien, to=payload.a_quien or "", what=payload.que, due=payload.cuando, kind=payload.tipo,
+                                   source="equipo", origin="charla con el equipo", step=payload.paso or "",
+                                   role=payload.role if payload.role in VOICE_DELEGATION_ROLES else "encargado")
+        return {"guardado": saved is not None, "compromiso": _commitment_view(saved) if saved else None}
+    return await run_in_threadpool(_memory_call, run)
+
+
+@router.put("/voice/commitments/{commitment_id}")
+async def correct_commitment(commitment_id: str, payload: CommitmentRequest, container: AppContainer = Depends(get_container)) -> dict:
+    desk = _news_desk(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(payload.role)
+        changes = {k: v for k, v in (("who", payload.quien), ("to_whom", payload.a_quien), ("what", payload.que), ("step", payload.paso)) if v}
+        if "cuando" in payload.model_fields_set:
+            changes["due"] = payload.cuando
+        return _commitment_view(desk.memory.correct(commitment_id, **changes))
+    return await run_in_threadpool(_memory_call, run)
+
+
+@router.post("/voice/commitments/{commitment_id}/{action}")
+async def close_commitment(commitment_id: str, action: Literal["cumplir", "reabrir"], payload: CommitmentRequest,
+                           container: AppContainer = Depends(get_container)) -> dict:
+    desk = _news_desk(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(payload.role)
+        done = desk.memory.fulfil(commitment_id, payload.evidencia or "Lo dijo Bruno") if action == "cumplir" else desk.memory.reopen(commitment_id)
+        desk.remind()
+        return _commitment_view(done)
+    return await run_in_threadpool(_memory_call, run)
+
+
+@router.delete("/voice/commitments/{commitment_id}")
+async def delete_commitment(commitment_id: str, role: str | None = None, container: AppContainer = Depends(get_container)) -> dict:
+    desk = _news_desk(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(role)
+        desk.memory.forget_commitment(commitment_id)
+        desk.remind()
+        return {"ok": True}
+    return await run_in_threadpool(_memory_call, run)
+
+
+@router.put("/voice/memory/personas")
+async def note_person(payload: MemoryPersonRequest, container: AppContainer = Depends(get_container)) -> dict:
+    desk = _news_desk(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(payload.role)
+        saved = desk.memory.note(payload.nombre, payload.nota or "")
+        return {"nombre": saved["name"], "nota": saved["note"]}
+    return await run_in_threadpool(_memory_call, run)
+
+
+@router.delete("/voice/memory/personas")
+async def forget_person(nombre: str = Query(min_length=2, max_length=60), role: str | None = None,
+                        container: AppContainer = Depends(get_container)) -> dict:
+    desk = _news_desk(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(role)
+        return {"borradas": desk.memory.forget_person(nombre)}
+    return await run_in_threadpool(_memory_call, run)
+
+
+@router.post("/voice/memory/preferencias", status_code=201)
+async def save_preference(payload: MemoryPreferenceRequest, container: AppContainer = Depends(get_container)) -> dict:
+    desk = _news_desk(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(payload.role)
+        return desk.memory.prefer(payload.tema, payload.veredicto, payload.motivo)
+    return await run_in_threadpool(_memory_call, run)
+
+
+@router.delete("/voice/memory/preferencias/{preference_id}")
+async def forget_preference(preference_id: str, role: str | None = None, container: AppContainer = Depends(get_container)) -> dict:
+    desk = _news_desk(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(role)
+        return {"borradas": desk.memory.forget_preference(preference_id)}
+    return await run_in_threadpool(_memory_call, run)
+
+
+def _opportunity_view(o: dict) -> dict:
+    return {"id": o["id"], "titulo": o["title"], "tipo": o["kind"], "por_que": o["why"], "evidencia": o["evidence"], "esfuerzo": o["effort"],
+            "primer_paso": o["step"], "rol": o["role"], "estado": o["state"], "motivo": o["reason"], "propuesta": o["created"]}
+
+
+@router.get("/voice/opportunities")
+async def list_opportunities(estado: str | None = Query(None, max_length=20), container: AppContainer = Depends(get_container)) -> dict:
+    """The visible queue of what the scout proposed, with evidence, and what Bruno answered."""
+    desk = _news_desk(container)
+    return {"nota": EXTERNAL_NOTE, "motor": await run_in_threadpool(desk.scout_status),
+            "oportunidades": [_opportunity_view(o) for o in await run_in_threadpool(desk.memory.opportunities, estado)]}
+
+
+@router.post("/voice/opportunities")
+async def receive_opportunities(payload: dict, request: Request, container: AppContainer = Depends(get_container)) -> dict:
+    """Delivered by the scout of this same machine."""
+    _only_this_machine(request)
+    try:
+        return await run_in_threadpool(_news_desk(container).propose, payload)
+    except (BadNews, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Formato de oportunidades inválido.") from exc
+
+
+@router.get("/voice/opportunities/senales")
+async def opportunity_signals(request: Request, container: AppContainer = Depends(get_container)) -> dict:
+    _only_this_machine(request)
+    return await run_in_threadpool(_news_desk(container).signals)
+
+
+@router.post("/voice/opportunities/{opportunity_id}")
+async def decide_opportunity(opportunity_id: str, payload: OpportunityDecisionRequest,
+                             container: AppContainer = Depends(get_container)) -> dict:
+    desk = _news_desk(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(payload.role)
+        return _opportunity_view(desk.memory.decide(opportunity_id, payload.estado, payload.motivo))
+    return await run_in_threadpool(_memory_call, run)
 
 
 @router.get("/voice/notices/next")
