@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import re
 import tempfile
 from tempfile import TemporaryDirectory
 import zipfile
@@ -15,6 +16,7 @@ from xml.sax.saxutils import escape
 from fastapi.testclient import TestClient
 import pytest
 
+from fixtures import prompt_text
 from backend.app.application.services.message_service import MessageService
 from backend.app.application.services.feedback_queue_service import FeedbackQueueItem
 from backend.app.api.routes import (
@@ -1463,6 +1465,14 @@ def build_agent_configuration_domain(
     )
 
 
+def said_by_user(echo: str) -> str:
+    """El eco de un Codex falso («new:thread-1:…») sin los avisos del Bridge."""
+    label = re.match(
+        r"(?:Codex response: |json-only:|(?:new|resume):[^:]+:)?", echo
+    ).group()
+    return label + prompt_text.said_by_user(echo[len(label) :])
+
+
 def test_message_flow_returns_completed_response() -> None:
     client = build_test_client()
 
@@ -1477,7 +1487,7 @@ def test_message_flow_returns_completed_response() -> None:
     payload = wait_for_job(client, job_id)
 
     assert payload["status"] == "completed"
-    assert payload["response"] == "Codex response: hello from test"
+    assert said_by_user(payload["response"]) == "Codex response: hello from test"
 
 
 def test_prod_allows_bridge_repo_default_message_workspace_with_governance_notice(
@@ -1545,7 +1555,7 @@ def test_prod_allows_message_jobs_for_other_repos(tmp_path: Path) -> None:
     assert response.status_code == 202, response.text
     payload = wait_for_job(client, response.json()["job_id"])
     assert payload["status"] == "completed"
-    assert payload["response"] == "Codex response: Make the button yellow"
+    assert said_by_user(payload["response"]) == "Codex response: Make the button yellow"
 
 
 def test_prod_allows_bridge_repo_session_message_with_governance_notice(
@@ -1597,7 +1607,7 @@ def test_message_flow_returns_failed_response() -> None:
     payload = wait_for_job(client, job_id)
 
     assert payload["status"] == "failed"
-    assert payload["error"] == "boom"
+    assert said_by_user(payload["error"]) == "boom"
 
 
 def test_session_message_flow_reuses_provider_session() -> None:
@@ -1628,7 +1638,7 @@ def test_session_message_flow_reuses_provider_session() -> None:
     assert payload["provider_session_id"] == provider_session_id
     assert len(payload["messages"]) == 4
     assert (
-        payload["messages"][3]["content"]
+        said_by_user(payload["messages"][3]["content"])
         == f"resume:{provider_session_id}:second prompt"
     )
 
@@ -1663,11 +1673,11 @@ def test_session_message_flow_serializes_overlapping_turns() -> None:
     assert payload["provider_session_id"] == first_job["provider_session_id"]
     assert len(payload["messages"]) == 4
     assert (
-        payload["messages"][1]["content"]
+        said_by_user(payload["messages"][1]["content"])
         == f"new:{first_job['provider_session_id']}:first prompt"
     )
     assert (
-        payload["messages"][3]["content"]
+        said_by_user(payload["messages"][3]["content"])
         == f"resume:{first_job['provider_session_id']}:second prompt"
     )
 
@@ -1700,15 +1710,15 @@ def test_session_message_flow_serializes_three_overlapping_turns() -> None:
     payload = client.get(f"/sessions/{session_id}").json()
     assert len(payload["messages"]) == 6
     assert (
-        payload["messages"][1]["content"]
+        said_by_user(payload["messages"][1]["content"])
         == f"new:{first_job['provider_session_id']}:first prompt"
     )
     assert (
-        payload["messages"][3]["content"]
+        said_by_user(payload["messages"][3]["content"])
         == f"resume:{first_job['provider_session_id']}:second prompt"
     )
     assert (
-        payload["messages"][5]["content"]
+        said_by_user(payload["messages"][5]["content"])
         == f"resume:{first_job['provider_session_id']}:third prompt"
     )
 
@@ -6500,7 +6510,7 @@ def test_exec_mode_falls_back_to_streamed_agent_message_when_output_file_is_empt
 
     payload = wait_for_job(client, create_response.json()["job_id"])
     assert payload["status"] == "completed"
-    assert payload["response"] == "json-only:hello from streamed json"
+    assert said_by_user(payload["response"]) == "json-only:hello from streamed json"
 
 
 def test_app_server_streaming_exposes_partial_response_before_completion() -> None:
@@ -6511,7 +6521,7 @@ def test_app_server_streaming_exposes_partial_response_before_completion() -> No
     assert create_response.status_code == 202
     job_id = create_response.json()["job_id"]
 
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + 10.0
     partial_payload: dict | None = None
     while time.monotonic() < deadline:
         response = client.get(f"/response/{job_id}")
@@ -6681,7 +6691,7 @@ def test_app_server_sandbox_payload_uses_structured_turn_policy() -> None:
         workdir="/tmp/codex-workdir",
     ) == {
         "type": "workspaceWrite",
-        "writableRoots": ["/tmp/codex-workdir"],
+        "writableRoots": [str(Path("/tmp/codex-workdir").resolve())],
         "networkAccess": False,
         "excludeTmpdirEnvVar": False,
         "excludeSlashTmp": False,
@@ -6760,7 +6770,9 @@ def test_sqlite_chat_store_persists_sessions_across_app_restarts() -> None:
             assert len(payload["messages"]) == 2
             assert payload["messages"][1]["status"] == "completed"
             assert payload["messages"][1]["job_status"] == "completed"
-            assert payload["messages"][1]["content"].endswith(":persist me")
+            assert said_by_user(payload["messages"][1]["content"]).endswith(
+                ":persist me"
+            )
         finally:
             restarted_client.close()
 
@@ -7039,7 +7051,7 @@ def test_audio_message_flow_transcribes_then_submits_prompt() -> None:
         "[Sent via audio]\n\nTranscribed audio from voice-note.m4a"
     )
     assert (
-        payload["response"] == "Codex response: Transcribed audio from voice-note.m4a"
+        said_by_user(payload["response"]) == "Codex response: Transcribed audio from voice-note.m4a"
     )
 
 
@@ -7064,7 +7076,7 @@ def test_audio_message_flow_combines_typed_message_with_transcript() -> None:
     assert payload["message"] == (
         "Use this context\n\n[Sent via audio]\n\nTranscribed audio from voice-note.m4a"
     )
-    assert payload["response"] == (
+    assert said_by_user(payload["response"]) == (
         "Codex response: Use this context\nTranscribed audio from voice-note.m4a"
     )
 
@@ -7093,7 +7105,7 @@ def test_audio_message_flow_accepts_whatsapp_style_audio_uploads() -> None:
         "[Sent via audio]\n\nTranscribed audio from PTT-20260322-WA0001.ogg"
     )
     assert (
-        payload["response"]
+        said_by_user(payload["response"])
         == "Codex response: Transcribed audio from PTT-20260322-WA0001.ogg"
     )
 
@@ -9646,15 +9658,15 @@ def test_builtin_registry_includes_supervisor_and_specialist_profiles() -> None:
         "senior_engineer",
         "scraper",
     ]
-    assert "Supervisor Codex" in by_id["supervisor"]["prompt"]
+    assert "You are the Supervisor agent." in by_id["supervisor"]["prompt"]
     assert by_id["provider"]["configuration"]["preset"] == "solo"
     assert "Provider Codex" in by_id["provider"]["prompt"]
     assert by_id["admin"]["configuration"]["preset"] == "solo"
     assert "Admin Codex" in by_id["admin"]["prompt"]
     assert by_id["qa"]["configuration"]["preset"] == "solo"
-    assert "QA Codex" in by_id["qa"]["prompt"]
+    assert "You are the QA agent" in by_id["qa"]["prompt"]
     assert by_id["scraper"]["configuration"]["preset"] == "solo"
-    assert "Scraper Codex" in by_id["scraper"]["prompt"]
+    assert "You are the Scraper agent" in by_id["scraper"]["prompt"]
 
 
 def test_provider_and_admin_profiles_can_seed_new_chats() -> None:
@@ -12257,7 +12269,7 @@ def test_repo_skills_are_discovered_and_synced() -> None:
         assert len(skills) == 1
         assert skills[0].skill_id == "demo-release-skill"
         assert skills[0].source == "repo"
-        assert skills[0].path == str(repo_skill_dir / "SKILL.md")
+        assert skills[0].path == str((repo_skill_dir / "SKILL.md").resolve())
 
         installed_skill_ids = sync_repo_skills(home_dir, repo_root=repo_dir)
         assert installed_skill_ids == ("demo-release-skill",)

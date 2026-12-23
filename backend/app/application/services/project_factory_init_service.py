@@ -47,6 +47,7 @@ from backend.app.application.services.project_factory_reference_asset_service im
     ProjectFactoryReferenceAsset,
     ProjectFactoryReferenceAssetService,
 )
+from backend.app.application.services.script_environment import script_environment
 from backend.app.application.services.web_preview_deploy_service import (
     WebPreviewDeployInput,
     WebPreviewDeployService,
@@ -155,7 +156,7 @@ class SubprocessProjectFactoryInitCommandRunner:
             completed = subprocess.run(
                 list(argv),
                 cwd=str(cwd) if cwd is not None else None,
-                env={**os.environ, **env} if env else None,
+                env=script_environment(env),
                 check=False,
                 capture_output=True,
                 text=True,

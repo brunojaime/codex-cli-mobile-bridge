@@ -6,9 +6,19 @@ la base real de ese Bridge y le aplican migraciones.
 """
 import os
 
+from backend.app.application.services.script_environment import script_environment
 from backend.app.infrastructure.config.settings import Settings
 
 _FIELDS = {name.upper() for name in Settings.model_fields}
 for _name in list(os.environ):
     if _name.upper() in _FIELDS:
         os.environ.pop(_name, None)
+
+# Tampoco leen el ``.env`` del checkout: en el Bridge de producción trae
+# AI_PROVIDER=claude, y entonces las pruebas que usan el Codex falso mandaban
+# su mensaje a Claude real (abría un chat de verdad con «legacy delta format»).
+Settings.model_config["env_file"] = None
+
+# Los scripts generados se prueban con el mismo ``python3`` que les da el Bridge:
+# el del sistema puede no traer PyYAML (macOS no lo trae).
+os.environ["PATH"] = script_environment()["PATH"]

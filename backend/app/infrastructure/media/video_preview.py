@@ -163,9 +163,9 @@ def decode(source: Path, directory: Path, count: int) -> dict:
 
 
 if __name__ == "__main__":
-    import resource
+    from process_limits import limit_process
 
-    resource.setrlimit(resource.RLIMIT_CPU, (25, 25))
-    resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024**2, 1536 * 1024**2))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024**2, 16 * 1024**2))
+    limit_process(
+        cpu_seconds=25, file_bytes=16 * 1024**2, memory_bytes=1536 * 1024**2
+    )
     print(json.dumps(decode(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]))))

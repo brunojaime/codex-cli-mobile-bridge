@@ -27,6 +27,15 @@ from backend.app.infrastructure.persistence.in_memory_chat_repository import (
 )
 
 
+@pytest.fixture(autouse=True)
+def android_sdk(tmp_path_factory, monkeypatch):
+    # Las herramientas son falsas, y el SDK también: no depende del equipo.
+    sdk = tmp_path_factory.mktemp("android-sdk")
+    for name in ("platforms", "platform-tools", "build-tools", "cmdline-tools"):
+        (sdk / name).mkdir()
+    monkeypatch.setenv("ANDROID_HOME", str(sdk))
+
+
 def _service(tmp_path: Path) -> ProjectScaffoldService:
     projects = tmp_path / "projects"
     projects.mkdir()
@@ -783,7 +792,14 @@ def test_full_expo_sveltekit_fastapi_e2e_with_remote_fakes(
     assert Path(job.workspace_path, ".codex/factory/scaffold-context.md").is_file()
 
 
-def test_cloudflare_provision_is_project_scoped_and_idempotent(tmp_path: Path) -> None:
+def test_cloudflare_provision_is_project_scoped_and_idempotent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        provider_module.shutil, "which", lambda name: f"/fake-tools/{name}"
+    )
+    monkeypatch.setattr(provider_module, "_tool_version", lambda _: "99.0.0")
     projects = tmp_path / "projects"
     projects.mkdir()
     runner = _ArtifactRunner()
@@ -826,7 +842,12 @@ def test_cloudflare_provision_is_project_scoped_and_idempotent(tmp_path: Path) -
 
 def test_protected_scaffold_never_falls_back_to_public_cloudflare_deploy(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        provider_module.shutil, "which", lambda name: f"/fake-tools/{name}"
+    )
+    monkeypatch.setattr(provider_module, "_tool_version", lambda _: "99.0.0")
     projects = tmp_path / "projects"
     projects.mkdir()
     runner = _ArtifactRunner()
