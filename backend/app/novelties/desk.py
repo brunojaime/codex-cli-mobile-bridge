@@ -90,8 +90,6 @@ ABOUT_MEMORY = {
                            r"se lo debo|es de\b"),
     "recordar": re.compile(r"acord|record|anot|guard|tene en cuenta|sabe que|olvid|borr"),
     "preferir": re.compile(r"descart|sirv|no me|interes|gust|no quiero|deja de|no insist|olvid|borr"),
-    "presupuesto": re.compile(r"segui|sigan|reanud|retom|arranc|encend|activ|sumal|sumar|sumemos|agreg|encol|cola|primero|priori|sac[ao]|"
-                              r"reintent|automatic|presupuesto|cupo"),
     "aceptar": re.compile(r"acept|constru|hace(?:la|lo|me|lo)\b|hagamos|adelante con|me (?:sirve|gusta|interesa)|sumal|anotal|encol"),
     "descartar": re.compile(r"descart|no (?:me )?(?:sirve|interesa|gusta|va\b|quiero)|olvid|borr|\bsac[ao]"),
 }
@@ -137,6 +135,24 @@ def _call(base: str, path: str, token: str, body: dict) -> tuple[int, dict]:
             return exc.code, {}
     except (OSError, ValueError):
         return 0, {}
+
+# Gastar cupo pide una orden: el verbo de esa acción y de qué se habla. Una pregunta, un «no» o un «pausá» no alcanzan.
+_WORK = r"automatic|cola|cupo|presupuesto|regulador"
+ABOUT_BUDGET = {
+    "seguir": (r"segu[ie]|sigan|reanud[ae]|retom[ae]|arranc[ae]|encend|prende|activ[ae]|despaus", _WORK),
+    "cola": (r"sum[ae](?:l[oa]s?|le)?\b|agreg[ae]|encol[ae]|anot[ae]|pon(?:e|elo|ela|gan)\b|met[ea](?:l[oa])?\b", _WORK),
+    "primero": (r"primer|priori|adelant[ae]", ""),
+    "sacar": (r"\bsac[ae]|quit[ae]|borr[ae]|elimin[ae]|descart[ae]", ""),
+    "reintentar": (r"reintent|prob[ae]|volve|retom[ae]|de nuevo|otra vez", ""),
+}
+
+
+def asks_for(action: str, said: str) -> bool:
+    verb, topic = ABOUT_BUDGET[action]
+    text = plain(said)
+    return ("?" not in said and not re.search(r"\b(?:no|nada|ni|todavia|paus\w+|fren\w+|par[ae])\b", text)
+            and not re.match(r"(?:que|como|cual|cuanto|cuando|donde|por que|quien|hay)\b", text)
+            and bool(re.search(verb, text)) and bool(re.search(topic, text)))
 
 
 class NoveltyDesk:

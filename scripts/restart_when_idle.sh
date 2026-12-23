@@ -44,7 +44,7 @@ while :; do
   (( SECONDS < deadline )) || { log "timeout waiting for idle; nothing restarted"; exit 124; }
   active="$(curl -fsS -m 30 "$URL/maintenance/drain" | field active_job_count || echo unknown)"
   if [[ "$active" != "0" ]]; then
-    mkdir -p "${FLAG%/*}" && touch "$FLAG"
+    mkdir -p "${FLAG%/*}" && echo "$active" > "$FLAG"   # Cuántos quedan: si sólo queda lo automático, el regulador lo pausa.
     sleep "$POLL"; continue
   fi
   log "idle; enabling drain"
