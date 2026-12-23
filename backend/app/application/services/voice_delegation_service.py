@@ -934,6 +934,7 @@ class DelegationService:
                 )
                 record["last_job_id"] = getattr(job, "id", None)
             record["status"] = WORKING
+            record["paused"] = False
             record["question"] = None
             record["waits_for"] = None
             record["updated_at"] = _iso(self._now())
@@ -949,20 +950,40 @@ class DelegationService:
             )
 
     # -- trabajo automático (regulador de cupo) ---------------------------------------
-    def stop_automatic(self, delegation_id: str) -> None:
-        """Lo frena por cupo: no es una falla ni un resultado para contarle a Bruno."""
+    def _live_jobs(self, record: dict) -> list:
+        """Lo que está corriendo de verdad en ese chat: si Bruno contestó ahí, ya no es el trabajo que se lanzó."""
+        try:
+            ids = [j.id for j in self._messages.list_stored_jobs_for_session(record["session_id"])]
+        except Exception:
+            ids = [record.get("last_job_id")]
+        jobs = [self._messages.get_job(id) for id in ids if id]
+        return [j for j in jobs if j is not None and _status(j.status) in {"pending", "running"}]
+
+    def stop_automatic(self, delegation_id: str) -> bool:
+        """Lo frena por cupo: no es una falla ni un resultado para contarle a Bruno. ``False`` si no había nada que frenar."""
         with self._lock:
             data = self._synced()
             record = self._record(data, delegation_id)
             if record is None or not record.get("automatic") or record["status"] != WORKING:
-                return
+                return False
+            jobs = self._live_jobs(record)
+            if not jobs:
+                return False
+            before = (record["status"], record.get("summary"))
             record.update(status=STOPPED, summary="En pausa por cupo.", paused=True, updated_at=_iso(self._now()))
             self._save(data)
-            job_id = record.get("last_job_id")
         try:
-            self._messages.cancel_job(job_id)
+            for job in jobs:
+                self._messages.cancel_job(job.id)
         except Exception:
             logging.getLogger(__name__).warning("no pude frenar el trabajo %s", delegation_id)
+            with self._lock:
+                data = self._load()
+                record = self._record(data, delegation_id)
+                record.update(status=before[0], summary=before[1], paused=False)
+                self._save(data)
+            return False
+        return True
 
     def continue_automatic(self, delegation_id: str, message: str) -> None:
         with self._lock:
@@ -980,10 +1001,8 @@ class DelegationService:
 
     def _answer_unattended(self, data: dict, record: dict) -> None:
         """Un permiso o una pregunta que nadie contesta no puede dejar colgada la ejecución ni el reinicio del Bridge."""
-        waiting = None
-        job = self._messages.get_job(record["last_job_id"]) if record.get("last_job_id") else None
-        if job is not None and _status(job.status) == "running":
-            waiting = next((a for a in job.activities if a.get("status") == "waiting" and a.get("interaction")), None)
+        job, waiting = next(((j, a) for j in self._live_jobs(record) for a in j.activities or []
+                             if a.get("status") == "waiting" and a.get("interaction")), (None, None))
         if waiting is None:
             if record.pop("asked", None):
                 data["_dirty"] = True

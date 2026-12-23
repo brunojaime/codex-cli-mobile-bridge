@@ -56,6 +56,7 @@ class Budget:
     auto_left: float = 0                 # Puede ser negativo: hay que frenar.
     released: float = 0                  # Lo que se liberó de la reserva de chats.
     usd_per_point: float | None = None
+    read_at: datetime | None = None
 
 
 def edges(reset: datetime) -> list[datetime]:
@@ -70,7 +71,7 @@ def edges(reset: datetime) -> list[datetime]:
 
 def steady(readings: list[Reading]) -> list[Reading]:
     """Saca las lecturas raras. Una baja vale si ya pasó el reinicio, si es grande o si se repite; si no, se ignora."""
-    rows = sorted(readings, key=lambda r: r.at)
+    rows = list({r.at.replace(second=0, microsecond=0): r for r in sorted(readings, key=lambda r: r.at)}.values())  # Una por minuto.
     out: list[Reading] = []
     for i, row in enumerate(rows):
         if out and row.used < out[-1].used:
@@ -84,7 +85,7 @@ def steady(readings: list[Reading]) -> list[Reading]:
 
 
 def grown(rows: list[Reading], since: datetime, until: datetime | None = None) -> float:
-    """Cuánto subió el uso en un tramo: la suma de las subidas. Después de un reinicio se cuenta desde cero."""
+    """Cuánto subió el uso en un tramo. Después de un reinicio se cuenta desde cero; cualquier otra baja es una corrección y resta."""
     total, last = 0.0, None
     for row in rows:
         if until and row.at > until:
@@ -92,14 +93,14 @@ def grown(rows: list[Reading], since: datetime, until: datetime | None = None) -
         if last is None:
             # Sin lectura anterior no se sabe qué era de antes: se toma como punto de partida.
             step = 0
-        elif row.used >= last.used and not (last.reset and row.at >= last.reset):
-            step = row.used - last.used
-        else:
+        elif (last.reset and row.at >= last.reset) or (last.used - row.used >= BIG_DROP and row.used <= 5):
             step = row.used
+        else:
+            step = row.used - last.used
         if row.at >= since:
             total += step
         last = row
-    return total
+    return max(0.0, total)
 
 
 def point_price(rows: list[Reading], spends: list[Spend]) -> float | None:
@@ -152,4 +153,4 @@ def compute(readings: list[Reading], spends: list[Spend] | None, now: datetime, 
     elif spends is None:
         problem = "No pude leer cuánto gastó cada chat: no arranco nada."
     return Budget(not problem, problem, last.used, free, index + 1, left, start, last.reset, chats, chats_used, chats_left - released,
-                  auto_today, auto_used, auto_left, released, point_price(rows, spends or []))
+                  auto_today, auto_used, auto_left, released, point_price(rows, spends or []), last.at)

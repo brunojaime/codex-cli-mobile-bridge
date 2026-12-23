@@ -8331,7 +8331,7 @@ def _start_budget(container: AppContainer, desk: NoveltyDesk, delegation: Delega
         """El último mensaje que mandó Bruno, sin contar los chats automáticos."""
         with sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=10) as db:
             rows = db.execute("SELECT session_id, MAX(created_at) FROM messages WHERE role='user' AND author_type='human' "
-                              "GROUP BY session_id ORDER BY 2 DESC LIMIT 60").fetchall()
+                              "AND content NOT LIKE 'Aviso automático%' AND content NOT LIKE 'Llegó lo que esperaba:%' GROUP BY session_id ORDER BY 2 DESC LIMIT 60").fetchall()
         return next((datetime.fromisoformat(at) for session, at in rows if session not in skip), None)
 
     budget = Governor(
@@ -9074,7 +9074,7 @@ async def add_budget_work(payload: BudgetWorkRequest, container: AppContainer = 
     budget = _budget(container)
 
     def run() -> dict:
-        _voice_mode_service(container).memory_order(payload.role, "presupuesto")
+        _voice_mode_service(container).budget_order(payload.role, "cola")
         return budget.add(title=payload.titulo, why=payload.por_que, evidence=payload.evidencia, size=payload.tamano, done=payload.terminado,
                           project=payload.proyecto)
     return await run_in_threadpool(_memory_call, run)
@@ -9089,7 +9089,7 @@ async def switch_budget(action: Literal["pausar", "seguir"], payload: BudgetRequ
         if action == "pausar":
             budget.pause(stop=payload.frenar)
         else:
-            _voice_mode_service(container).memory_order(payload.role, "presupuesto")
+            _voice_mode_service(container).budget_order(payload.role, "seguir")
             budget.resume()
         return budget.view(short=True)
     return await run_in_threadpool(_memory_call, run)
@@ -9101,7 +9101,7 @@ async def change_budget_work(work_id: str, action: Literal["primero", "sacar", "
     budget = _budget(container)
 
     def run() -> dict:
-        _voice_mode_service(container).memory_order(payload.role, "presupuesto")
+        _voice_mode_service(container).budget_order(payload.role, action)
         return budget.change(work_id, action)
     return await run_in_threadpool(_memory_call, run)
 

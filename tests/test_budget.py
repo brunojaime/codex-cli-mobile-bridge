@@ -5,12 +5,17 @@ import json
 from datetime import datetime, timedelta
 
 import pytest
+from fastapi.testclient import TestClient
 
 from backend.app.application.services.voice_delegation_service import ANSWER_WITHIN, ANSWER_WITHIN_AUTOMATIC, FINISHED, STOPPED, WORKING
 from backend.app.budget import ledger
 from backend.app.budget.governor import DONE, OUT, PAUSED, READY, RUNNING, STUCK, Governor
 from backend.app.budget.plan import Reading, Spend, compute, edges, steady
+from backend.app.infrastructure.config.settings import Settings
+from backend.app.main import create_app
+from backend.app.novelties import desk as desk_module
 from backend.app.novelties.dates import ART
+from backend.app.novelties.desk import asks_for
 from tests.test_voice_delegation import _setup
 
 RESET = datetime(2026, 12, 24, 2, 0, tzinfo=ART)
@@ -161,7 +166,7 @@ class Desk:
     def __init__(self, tmp_path, *, used=73, now=datetime(2026, 12, 23, 9, 0, tzinfo=ART), started=70):
         self.clock, self.used, self.usd = [now], used, {}
         self.voice, self.delegation, self.bridge = _setup(tmp_path, self.clock)
-        self.cancelled, self.news, self.chat, self.state, self.local_ok, self.restarting = [], [], None, {"creditos": "off"}, True, False
+        self.cancelled, self.news, self.chat, self.state, self.local_ok, self.restarting = [], [], None, {"creditos": "off"}, True, None
         self.bridge.cancel_job = self.cancel
         self.config = {"activo": True, "presupuesto": {"activo": True}}
         self.first = Reading(datetime(2026, 12, 22, 23, 58, tzinfo=ART), started, RESET)
@@ -227,7 +232,7 @@ def test_with_little_room_it_picks_the_small_one(tmp_path):
 
 @pytest.mark.parametrize("setup,why", [
     (lambda d: d.governor.pause(), "pausa"), (lambda d: d.state.update(creditos="on"), "extra pago"), (lambda d: setattr(d, "local_ok", False), "cada chat"),
-    (lambda d: setattr(d, "restarting", True), "reiniciarse"), (lambda d: d.config["presupuesto"].update(activo=False), "apagado"),
+    (lambda d: setattr(d, "restarting", 0), "reiniciarse"), (lambda d: d.config["presupuesto"].update(activo=False), "apagado"),
     (lambda d: d.state.update(barras=[{"clave": "Current session", "porcentaje": 90}]), "5 horas"), (lambda d: d.config.update(activo=False), "apagado"),
 ])
 def test_reasons_not_to_launch(tmp_path, setup, why):
@@ -256,6 +261,7 @@ def test_it_measures_each_job_and_learns_its_size(tmp_path):
 
 def test_when_bruno_comes_back_the_reserve_is_his_and_the_job_continues_later(tmp_path):
     d = Desk(tmp_path, now=RESET - timedelta(minutes=70), used=90, started=88)
+    d.usd = {("bruno", int((RESET - timedelta(hours=9)).timestamp())): 200}
     item = d.add("Trabajo que usa la reserva", "medio")
     d.tick()
     assert d.item(item["id"])["state"] == RUNNING
@@ -281,6 +287,7 @@ def test_failures_retry_once_and_decisions_stay_visible(tmp_path):
     item = d.add()
     for expected in (PAUSED, STUCK):
         d.tick()
+        d.clock[0] += timedelta(minutes=4)
         d.bridge.finish(d.item(item["id"])["chat"], "Se cortó", status="failed")
         d.delegation.refresh()
         d.governor.follow()
@@ -365,3 +372,181 @@ def test_automatic_results_wait_for_the_morning(tmp_path):
     clock[0] += timedelta(hours=9)
     assert "Trabajo nocturno" == delegation.results()[0]["request"] and delegation.next_notice() is not None
     assert delegation.get(run.delegation_id)["status"] == FINISHED != STOPPED
+
+
+# -- hallazgos de la revisión independiente (23/12/2026) ---------------------------------
+
+def test_a_claude_outage_does_not_burn_the_queue(tmp_path):
+    d = Desk(tmp_path)
+    items = [d.add(f"Trabajo número {n} de la cola", "chico") for n in range(5)]
+    for _ in range(15):
+        d.tick(minutes=1)
+        for i in items:
+            if d.item(i["id"])["state"] == RUNNING:
+                d.bridge.finish(d.item(i["id"])["chat"], "You've hit your limit", status="failed")
+        d.delegation.refresh()
+    assert len(d.bridge.submitted) <= 3 and all(d.item(i["id"])["state"] in (READY, PAUSED) and d.item(i["id"])["tries"] == 0 for i in items)
+    assert "pruebo de nuevo" in d.governor.blocked()
+    d.tick(minutes=130)
+    assert d.governor.blocked() == "" and any(d.item(i["id"])["state"] == RUNNING for i in items)
+
+
+def answered_in_the_chat(d, item):
+    """El trabajo pidió una decisión y Bruno contestó desde la app: ahora corre otro."""
+    chat = d.item(item["id"])["chat"]
+    d.bridge.finish(chat, "DECISIÓN: ¿azul o verde?")
+    d.delegation.refresh()
+    d.tick()
+    job = d.bridge.submit_message("azul", session_id=chat, execution_message="azul")
+    d.delegation.refresh()
+    d.tick()
+    assert d.item(item["id"])["state"] == RUNNING
+    return job
+
+
+def test_after_bruno_answers_in_the_chat_it_can_still_be_stopped_and_unblocked(tmp_path):
+    d = Desk(tmp_path)
+    item = d.add()
+    d.tick()
+    job = answered_in_the_chat(d, item)
+    answers = []
+    d.bridge.respond_interaction = lambda *a: answers.append(a)
+    job.activities = waiting("r9")
+    d.delegation.refresh()
+    d.clock[0] += ANSWER_WITHIN_AUTOMATIC
+    d.delegation.refresh()
+    assert [a[0] for a in answers] == [job.id]
+    d.governor.pause(stop=True)
+    assert d.cancelled == [job.id] and d.item(item["id"])["state"] == PAUSED
+
+
+def test_a_correction_or_a_spike_does_not_invent_spending():
+    at = lambda m: day(3) + timedelta(minutes=m)  # noqa: E731
+    now = at(30)
+    start = Reading(day(3, 0) - timedelta(minutes=1), 36, RESET)
+    down = compute([start, Reading(at(0), 40, RESET), *(Reading(at(m), 38, RESET) for m in (5, 10, 15, 30))], [Spend(at(1), 1, False)], now)
+    assert down.chats_used == 2 and down.auto_left < 5
+    spike = compute([start, Reading(at(0), 40, RESET), Reading(at(5), 90, RESET), *(Reading(at(m), 40, RESET) for m in (10, 15, 30))], [Spend(at(1), 1, False)], now)
+    assert spike.chats_used == 4 and spike.auto_left < 5
+    twice = [start, Reading(at(0), 40, RESET), Reading(at(5), 0, RESET), Reading(at(5) + timedelta(seconds=20), 0, RESET)]
+    assert steady(twice)[-1].used == 40
+
+
+@pytest.mark.parametrize("action,yes", [
+    ("seguir", "dale, seguí con lo automático"), ("cola", "sumalo a la cola"), ("cola", "agregá eso a lo automático"), ("primero", "poné ese primero"),
+    ("sacar", "sacalo de la cola"), ("reintentar", "reintentá ese")])
+def test_the_gate_wants_an_order_about_that(action, yes):
+    assert asks_for(action, yes)
+    for no in ("¿cuánto cupo queda?", "qué hay en la cola", "pausá lo automático", "no arranques nada automático", "no lo sumes a la cola", "sí, dale"):
+        assert not asks_for(action, no), no
+    assert not asks_for("cola", "fijate primero los mails") and not asks_for("seguir", "fijate primero los mails")
+
+
+def test_a_pending_restart_pauses_only_when_nothing_else_is_working(tmp_path):
+    d = Desk(tmp_path)
+    item = d.add()
+    d.tick()
+    d.restarting = 2  # Hay otro chat trabajando: lo automático aprovecha el rato.
+    d.tick()
+    assert d.item(item["id"])["state"] == RUNNING
+    d.restarting = 1
+    d.tick()
+    assert d.item(item["id"])["state"] == PAUSED and "reiniciarse" in d.governor.blocked()
+    d.restarting = None
+    d.tick()
+    assert d.item(item["id"])["state"] == RUNNING
+
+
+@pytest.mark.parametrize("last,state", [("Hecho.\nEJECUCIÓN: TERMINADA", DONE), ("DECISIÓN: ¿azul o verde?", STUCK)])
+def test_pausing_something_that_just_ended_does_not_repeat_it(tmp_path, last, state):
+    d = Desk(tmp_path)
+    item = d.add()
+    d.tick()
+    d.bridge.finish(d.item(item["id"])["chat"], last)
+    d.governor.pause(stop=True)
+    assert d.item(item["id"])["state"] == state and d.cancelled == []
+    d.governor.resume()
+    d.tick()
+    assert len(d.bridge.submitted) == 1 and len(d.delegation.results()) == 1
+
+
+def test_someone_using_claude_on_another_machine_keeps_the_reserve(tmp_path):
+    d = Desk(tmp_path, now=RESET - timedelta(minutes=50), used=90, started=88)
+    d.usd.clear()
+    d.usd[("bruno", int((RESET - timedelta(hours=9)).timestamp()))] = 200
+    d.tick(minutes=1)
+    assert d.governor._budget.released > 5
+    d.spend("otra-maquina", 5)
+    d.tick(minutes=1)
+    assert d.governor._budget.released == 0
+
+
+def test_paid_credits_or_blindness_also_stop_what_is_running(tmp_path):
+    for n, blind in enumerate((lambda d: d.state.update(creditos="on"), lambda d: setattr(d.governor, "_usage", lambda: ([d.first, Reading(d.clock[0] - timedelta(minutes=50), 73, RESET)], d.state)))):
+        d = Desk(tmp_path / str(n))
+        item = d.add()
+        d.tick()
+        blind(d)
+        d.tick()
+        assert d.item(item["id"])["state"] == PAUSED
+
+
+def test_a_role_can_continue_a_paused_job_without_a_second_message(tmp_path):
+    d = Desk(tmp_path)
+    item = d.add()
+    d.tick()
+    d.governor.pause(stop=True)
+    d.delegation.forward(d.item(item["id"])["delegation"], "Seguilo ahora")
+    d.governor.resume()
+    d.tick()
+    assert d.item(item["id"])["state"] == RUNNING and len(d.bridge.submitted) == 2
+
+
+def test_a_launch_during_maintenance_waits_its_turn(tmp_path):
+    d = Desk(tmp_path)
+    item, real = d.add(), d.bridge.submit_message
+    d.bridge.submit_message = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Backend drain is active"))
+    d.tick()
+    assert d.item(item["id"])["state"] == READY
+    d.bridge.submit_message = real
+    d.tick(minutes=15)
+    assert d.item(item["id"])["state"] == RUNNING
+
+
+def test_on_the_last_day_a_big_job_starts_with_what_is_left(tmp_path):
+    d = Desk(tmp_path, used=89, started=88)
+    item = d.add("Investigación grande de verdad", "grande")
+    d.tick()
+    assert d.governor._budget.auto_left == 2 and d.item(item["id"])["state"] == RUNNING and "unos 2.0 puntos" in d.bridge.submitted[0]["exec"]
+
+
+def test_a_job_that_ends_before_being_measured_is_still_automatic(tmp_path):
+    d = Desk(tmp_path)
+    item = d.add(size="chico")
+    d.tick()
+    chat = d.item(item["id"])["chat"]
+    d.spend(f"claude-{chat}", 300)
+    d.bridge.finish(chat, "EJECUCIÓN: TERMINADA")
+    d.delegation.refresh()
+    d.tick(used=76)
+    assert d.item(item["id"])["state"] == DONE and d.item(item["id"])["points"] == pytest.approx(3) and d.governor._budget.chats_used == pytest.approx(3)
+    with pytest.raises(ValueError, match="ya está"):
+        d.add(size="chico")
+
+
+def test_the_routes_are_off_without_configuration_and_need_bruno(tmp_path, monkeypatch):
+    config = tmp_path / "novedades.json"
+    monkeypatch.setattr("backend.app.api.routes.NEWS_CONFIG", config)
+    monkeypatch.setattr(desk_module, "CONFIG", config)
+    monkeypatch.setenv("FLEET_REGISTRY", str(tmp_path / "sin-flota.json"))
+    monkeypatch.setenv("ROLE_CONNECTORS_CONFIG", str(tmp_path / "sin.json"))
+    settings = lambda n: Settings(chat_store_backend="memory", projects_root=str(tmp_path), voice_mode_state_path=str(tmp_path / f"v{n}.json"),  # noqa: E731
+                                  voice_mode_delegation_state_path=str(tmp_path / f"d{n}.json"), voice_mode_summary_model=None,
+                                  codex_command="python", audio_transcription_backend="disabled")
+    assert TestClient(create_app(settings(1)), client=("127.0.0.1", 1)).get("/voice/budget").status_code == 404
+    config.write_text(json.dumps({"activo": True}))
+    here = TestClient(create_app(settings(2)), client=("127.0.0.1", 1))
+    assert here.get("/voice/budget").json()["activo"] is False
+    work = {"role": "ingeniera", "titulo": "Un trabajo cualquiera", "por_que": "porque sí", "evidencia": "una nota", "tamano": "chico", "terminado": "cuando esté"}
+    assert here.post("/voice/budget/cola", json=work).status_code == 409 and here.post("/voice/budget/seguir", json={"role": "ingeniera"}).status_code == 409
+    assert here.post("/voice/budget/pausar", json={}).json()["pausado"] is True
