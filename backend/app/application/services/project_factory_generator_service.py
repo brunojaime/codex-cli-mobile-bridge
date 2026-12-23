@@ -6006,7 +6006,8 @@ PY
     curl -fsSL "$apk_url" -o /tmp/project-factory-preview.apk
     local actual_sha
     actual_sha="$(sha256sum /tmp/project-factory-preview.apk | awk '{{ print $1 }}')"
-    [[ "${{actual_sha,,}}" == "${{EXPECTED_SHA256,,}}" ]] || {{
+    # tr y no ${{x,,}}: el bash de macOS es 3.2.
+    [[ "$actual_sha" == "$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')" ]] || {{
       printf 'Preview APK checksum does not match EXPECTED_SHA256\\n' >&2
       return 2
     }}
