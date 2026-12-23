@@ -33,7 +33,10 @@ Tercera tanda (`role_connectors_extra.py`):
 | `elevenlabs`, `expo`, `dominios` | Consumo del plan; compilaciones; vencimiento de los dominios de `lista` | |
 | `grupos` | Lo que se escribió en los grupos, tal como lo guardó la cuenta que escucha. No marca como leído | `horas`, `grupo`, `limite` |
 | `reuniones` | Grabaciones que entraron y en qué quedó cada una | |
-| `searchconsole`, `googlecloud`, `zeptomail`, `anthropic`, `mercadolibre`, `facebook`, `web`, `bancos` | Programados y probados con simulador: falta el permiso | |
+| `gastos` | Gastos de la tarjeta ICBC: resumen del Gmail de Bruno, Mercado Pago y recibos. Nienfos / personal (no se nombra) / dudoso | `meses=3` |
+| `searchconsole` | Clics, impresiones y mapas por sitio; búsquedas, páginas e indexación (página por página) | `ver`, `sitio`, `dias`, `url` |
+| `zeptomail` | Correos que mandan las apps, rebotes y crédito estimado. ZeptoMail no da por API ni el motivo del rebote ni el crédito | `dias=7` |
+| `googlecloud`, `anthropic`, `mercadolibre`, `facebook`, `web`, `bancos` | Programados y probados con simulador: falta el permiso | |
 
 Lo que se detecta solo está en [novedades.md](novedades.md).
 
@@ -119,3 +122,27 @@ reiniciar. Tienen que ser archivos 0600.
 ## Apagar
 
 Mover `conectores.json` a otro lado y reiniciar el Bridge.
+
+## Gastos de la tarjeta
+
+`role_expenses.py`, sin modelo. El permiso `gmail.readonly` abarca todo el Gmail; el límite lo pone el programa: sólo existen
+las búsquedas de `QUERIES` y el rol no puede pasar otra. El resumen se usa sólo si Google comprobó que lo mandó
+`icbc.com.ar`, y si el total no cierra se dice. Resúmenes y respuestas quedan en `~/.private/nienfos-gastos` (0600).
+Bruno contesta «Nienfos» o «mío»: `POST /voice/gastos`, que exige que lo acabe de decir. Mercado Libre, Google, Mercado
+Pago y transferencias se preguntan siempre, gasto por gasto. Nada se carga en Gestión.
+
+## Mandar un correo
+
+`role_mail.py` y `api/owner_device.py`. El rol sólo puede preparar (`POST /voice/mails`): no existe un pedido de enviar.
+El Bridge escribe el borrador completo debajo de la respuesta y pone los botones. «Sí, envialo» vale para ese borrador,
+una vez, por 30 minutos y desde el teléfono de Bruno; cualquier otra cosa que diga, o un borrador nuevo, lo anula.
+
+```json
+"envio_correo": {"remitente": "cuenta@dominio", "telefonos": ["<IP del teléfono en la red privada>"]}
+```
+
+El permiso (`zoho-enviar.json`) es aparte del de lectura: crea mensajes y no los lee. Registro sin asunto ni texto en
+`logs/correos-enviados.jsonl`. Si Zoho no contesta claro no se reintenta: se busca en Enviados y se avisa.
+
+Límite: los roles trabajan con terminal y el mismo usuario de la Mac. El programa no les muestra la clave ni acepta su «sí»,
+pero no hay una pared del sistema operativo que les impida abrir un archivo de `~/.private`.
