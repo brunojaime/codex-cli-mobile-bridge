@@ -118,9 +118,11 @@ def parse(kind: str, name: str, body: bytes) -> list[dict]:
         page = body.decode("utf-8", "replace")
         titles = [_text(t) for t in re.findall(r"<h[1-4][^>]*>(.*?)</h[1-4]>", page, re.S | re.I)]
         points = [_text(t) for t in re.findall(r"<li[^>]*>(.*?)</li>", page, re.S | re.I)]
-        if not titles and "<html" not in page[:2000].lower():
-            titles = [_text(t) for t in re.findall(r"^#{1,4} +(.+)$", page, re.M)]
-            points = [_text(re.sub(r"\]\([^)]*\)", "]", t)) for t in re.findall(r"^ *[-*] +(.+)$", page, re.M)]
+        if not titles:
+            page = re.sub(r"\]\([^)]*\)", "]", html.unescape(page.partition("<pre")[2].partition(">")[2] or page))
+            points = [_text(t) for t in re.findall(r"^ *[-*] +(.+)$", page, re.M)]
+            # El título suele ser sólo una fecha: va con lo primero que dice abajo.
+            titles = [" ".join(_text(f"{head}: {body}" if body.strip() else head).split())[:200] for head, body in re.findall(r"^#{1,4} +(.+)\n((?:(?!#|\s*[-*] ).*\n?){0,6})", page, re.M)]
         lines = [t for t in titles if len(t) > 8] + [t for t in points if len(t) >= 40]
         found = [{"key": plain(t)[:300], "title": t, "url": "", "at": None, "detail": ""} for t in dict.fromkeys(lines)]
     else:
@@ -235,7 +237,7 @@ class Radar:
                         self._db.execute("UPDATE sources SET last_try=?, fails=fails+1, error=? WHERE id=?", (iso(now), error, source["id"]))
                         continue
                     first = not source["last_ok"]
-                    for item in items[:400]:
+                    for item in items[:1000]:
                         key = mark(source["id"], item["key"])
                         title = clean(item["title"], 200)
                         if self._db.execute("SELECT 1 FROM items WHERE id=?", (key,)).fetchone() or not title:
