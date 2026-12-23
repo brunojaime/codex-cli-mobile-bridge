@@ -21,7 +21,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Thread
 from tempfile import NamedTemporaryFile
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -46,6 +46,7 @@ from backend.app.application.services.workspace_execution_order import workspace
 from backend.app.api.session_list_routes import build_session_list_router
 from backend.app.api.project_secret_routes import build_secret_router
 from backend.app.api.schemas import (
+    HuntAnswerRequest,
     RadarOutcomeRequest,
     RadarSourceRequest,
     AgentConfigurationRequest,
@@ -365,6 +366,7 @@ from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, permi
 from backend.app.novelties.inbox import BadNews
 from backend.app.novelties.radar import GUIDE as RADAR_GUIDE, BadCard, Radar
 from backend.app.api import claude_usage_routes
+from backend.app.novelties.hunt import BUILD as HUNT_BUILD, GUIDE as HUNT_GUIDE, IDEA, SEARCH, BadHunt, Hunt
 from backend.app.budget.governor import Governor, restart_waiting
 from backend.app.application.services.role_connectors import (
     EXTERNAL_NOTE,
@@ -8317,6 +8319,7 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
     )
     desk.budget = _start_budget(container, desk, delegation)
     desk.radar = _start_radar(container, desk)
+    desk.hunt = _start_hunt(container, desk)
     service.attach_news(desk)
 
     def loop() -> None:
@@ -8347,6 +8350,27 @@ def _start_radar(container: AppContainer, desk: NoveltyDesk) -> Radar:
 
     Thread(target=loop, name="tech-radar", daemon=True).start()
     return radar
+
+
+def _start_hunt(container: AppContainer, desk: NoveltyDesk) -> Hunt:
+    """La búsqueda propia. Sin «busqueda» en la configuración no hace nada. Buscar y armar son trabajos de la cola del regulador."""
+    url, budget = f"http://127.0.0.1:{container.settings.api_port}", desk.budget
+    hunt = Hunt(path=Path(container.settings.voice_mode_state_path).parent / "busqueda.sqlite3", config=desk._config, now=desk._now, governor=budget, memory=desk.memory,
+                notify=desk.inbox.receive, radar_titles=desk.radar.titles, signals=desk.signals)
+    budget.guides[SEARCH] = HUNT_GUIDE.format(url=url)
+    budget.guides[IDEA] = HUNT_BUILD.format(url=url, excluded=", ".join(hunt.rule()["excluidos"]) or "los clientes")
+    budget.silent, budget.holds, budget.seeks = {SEARCH, IDEA}, hunt.holds, lambda: hunt.active
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(120)
+            try:
+                hunt.tick()
+            except Exception:
+                logging.getLogger(__name__).exception("hunt tick failed")
+
+    Thread(target=loop, name="own-search", daemon=True).start()
+    return hunt
 
 
 def _start_budget(container: AppContainer, desk: NoveltyDesk, delegation: DelegationService) -> Governor:
@@ -9161,7 +9185,8 @@ def _budget(container: AppContainer) -> Governor:
 @router.get("/voice/budget")
 async def get_budget(container: AppContainer = Depends(get_container)) -> dict:
     """What is left today for chats and for automatic work, what is running and what comes next."""
-    return await run_in_threadpool(_budget(container).view)
+    budget, hunt = _budget(container), _news_desk(container).hunt
+    return await run_in_threadpool(lambda: budget.view() | ({"busqueda": hunt.status()} if hunt is not None else {}))
 
 
 @router.post("/voice/budget/cola", status_code=201)
@@ -9261,6 +9286,56 @@ async def change_radar_source(payload: RadarSourceRequest, container: AppContain
             return {"fuente": radar.add_source(name=payload.nombre, kind=payload.tipo or "", url=payload.url or "", front=payload.frente or "otros", why="La pidió Bruno.", origin="nombrado")["name"]}
         return radar.silence(payload.nombre, payload.accion == "silenciar")
     return await run_in_threadpool(_memory_call, run)
+
+
+def _hunt(container: AppContainer) -> Hunt:
+    hunt = _news_desk(container).hunt
+    if hunt is None:
+        raise HTTPException(status_code=404, detail="La búsqueda no está en esta máquina.")
+    return hunt
+
+
+def _hunt_call(run: Callable[[], dict]) -> dict:
+    try:
+        return run()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Esa idea no existe.") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (BadHunt, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/voice/busqueda")
+async def get_hunt(todo: bool = False, container: AppContainer = Depends(get_container)) -> dict:
+    """What the automatic search is looking for, what it found, what is ready to see and why it is not running."""
+    hunt = _hunt(container)
+    return await run_in_threadpool(lambda: hunt.view(everything=todo))
+
+
+@router.post("/voice/busqueda/entrega", status_code=201)
+async def deliver_hunt(request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    _only_this_machine(request)
+    hunt = _hunt(container)
+    return await run_in_threadpool(_hunt_call, lambda: hunt.deliver(payload))
+
+
+@router.post("/voice/busqueda/ideas/{idea_id}")
+async def settle_hunt_idea(idea_id: str, request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    _only_this_machine(request)
+    hunt = _hunt(container)
+    return await run_in_threadpool(_hunt_call, lambda: hunt.settle(idea_id, payload))
+
+
+@router.post("/voice/busqueda/ideas/{idea_id}/respuesta")
+async def answer_hunt_idea(idea_id: str, payload: HuntAnswerRequest, container: AppContainer = Depends(get_container)) -> dict:
+    """Bruno's «Sirve» or «No sirve», in his own words in that chat."""
+    hunt = _hunt(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(payload.role, "sirve" if payload.sirve else "descartar")
+        return hunt.answer(idea_id, payload.sirve, payload.motivo)
+    return await run_in_threadpool(_hunt_call, run)
 
 
 @router.get("/voice/opportunities")
