@@ -384,9 +384,12 @@ class GitHub(Adapter):
                 branch = str(f.get("rama") or "")
                 main = branch in {"main", "master"}
                 # Lo que ya venía fallando esta semana no es noticia en cada cambio: queda en «falta».
-                old, what = (f.get("tarea"), branch) in red, f"{repo['repo']}|{branch}|{f.get('tarea')}"
-                red.add((f.get("tarea"), branch))
-                if old and main and not any(o.key == what for o in poll.open):
+                # Si después anduvo ya no falta nada, y volver a romperse sí es noticia.
+                fixed = bool(f.get("despues_anduvo"))
+                run, what = (f.get("tarea"), branch, fixed), f"{repo['repo']}|{branch}|{f.get('tarea')}"
+                old = run in red
+                red.add(run)
+                if old and main and not fixed and not any(o.key == what for o in poll.open):
                     poll.open.append(Open(what, f"Sigue fallando una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}", self.role))
                 key = str(f.get("enlace") or f"{repo['repo']}|{branch}|{f.get('hora')}")
                 poll.items.append(Item(key, f"Falló una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}", self.role,

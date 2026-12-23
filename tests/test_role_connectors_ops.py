@@ -127,6 +127,14 @@ def github(**extra) -> Routes:
         **extra})
 
 
+def test_github_a_new_failure_does_not_reopen_the_ones_already_fixed(tmp_path) -> None:
+    runs = [{"name": "Build", "head_branch": "main", "status": "completed", "conclusion": c, "created_at": iso(hours=n)}
+            for n, c in enumerate(("cancelled", "failure", "success", "failure"), 1)]
+    http = github(**{"/uno/actions/runs": (200, {"workflow_runs": runs})})
+    data = hub(tmp_path, ops.GitHubConnector({}, http, now, lambda: "gh")).read("github", {})["datos"]
+    assert [f["despues_anduvo"] for f in data["repos"][0]["fallas"]] == [False, True]
+
+
 def test_github_recent_changes_pulls_and_failures(tmp_path) -> None:
     http = github()
     h = hub(tmp_path, ops.GitHubConnector({}, http, now, lambda: "gh"))
