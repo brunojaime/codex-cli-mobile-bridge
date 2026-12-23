@@ -199,6 +199,16 @@ class Governor:
             row = self._db.execute("SELECT delegation FROM queue WHERE id=?", (id,)).fetchone()
         return row["delegation"] if row else None
 
+    def busy(self, source: str) -> bool:
+        """Si hay algo de ese origen en la cola o corriendo."""
+        return any(i["source"] == source for i in self._items(READY, PAUSED, RUNNING))
+
+    def used(self, id: str) -> float:
+        """Los puntos que lleva gastados."""
+        with self._lock:
+            row = self._db.execute("SELECT points FROM queue WHERE id=?", (id,)).fetchone()
+        return float(row["points"] or 0) if row else 0.0
+
     def titles(self) -> list[str]:
         with self._lock:
             return [r["title"] for r in self._db.execute("SELECT title FROM queue ORDER BY created DESC LIMIT 400")]
