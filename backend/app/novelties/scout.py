@@ -65,11 +65,11 @@ def choose(text: str | None, signals: dict[str, dict], limit: int) -> list[dict]
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip() for k in ("titulo", "por_que", "primer_paso", "objecion")):
             continue
-        cited = [signals[e] for e in row.get("evidencia") or [] if isinstance(e, str) and e in signals]
+        cited = [signals[e] for e in (row["evidencia"] if isinstance(row.get("evidencia"), list) else []) if isinstance(e, str) and e in signals]
         sources = {s["fuente"] for s in cited}
         if (row.get("tipo") not in KINDS or row.get("esfuerzo") not in ("chico", "medio", "grande") or row.get("rol") not in ROLES
                 or type(row.get("puntaje")) is not int or row["puntaje"] < 4 or not cited
-                or (len(sources) < 2 and row["tipo"] != "robustez") or is_suspicious(f"{row['titulo']} {row['por_que']} {row['primer_paso']}")):
+                or (len(sources) < 2 and row["tipo"] != "robustez") or is_suspicious(" ".join([row["titulo"], row["por_que"], row["primer_paso"], *(s["que"] for s in cited)]))):
             continue
         good.append({"titulo": row["titulo"], "tipo": row["tipo"], "por_que": row["por_que"], "evidencia": [s["que"] for s in cited],
                      "esfuerzo": row["esfuerzo"], "primer_paso": row["primer_paso"], "rol": row["rol"]})
@@ -109,8 +109,13 @@ class Scout:
     def run(self, *, force: bool = False) -> dict:
         """Una pasada. Devuelve qué hizo; la marca del día se guarda siempre, así una falla no se reintenta en bucle."""
         rule, state, now = self._rule(), self._load(), self._now()
-        result = self._pass(rule, state, force)
-        state |= {"dia": now.astimezone(ART).date().isoformat(), "ultima_pasada": iso(now), "resultado": result["resultado"]}
+        state |= {"dia": now.astimezone(ART).date().isoformat(), "ultima_pasada": iso(now)}
+        self._save(state)  # Antes de preguntar: pase lo que pase, hoy no se vuelve a pagar otra llamada.
+        try:
+            result = self._pass(rule, state, force)
+        except Exception as exc:  # noqa: BLE001
+            result = {"resultado": f"La pasada falló ({type(exc).__name__}); queda para mañana."}
+        state["resultado"] = result["resultado"]
         self._save(state)
         try:
             self._deliver({"oportunidades": [], "estado": {"ultima_pasada": iso(now), "resultado": result["resultado"],

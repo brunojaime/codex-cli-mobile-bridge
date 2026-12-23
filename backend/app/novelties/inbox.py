@@ -113,7 +113,8 @@ class Inbox:
         elif done:
             # Ya lo hizo: se cuenta con lo que hizo, aunque la noticia sola fuera de registro.
             self._db.execute("UPDATE items SET detail=?, result=?, answer='hecho', level=CASE level WHEN ? THEN ? ELSE level END WHERE uid=?",
-                             (_text(done["detail"], 260), json.dumps(done, ensure_ascii=False), LOG, NORMAL, item["uid"]))
+                             (_text(" ".join(t for t in (done["detail"], learned.get("detail")) if isinstance(t, str) and t), 420),
+                              json.dumps(done, ensure_ascii=False), LOG, NORMAL, item["uid"]))
         return 1
 
     def _replace_open(self, source: str, rows: list[dict]) -> None:
@@ -255,17 +256,24 @@ class Inbox:
                              (value, _text(detail, 260) if detail else None, json.dumps(result, ensure_ascii=False) if result else None, iso(self._now()), uid))
             return self.item(uid)
 
-    def view(self, *, role: str | None = None, hours: int = 24, log: bool = False) -> dict:
+    def keep(self, source: str, uids: set[str]) -> None:
+        """De esa fuente, lo que todavía no se contó y ya no corresponde, no se cuenta."""
+        with self._lock:
+            rows = [r["uid"] for r in self._db.execute("SELECT uid FROM items WHERE source=? AND told_at IS NULL", (source,))]
+            self._db.executemany("UPDATE items SET told_at=?, answer=COALESCE(answer, 'ya no corresponde') WHERE uid=?",
+                                 [(iso(self._now()), u) for u in rows if u not in uids])
+
+    def view(self, *, role: str | None = None, hours: int = 24, log: bool = False, limit: int = 100) -> dict:
         since, say = iso(self._now() - timedelta(hours=hours)), lambda text: friendly(text, self._now())
         with self._lock:
-            rows = self._db.execute("SELECT * FROM items WHERE created>=? AND (? IS NULL OR role=?) AND (? OR level<>?) ORDER BY created DESC LIMIT 100",
-                                    (since, role, role, int(log), LOG)).fetchall()
+            rows = self._db.execute("SELECT * FROM items WHERE created>=? AND (? IS NULL OR role=?) AND (? OR level<>?) ORDER BY created DESC LIMIT ?",
+                                    (since, role, role, int(log), LOG, max(1, min(int(limit), 5000)))).fetchall()
             opened = self._db.execute("SELECT * FROM open WHERE (? IS NULL OR role=?) ORDER BY due IS NULL, due, since LIMIT 60", (role, role)).fetchall()
             hidden = self._db.execute("SELECT count(*) FROM items WHERE created>=? AND (? IS NULL OR role=?) AND level=?", (since, role, role, LOG)).fetchone()[0]
         return {
             "paso": [{"id": r["uid"], "fuente": r["source"], "tema": r["topic"], "rol": r["role"], "nivel": r["level"], "que": say(r["title"]), "detalle": say(r["detail"]),
                       "propuesta": json.loads(r["proposal"]) if r["proposal"] and not r["answer"] else None, "respuesta": r["answer"],
-                      "hora": r["at"] or r["created"], "contada": bool(r["told_at"])} for r in rows],
+                      "hora": r["at"] or r["created"], "contada": bool(r["told_at"]), "sospechosa": bool(r["suspicious"])} for r in rows],
             "solo_registro": 0 if log else hidden,
             "falta": [{"id": r["key"], "que": say(r["title"]), "rol": r["role"], "desde": r["since"]} for r in opened if r["kind"] == MISSING],
             "viene": [{"id": r["key"], "que": say(r["title"]), "rol": r["role"], "cuando": r["due"]} for r in opened if r["kind"] == COMING],

@@ -8930,11 +8930,13 @@ async def correct_commitment(commitment_id: str, payload: CommitmentRequest, con
     desk = _news_desk(container)
 
     def run() -> dict:
-        _voice_mode_service(container).memory_order(payload.role)
+        _voice_mode_service(container).memory_order(payload.role, "corregir")
         changes = {k: v for k, v in (("who", payload.quien), ("to_whom", payload.a_quien), ("what", payload.que), ("step", payload.paso)) if v}
         if "cuando" in payload.model_fields_set:
             changes["due"] = payload.cuando
-        return _commitment_view(desk.memory.correct(commitment_id, **changes))
+        done = desk.memory.correct(commitment_id, **changes)
+        desk.remind()
+        return _commitment_view(done)
     return await run_in_threadpool(_memory_call, run)
 
 
@@ -8944,22 +8946,27 @@ async def close_commitment(commitment_id: str, action: Literal["cumplir", "reabr
     desk = _news_desk(container)
 
     def run() -> dict:
-        _voice_mode_service(container).memory_order(payload.role)
+        _voice_mode_service(container).memory_order(payload.role, action)
         done = desk.memory.fulfil(commitment_id, payload.evidencia or "Lo dijo Bruno") if action == "cumplir" else desk.memory.reopen(commitment_id)
         desk.remind()
         return _commitment_view(done)
     return await run_in_threadpool(_memory_call, run)
 
 
+def _said_role(role: str | None, payload: dict | None) -> str | None:
+    """El rol que pide borrar puede venir en la dirección o en el cuerpo: los roles lo mandan de las dos formas."""
+    return role or (payload.get("role") if isinstance(payload, dict) and isinstance(payload.get("role"), str) else None)
+
+
 @router.delete("/voice/commitments/{commitment_id}")
-async def delete_commitment(commitment_id: str, role: str | None = None, container: AppContainer = Depends(get_container)) -> dict:
+async def delete_commitment(commitment_id: str, role: str | None = None, payload: dict | None = Body(None), container: AppContainer = Depends(get_container)) -> dict:
     desk = _news_desk(container)
 
     def run() -> dict:
-        _voice_mode_service(container).memory_order(role)
+        _voice_mode_service(container).memory_order(_said_role(role, payload), "borrar")
         desk.memory.forget_commitment(commitment_id)
         desk.remind()
-        return {"ok": True}
+        return {"ok": True, "deshacer": f"POST /voice/commitments/{commitment_id}/reabrir"}
     return await run_in_threadpool(_memory_call, run)
 
 
@@ -8968,20 +8975,20 @@ async def note_person(payload: MemoryPersonRequest, container: AppContainer = De
     desk = _news_desk(container)
 
     def run() -> dict:
-        _voice_mode_service(container).memory_order(payload.role)
+        _voice_mode_service(container).memory_order(payload.role, "recordar")
         saved = desk.memory.note(payload.nombre, payload.nota or "")
         return {"nombre": saved["name"], "nota": saved["note"]}
     return await run_in_threadpool(_memory_call, run)
 
 
 @router.delete("/voice/memory/personas")
-async def forget_person(nombre: str = Query(min_length=2, max_length=60), role: str | None = None,
+async def forget_person(nombre: str = Query(min_length=2, max_length=60), role: str | None = None, payload: dict | None = Body(None),
                         container: AppContainer = Depends(get_container)) -> dict:
     desk = _news_desk(container)
 
     def run() -> dict:
-        _voice_mode_service(container).memory_order(role)
-        return {"borradas": desk.memory.forget_person(nombre)}
+        _voice_mode_service(container).memory_order(_said_role(role, payload), "borrar")
+        return {"borradas": desk.memory.forget_person(nombre), "compromisos_abiertos": len(desk.memory.concerning([nombre]))}
     return await run_in_threadpool(_memory_call, run)
 
 
@@ -8990,17 +8997,17 @@ async def save_preference(payload: MemoryPreferenceRequest, container: AppContai
     desk = _news_desk(container)
 
     def run() -> dict:
-        _voice_mode_service(container).memory_order(payload.role)
+        _voice_mode_service(container).memory_order(payload.role, "preferir")
         return desk.memory.prefer(payload.tema, payload.veredicto, payload.motivo)
     return await run_in_threadpool(_memory_call, run)
 
 
 @router.delete("/voice/memory/preferencias/{preference_id}")
-async def forget_preference(preference_id: str, role: str | None = None, container: AppContainer = Depends(get_container)) -> dict:
+async def forget_preference(preference_id: str, role: str | None = None, payload: dict | None = Body(None), container: AppContainer = Depends(get_container)) -> dict:
     desk = _news_desk(container)
 
     def run() -> dict:
-        _voice_mode_service(container).memory_order(role)
+        _voice_mode_service(container).memory_order(_said_role(role, payload), "borrar")
         return {"borradas": desk.memory.forget_preference(preference_id)}
     return await run_in_threadpool(_memory_call, run)
 
@@ -9040,7 +9047,7 @@ async def decide_opportunity(opportunity_id: str, payload: OpportunityDecisionRe
     desk = _news_desk(container)
 
     def run() -> dict:
-        _voice_mode_service(container).memory_order(payload.role)
+        _voice_mode_service(container).memory_order(payload.role, {"descartada": "descartar", "hecha": "cumplir"}.get(payload.estado, "aceptar"))
         return _opportunity_view(desk.memory.decide(opportunity_id, payload.estado, payload.motivo))
     return await run_in_threadpool(_memory_call, run)
 
