@@ -135,6 +135,20 @@ def test_github_a_new_failure_does_not_reopen_the_ones_already_fixed(tmp_path) -
     assert [f["despues_anduvo"] for f in data["repos"][0]["fallas"]] == [False, True]
 
 
+def test_github_a_failure_of_main_is_not_buried_by_other_branches(tmp_path) -> None:
+    def run(branch, conclusion, hours, n):
+        return {"name": "Build", "head_branch": branch, "status": "completed", "conclusion": conclusion, "created_at": iso(hours=hours), "html_url": f"https://g/{n}"}
+    busy = [run(f"feat/{n}", "failure", 1, n) for n in range(50)]
+    base = github()
+
+    def http(method, url, token):
+        if "/uno/actions/runs" in url:
+            return 200, {"workflow_runs": [run("main", "failure", 5, "a"), run("main", "failure", 6, "b"), run("main", "success", 7, "c")] if "branch=main" in url else busy}
+        return base(method, url, token)
+    data = hub(tmp_path, ops.GitHubConnector({}, http, now, lambda: "gh")).read("github", {})["datos"]
+    assert [f["enlace"] for f in data["repos"][0]["fallas"] if f["rama"] == "main"] == ["https://g/a", "https://g/b"]
+
+
 def test_github_recent_changes_pulls_and_failures(tmp_path) -> None:
     http = github()
     h = hub(tmp_path, ops.GitHubConnector({}, http, now, lambda: "gh"))
