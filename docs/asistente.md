@@ -28,8 +28,14 @@ Reglas que no dependen del modelo:
 - Lo que se anota o se cierra solo **siempre se cuenta** («Anoté: …», «Di por cumplido: …»), para que Bruno pueda corregirlo.
 - Se cierra solo únicamente cuando un mensaje posterior de esa persona lo muestra, con su cita. Se reabre con una frase.
 - Avisa la víspera y el día; al día siguiente dice que venció, una vez. Sin fecha no avisa: a la semana aparece en «falta».
-- Lo borrado deja una marca: la misma fuente no lo vuelve a traer. Dos textos parecidos para la misma persona son uno solo.
-- Corregir, cerrar y borrar piden que Bruno lo haya dicho en esa charla (409 si no).
+  Lo que se anotó hoy no se recuerda hoy. Lo que se cumplió, se borró o cambió de fecha no se avisa aunque estuviera en cola.
+- Borrar es recuperable: deja de aparecer y la misma fuente no lo vuelve a traer; «reabrir» lo devuelve.
+- Dos textos son el mismo compromiso si son de la misma persona, van en la misma dirección (quién le debe a quién) y se
+  parecen mucho (los números cuentan: «propuesta 1» no es «propuesta 2»). El mismo con otra fecha en otro mensaje lo reprograma.
+- Sólo la misma persona, grupo o hilo puede dar por cumplido lo que se debe. Un número sin nombre no es nadie.
+- Una reunión que no se pudo leer (sin cupo o falló el modelo) se reintenta 12 pasadas; después se avisa que quedó sin leer.
+- Corregir, cerrar, reabrir y borrar piden que lo último que dijo Bruno en esa charla lo pida con palabras de esa acción
+  (409 si no). Un «sí, dale» suelto no alcanza: el rol tiene que pedirle que lo diga.
 
 ## Antes y después de una reunión
 
@@ -49,8 +55,11 @@ Lo que Bruno acepta o descarta se guarda con el motivo, y el motor no insiste co
 - Una pasada por día, de 7 a 21. Sin señales nuevas, **no llama al modelo**. Con señales, una llamada sin herramientas.
 - Vale sólo lo que cita **dos señales de fuentes distintas** (una en robustez), trae su objeción y se pone 4 o 5 sobre 5.
 - Lo parecido a algo ya propuesto o descartado no entra. La cola se ve en `GET /voice/opportunities`.
-- **Construir por adelantado** está apagado salvo `oportunidades.construir.activo`. Encendido: una ejecución por noche (1 a 6),
-  sólo robustez o capacidad de esfuerzo chico, sólo si la semana de Claude está por debajo del tope, en dev y sin terceros.
+- Lo que intentó dar órdenes no llega al motor ni como señal, y una propuesta con una orden adentro se descarta.
+- **Construir por adelantado** está apagado salvo `oportunidades.construir.activo`. Encendido: una ejecución por día en la franja
+  `desde`–`hasta` (por defecto 1 a 6; en la Mac se instaló 8 a 10, para que el resultado no llegue de noche), sólo robustez o
+  capacidad de esfuerzo chico, sólo si no hay otra ejecución en curso y la semana de Claude está por debajo del tope (con el dato
+  de uso de hace menos de una hora), en dev y sin terceros.
 
 ## Robustez
 
