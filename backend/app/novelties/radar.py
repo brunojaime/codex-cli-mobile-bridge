@@ -193,7 +193,7 @@ def parse(kind: str, name: str, body: bytes) -> list[dict]:
         outline.feed(page)
         titles, points = outline.titles, outline.points
         if not titles:
-            page = re.sub(r"\]\([^)\n]{0,1500}\)", "]", html.unescape(page.partition("<pre")[2].partition(">")[2] or page))
+            page = re.sub(r"\]\([^)(\n]{0,1500}\)", "]", html.unescape(page.partition("<pre")[2].partition(">")[2] or page))
             points = [_text(t) for t in re.findall(r"^ *[-*] +(\S.*)$", page, re.M)]
             # El título suele ser sólo una fecha: va con lo primero que dice abajo.
             titles = [" ".join(_text(f"{head}: {body}" if body.strip() else head).split())[:200] for head, body in re.findall(r"^#{1,4} +(\S.*)\n((?:(?!#|\s*[-*] ).*\n?){0,6})", page, re.M)]
@@ -264,10 +264,11 @@ class Radar:
             self._db.execute("BEGIN")
             try:
                 yield
+                self._db.execute("COMMIT")
             except BaseException:
-                self._db.execute("ROLLBACK")
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
                 raise
-            self._db.execute("COMMIT")
 
     # -- fuentes -------------------------------------------------------------------
     def add_source(self, *, name: str, kind: str, url: str, front: str = "otros", why: str = "", origin: str = "radar", id: str | None = None) -> dict:
@@ -288,7 +289,7 @@ class Radar:
         with self._lock:
             old = self._db.execute("SELECT * FROM sources WHERE url=? AND kind=?", (url, kind)).fetchone()
             if old:
-                self._db.execute("UPDATE sources SET silenced=0, last_ok=NULL WHERE id=?", (old["id"],))
+                self._db.execute("UPDATE sources SET silenced=0, last_ok=CASE WHEN fails THEN NULL ELSE last_ok END WHERE id=?", (old["id"],))
                 return dict(old)
             id = id or mark("fuente", kind, url)[:10]
             self._db.execute("INSERT INTO sources(id,name,front,kind,url,why,origin,added) VALUES(?,?,?,?,?,?,?,?)", (id, name, front, kind, url, clean(why, 200), origin, iso(self._now())))
@@ -384,10 +385,10 @@ class Radar:
             open_one = self._meta("evaluacion")
             newest = self._newest()
             if pending and not (open_one and self._state(open_one) in IN_QUEUE) and (newest > (self._meta("evaluado") or "") or len(pending) == BATCH):
-                self._meta("evaluacion", f"radar-{today}")
-                self._meta("evaluado", newest)
                 self._work(f"radar-{today}", f"Radar: evaluar {len(pending)} novedades de tecnología", "Son nuevas en las fuentes que seguimos.",
                            "Fuentes del radar, sin evaluar", "chico", "Cada novedad quedó en una ficha (probar, observar o descartar con motivo) o marcada como vista, y lo que vence o toca seguridad va primero.")
+                self._meta("evaluacion", f"radar-{today}")
+                self._meta("evaluado", newest)
             self._meta("leido", today)  # Al final: un corte en el medio se retoma.
         if self._meta("abierta") != week and now.weekday() >= int(rule["dia_abierta"]):
             self._work(f"abierta-{week}", f"Radar: pasada abierta de la semana {week}", "Buscar lo que nadie nombró: necesidades de comercios y del estudio, no marcas.", "docs/radar.md, pasada abierta", "medio",
