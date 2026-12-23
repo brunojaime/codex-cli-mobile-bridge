@@ -205,7 +205,8 @@ TEAM_RULES = (
     "comandos que no cambian nada: no modifiques archivos, no hagas commits, "
     "no publiques, no despliegues ni mandes mensajes. Eso es una ejecución.\n"
     "- Nunca mandes trabajo a otro chat por tu cuenta. Si conviene cambiar "
-    "algo, proponelo y esperá su orden.\n"
+    "algo, proponelo y esperá su orden. La única excepción son las fallas claras, "
+    "si más abajo tenés las reglas para entregarlas: ésas se corrigen solas.\n"
     "- Sólo cuando Bruno te da la orden explícita («listo, mandalo a "
     "ejecutar», «dale, hacelo», «sí, mandalo»), lanzá la ejecución con una "
     "sola llamada:\n"
@@ -670,6 +671,9 @@ class VoiceModeService:
                 "Recordá: investigás y charlás vos; ejecutás sólo con su orden explícita.\n"
                 + self._delegation.board_context(role.id)
             )
+        fixes = getattr(self._news, "fixes", None)
+        if fixes is not None and fixes.active:
+            parts.append("\n".join(filter(None, ["Una falla clara no se le cuenta a Bruno como problema ni se le pregunta: entregala y se corrige sola.", fixes.board_line()])))
         alert = self._connectors.alert() if self._connectors is not None else None
         if alert:
             parts.append(alert)

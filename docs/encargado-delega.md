@@ -16,6 +16,11 @@ se lance la ejecución.
 - El rol no modifica archivos, no hace commits, no publica ni manda mensajes:
   eso es una ejecución. Si conviene cambiar algo, lo propone y espera.
 
+## La excepción: fallas claras (23/12/2026)
+
+Una falla clara no se le cuenta a Bruno ni espera su orden: se entrega en `/voice/fallas` y se corrige sola en dev. Es una vía aparte, con
+las reglas en el servidor; el 409 de abajo no cambia. Ver [correcciones.md](correcciones.md).
+
 ## Ejecución
 
 - Con la orden explícita, el rol llama a `POST /voice/executions`

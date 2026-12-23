@@ -91,10 +91,10 @@ class FakeBridge:
     def get_session(self, session_id: str):
         return self.sessions.get(session_id)
 
-    def submit_message(self, message, *, session_id, execution_message):
+    def submit_message(self, message, *, session_id, execution_message, codex_options=None):
         job = _Job(self._id("j"), session_id)
         self.jobs[job.id] = job
-        self.submitted.append({"message": message, "session_id": session_id, "exec": execution_message, "job": job.id})
+        self.submitted.append({"message": message, "session_id": session_id, "exec": execution_message, "job": job.id, "guarded": bool(codex_options and codex_options.guarded)})
         self.messages.setdefault(session_id, []).append(_Message(self._id("m"), "user", message))
         self.messages[session_id].append(_Message(self._id("m"), "assistant", "", status="pending"))
         self.sessions[session_id].active_agent_run_id = "run"

@@ -199,6 +199,7 @@ class NoveltyDesk:
         self._reminded: datetime | None = None
         self.radar = None  # El radar tecnológico, si está configurado.
         self.hunt = None  # La búsqueda propia (hunt.py), si está configurada.
+        self.fixes = None  # Las fallas que se corrigen solas (fixes.py), si está configurado.
         self.budget = None  # El regulador (backend/app/budget), si está configurado.
         self._scout: tuple[datetime | None, dict] = (None, {})
 
@@ -230,7 +231,8 @@ class NoveltyDesk:
         return RULES.format(url=url, role=role) + "\n" + MEMORY_RULES.format(url=url, role=role) + (
             "\n" + BUDGET_RULES.format(url=url, role=role) if self.budget is not None and self.budget.active else "") + (
             "\n" + RADAR_RULES.format(url=url, role=role) if self.radar is not None and self.radar.active else "") + (
-            "\n" + HUNT_RULES.format(url=url, role=role) if self.hunt is not None and self.hunt.active else "")
+            "\n" + HUNT_RULES.format(url=url, role=role) if self.hunt is not None and self.hunt.active else "") + (
+            "\n" + self.fixes.rules(role) if self.fixes is not None and self.fixes.active else "")
 
     def _cap(self) -> int:
         try:
@@ -350,6 +352,8 @@ class NoveltyDesk:
             what = title if kind == "compromiso" else f"{who} ya no espera tu respuesta: {question}" if question else title
             # Las preguntas salen todas del encargado: un solo aviso con la lista, no uno por rol.
             rows.append({"uid": id, "role": role if state == CLOSED else "encargado", "level": NORMAL,
+                         # Lo que se pregunta no se repite más abajo como pendiente, en el mismo resumen.
+                         "about": uid("bridge" if kind == "decision" else "compromisos", target, "") if state == PROPOSED else None,
                          "topic": ASKS if state == PROPOSED else "compromisos:cierres" if kind == "compromiso" else "bridge:cierres",
                          "title": (f"Di por cumplido: {what}" if kind == "compromiso" else what) if state == CLOSED else
                          f"Parece hecho: {title}" if kind == "compromiso" else f"Puede que esto ya esté: {title}",
