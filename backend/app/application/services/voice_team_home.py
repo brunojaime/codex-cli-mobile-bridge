@@ -122,6 +122,10 @@ class RemoteTeam:
         """Lo que espera a Bruno en esa máquina."""
         return [run for run in self._call("GET", "/runs/overview")["runs"] if run.get("pending")]
 
+    def informed(self) -> list[dict]:
+        """Lo que allá siguió sin que nadie contestara."""
+        return self._call("GET", "/voice/permissions")["informados"]
+
     def answer(self, job_id: str, request_id: str, decision: dict) -> bool:
         quote = urllib.parse.quote
         try:

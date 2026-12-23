@@ -1012,29 +1012,31 @@ class DelegationService:
 
     def _answer_unattended(self, data: dict, record: dict) -> None:
         """Un permiso o una pregunta que nadie contesta no puede dejar colgada la ejecución ni el reinicio del Bridge."""
-        job, waiting = next(((j, a) for j in self._live_jobs(record) for a in j.activities or []
-                             if a.get("status") == "waiting" and a.get("interaction")), (None, None))
-        if waiting is None:
-            if record.pop("asked", None):
-                data["_dirty"] = True
-            return
-        request_id = json.loads(waiting["interaction"])["request_id"]
-        asked = record.get("asked") or {}
-        if asked.get("id") != request_id:
-            record["asked"] = asked = {"id": request_id, "since": _iso(self._now())}
+        # Una pregunta o un plan los contesta Bruno y nadie más. Cada permiso cuenta desde que se pidió, haya lo que haya adelante.
+        waiting = [(job, json.loads(a["interaction"])["request_id"]) for job in self._live_jobs(record) for a in job.activities or []
+                   if a.get("status") == "waiting" and a.get("interaction") and a.get("kind", "permission") == "permission"]
+        before = record.get("asked") or {}
+        asked = {request: before.get(request) or _iso(self._now()) for _, request in waiting}
+        for job, request in waiting:
+            if self._now() - (_parse(asked[request]) or self._now()) < ANSWER_WITHIN:
+                continue
+            try:
+                denied = self._messages.respond_interaction(job.id, request, {"action": "deny", "message": UNANSWERED})
+            except (LookupError, ValueError, AttributeError):
+                continue
+            if not denied:  # Lo contestó Bruno justo antes.
+                continue
+            asked.pop(request)
+            record["unanswered"] = int(record.get("unanswered") or 0) + 1
             data["_dirty"] = True
-        # Una pregunta o un plan los contesta Bruno y nadie más.
-        if waiting.get("kind", "permission") != "permission" or self._now() - (_parse(asked["since"]) or self._now()) < ANSWER_WITHIN:
-            return
-        try:
-            self._messages.respond_interaction(job.id, request_id, {"action": "deny", "message": UNANSWERED})
-        except (ValueError, AttributeError):
-            return
-        record.pop("asked", None)
-        record["unanswered"] = int(record.get("unanswered") or 0) + 1
-        data["_dirty"] = True
-        if self.on_unanswered is not None:
-            self.on_unanswered(job.id, request_id)
+            if self.on_unanswered is not None:
+                self.on_unanswered(job.id, request)
+        if asked != before:
+            data["_dirty"] = True
+        if asked:
+            record["asked"] = asked
+        else:
+            record.pop("asked", None)
 
     # -- novedades de afuera ---------------------------------------------------------
     def waiting_for(self, fact: str, text: str) -> list[dict]:

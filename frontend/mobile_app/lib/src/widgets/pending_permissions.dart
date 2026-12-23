@@ -52,7 +52,12 @@ class _PendingPermissionsState extends State<PendingPermissions> {
           if (board.waiting.isNotEmpty) _title('Necesita permiso'),
           for (final item in board.waiting) _tile(c, item),
           if (c.permissionsNote != null || missing)
-            _title(c.permissionsNote ?? 'Ese pedido ya se resolvió.'),
+            _title(c.permissionsNote ??
+                switch (c.permissionsKnown) {
+                  true => 'Ese pedido ya se resolvió.',
+                  false => 'No pude consultar el pedido. Sigo probando.',
+                  null => 'Buscando el pedido…',
+                }),
           if (board.informed.isNotEmpty) ...<Widget>[
             _title('Siguió sin tu respuesta'),
             for (final item in board.informed.take(3))

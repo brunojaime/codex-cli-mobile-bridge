@@ -522,18 +522,30 @@ class VoiceModeController extends ChangeNotifier {
   /// Permissions, questions and plans that wait for Bruno (oldest first).
   PermissionBoard permissions = const PermissionBoard();
   String? permissionsNote;
+
+  /// Whether the last look worked; null before the first one.
+  bool? permissionsKnown;
+  int _permissionsAsk = 0;
+  int _permissionsFrom = 0;
   final Set<String> _answeringPermissions = <String>{};
   bool isAnsweringPermission(String id) => _answeringPermissions.contains(id);
 
   Future<void> refreshPermissions() async {
+    final asked = ++_permissionsAsk;
     try {
       final fresh = await _backend.permissions();
-      if (_disposed) return;
+      // An older look, or one from before the last tap, would bring back what was already answered.
+      if (_disposed || asked < _permissionsFrom) return;
+      _permissionsFrom = asked;
       permissions = fresh;
+      permissionsKnown = true;
       if (fresh.waiting.isNotEmpty) resultsSupported = true;
       _notify();
     } catch (_) {
       // Keep what is on screen: not knowing is not «nothing waits».
+      if (_disposed || asked < _permissionsFrom) return;
+      permissionsKnown = false;
+      _notify();
     }
   }
 
@@ -546,6 +558,7 @@ class VoiceModeController extends ChangeNotifier {
     var answered = false;
     try {
       answered = await _backend.answerPermission(item.id, decision);
+      _permissionsFrom = ++_permissionsAsk;
       permissions = PermissionBoard(
           waiting: permissions.waiting.where((p) => p.id != item.id).toList(),
           informed: permissions.informed);
