@@ -408,6 +408,7 @@ def resolve_android_sdk_root(
     candidates.extend(
         (
             Path.home() / "Android/Sdk",
+            Path.home() / "Library/Android/sdk",  # macOS, Android Studio
             Path.home() / ".local/share/android-sdk",
             Path("/opt/android-sdk"),
         )
