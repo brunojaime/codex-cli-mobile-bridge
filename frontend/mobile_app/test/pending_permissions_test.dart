@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -18,7 +19,15 @@ class _Backend extends FakeBackend {
   bool waiting = true;
 
   @override
-  Future<PermissionBoard> permissions() async => board;
+  Future<PermissionBoard> permissions() async {
+    if (down) throw const SocketException('sin red');
+    final answer = board;
+    await hold?.future;
+    return answer;
+  }
+
+  bool down = false;
+  Completer<void>? hold;
 
   @override
   Future<bool> answerPermission(String id, InteractionDecision decision) async {
@@ -127,6 +136,35 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await _open(tester, _Backend(), permissionId: 'a');
     expect(find.text('Ese pedido ya se resolvió.'), findsOneWidget);
+  });
+
+  testWidgets('sin conexión no dice que se resolvió, y al volver lo muestra',
+      (tester) async {
+    final backend = _Backend()
+      ..down = true
+      ..board = PermissionBoard(waiting: <PendingPermission>[_ask('a')]);
+    final controller = await _open(tester, backend, permissionId: 'a');
+    expect(find.text('Ese pedido ya se resolvió.'), findsNothing);
+    expect(find.textContaining('No pude consultar'), findsOneWidget);
+    backend.down = false;
+    await controller.refreshPermissions();
+    await tester.pump();
+    expect(find.textContaining('No pude consultar'), findsNothing);
+    expect(find.textContaining('rm -f'), findsOneWidget);
+  });
+
+  testWidgets('una consulta anterior al toque no lo hace reaparecer',
+      (tester) async {
+    final backend = _Backend()
+      ..board = PermissionBoard(waiting: <PendingPermission>[_ask('a')]);
+    final controller = await _open(tester, backend);
+    backend.hold = Completer<void>();
+    final old = controller.refreshPermissions();
+    await controller.answerPermission(
+        _ask('a'), const InteractionDecision.deny());
+    backend.hold!.complete();
+    await old;
+    expect(controller.permissions.waiting, isEmpty);
   });
 
   testWidgets('si ya se contestó en otro lado, lo dice', (tester) async {

@@ -6,18 +6,24 @@ del regulador de cupo. Acá viven las fuentes, lo ya visto, las búsquedas hecha
 from __future__ import annotations
 
 import html
+import http.client
+import ipaddress
 import json
 import logging
 import re
+import socket
 import sqlite3
+import ssl
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable
 
@@ -34,6 +40,9 @@ OPEN, TRYING, ADOPTED = "abierta", "probando", "adoptada"                 # En q
 FREE, SEED = "libre", "semilla"
 PER_VENDOR, BATCH, LATE = 2, 40, timedelta(days=7)
 MAX_BYTES = 25_000_000
+IN_QUEUE = ("lista", "corriendo", "en_pausa")                              # Estados de la cola del regulador que todavía ocupan lugar.
+BLOCKED = re.compile(r"verify (?:that )?you are|are you a (?:human|robot)|just a moment|attention required|access denied|captcha|enable javascript|security check|"
+                     r"under maintenance|be right back|temporarily unavailable|mantenimiento|volvemos (?:pronto|enseguida)", re.I)
 FAILS_TO_TELL = 3
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 AGENT = "Mozilla/5.0 (compatible; lector-de-novedades/1.0)"
@@ -81,9 +90,43 @@ def address(kind: str, url: str) -> str:
     return url
 
 
+def public_ip(host: str) -> str:
+    """La IP a la que se conecta. Cualquier respuesta que no sea pública (esta máquina, la red de casa, Tailscale) corta."""
+    found = [info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)]
+    for text in found:
+        ip = ipaddress.ip_address(text.partition("%")[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if not ip.is_global or ip.is_multicast or getattr(ip, "sixtofour", None) or getattr(ip, "teredo", None):
+            raise ValueError("no es una dirección pública")
+    return found[0]
+
+
+class _PublicHTTPS(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        # Se conecta a la IP revisada, no al nombre: entre una cosa y la otra el nombre podría cambiar.
+        self.sock = self._context.wrap_socket(socket.create_connection((public_ip(self.host), self.port), self.timeout), server_hostname=self.host)
+
+
+class _OnlyHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(_PublicHTTPS, request, context=ssl.create_default_context())
+
+
+class _StayHTTPS(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise ValueError("redirige a una dirección que no es https")
+        return super().redirect_request(request, fp, code, msg, headers, newurl)
+
+
+_WEB = urllib.request.OpenerDirector()
+for _handler in (_OnlyHTTPS(), _StayHTTPS(), urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
+    _WEB.add_handler(_handler)
+
+
 def fetch(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": AGENT, "Accept": "*/*"})
-    with urllib.request.urlopen(request, timeout=20) as answer:  # noqa: S310 - sólo https, se valida al sumar la fuente.
+    with _WEB.open(request, timeout=20) as answer:
         body = answer.read(MAX_BYTES + 1)
     if len(body) > MAX_BYTES:
         raise ValueError("demasiado grande")
@@ -104,7 +147,35 @@ def _when(text: str | None) -> datetime | None:
 
 
 def _text(value: str | None) -> str:
-    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", html.unescape(value or ""))).split())
+    return " ".join(html.unescape(re.sub(r"<[^<>]+>", " ", html.unescape(value or ""))).split())
+
+
+class _Outline(HTMLParser):
+    """Títulos y puntos de lista, en una sola recorrida."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.titles: list[str] = []
+        self.points: list[str] = []
+        self._into, self._words = None, []
+
+    def _cut(self) -> None:
+        if self._into is not None:
+            self._into.append(" ".join(" ".join(self._words).split()))
+        self._into, self._words = None, []
+
+    def handle_starttag(self, tag, attrs) -> None:
+        if tag in ("h1", "h2", "h3", "h4", "li"):
+            self._cut()
+            self._into = self.points if tag == "li" else self.titles
+
+    def handle_endtag(self, tag) -> None:
+        if tag in ("h1", "h2", "h3", "h4", "li"):
+            self._cut()
+
+    def handle_data(self, data) -> None:
+        if self._into is not None:
+            self._words.append(data)
 
 
 def parse(kind: str, name: str, body: bytes) -> list[dict]:
@@ -116,17 +187,22 @@ def parse(kind: str, name: str, body: bytes) -> list[dict]:
     if kind == "html":
         # Títulos y puntos de lista, de una página o de su versión en Markdown.
         page = body.decode("utf-8", "replace")
-        titles = [_text(t) for t in re.findall(r"<h[1-4][^>]*>(.*?)</h[1-4]>", page, re.S | re.I)]
-        points = [_text(t) for t in re.findall(r"<li[^>]*>(.*?)</li>", page, re.S | re.I)]
+        if len(page) > 6_000_000:
+            raise ValueError("demasiado grande")
+        outline = _Outline()
+        outline.feed(page)
+        titles, points = outline.titles, outline.points
         if not titles:
-            page = re.sub(r"\]\([^)]*\)", "]", html.unescape(page.partition("<pre")[2].partition(">")[2] or page))
-            points = [_text(t) for t in re.findall(r"^ *[-*] +(.+)$", page, re.M)]
+            page = re.sub(r"\]\([^)\n]{0,1500}\)", "]", html.unescape(page.partition("<pre")[2].partition(">")[2] or page))
+            points = [_text(t) for t in re.findall(r"^ *[-*] +(\S.*)$", page, re.M)]
             # El título suele ser sólo una fecha: va con lo primero que dice abajo.
-            titles = [" ".join(_text(f"{head}: {body}" if body.strip() else head).split())[:200] for head, body in re.findall(r"^#{1,4} +(.+)\n((?:(?!#|\s*[-*] ).*\n?){0,6})", page, re.M)]
+            titles = [" ".join(_text(f"{head}: {body}" if body.strip() else head).split())[:200] for head, body in re.findall(r"^#{1,4} +(\S.*)\n((?:(?!#|\s*[-*] ).*\n?){0,6})", page, re.M)]
         lines = [t for t in titles if len(t) > 8] + [t for t in points if len(t) >= 40]
+        if len(lines) < 12 and any(BLOCKED.search(t) for t in titles[:3] + lines[:3]):
+            raise ValueError("devolvió una página de bloqueo o mantenimiento")
         found = [{"key": plain(t)[:300], "title": t, "url": "", "at": None, "detail": ""} for t in dict.fromkeys(lines)]
     else:
-        if b"<!ENTITY" in body:
+        if b"<!ENTITY" in body.replace(b"\0", b""):
             raise ValueError("XML con entidades")
         found = []
         for node in (n for n in ET.fromstring(body).iter() if n.tag.rpartition("}")[2] in ("item", "entry")):
@@ -147,8 +223,9 @@ def parse(kind: str, name: str, body: bytes) -> list[dict]:
 # -- el radar -----------------------------------------------------------------------------
 class Radar:
     def __init__(self, *, path: Path, config: Callable[[], dict], now: Callable[[], datetime], queue: Callable[..., object] | None = None,
+                 state: Callable[[str], str | None] = lambda _id: IN_QUEUE[0],
                  notify: Callable[[dict], None] = lambda _p: None, get: Callable[[str], bytes] = fetch, url: str = "http://127.0.0.1:8000") -> None:
-        self._config, self._now, self._queue, self._notify, self._get, self._url = config, now, queue, notify, get, url
+        self._config, self._now, self._queue, self._state, self._notify, self._get, self._url = config, now, queue, state, notify, get, url
         self._lock, self._reading = threading.RLock(), threading.Lock()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path, timeout=10, check_same_thread=False, isolation_level=None)
@@ -180,21 +257,38 @@ class Radar:
             row = self._db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
 
+    @contextmanager
+    def _whole(self):
+        """Todo o nada."""
+        with self._lock:
+            self._db.execute("BEGIN")
+            try:
+                yield
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
+
     # -- fuentes -------------------------------------------------------------------
     def add_source(self, *, name: str, kind: str, url: str, front: str = "otros", why: str = "", origin: str = "radar", id: str | None = None) -> dict:
         name, url, front = clean(name, 80), (url or "").strip(), front if front in FRONTS else "otros"
         if kind not in KINDS or not name:
             raise BadCard("La fuente necesita nombre y un tipo conocido.")
         target = address(kind, url)
-        host = urllib.parse.urlsplit(target).hostname or ""
-        if not url or not target.startswith("https://") or "." not in host or re.fullmatch(r"[\d.:\[\]]+", host) or host.endswith((".local", ".internal", ".ts.net")) or "@" in urllib.parse.urlsplit(target).netloc:
+        try:
+            host = (urllib.parse.urlsplit(target).hostname or "").rstrip(".")
+        except ValueError:
+            host = ""
+        # Con nombre y terminación de letras. Lo que diga ese nombre se comprueba al conectarse (public_ip).
+        if (not target.startswith("https://") or not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+", host) or host.endswith((".local", ".localhost", ".internal", ".ts.net"))
+                or urllib.parse.urlsplit(target).netloc.rstrip(".").lower() != host):
             raise BadCard("La fuente tiene que ser una dirección pública https.")
         if kind == "github" and not re.fullmatch(r"[\w.-]+/[\w.-]+", url):
             raise BadCard("De GitHub va «dueño/proyecto».")
         with self._lock:
             old = self._db.execute("SELECT * FROM sources WHERE url=? AND kind=?", (url, kind)).fetchone()
             if old:
-                self._db.execute("UPDATE sources SET silenced=0 WHERE id=?", (old["id"],))
+                self._db.execute("UPDATE sources SET silenced=0, last_ok=NULL WHERE id=?", (old["id"],))
                 return dict(old)
             id = id or mark("fuente", kind, url)[:10]
             self._db.execute("INSERT INTO sources(id,name,front,kind,url,why,origin,added) VALUES(?,?,?,?,?,?,?,?)", (id, name, front, kind, url, clean(why, 200), origin, iso(self._now())))
@@ -230,8 +324,10 @@ class Radar:
             with ThreadPoolExecutor(8) as pool:
                 results = list(pool.map(one, due))
             fresh, failed = [], []
-            with self._lock:
+            with self._whole():
                 for source, items, error in results:
+                    if items is not None and source["kind"] == "html" and source["last_ok"] and self._stranger(source["id"], items):
+                        items, error = None, "la página no se parece a la que se venía leyendo"
                     if items is None:
                         failed.append({"fuente": source["name"], "motivo": error})
                         self._db.execute("UPDATE sources SET last_try=?, fails=fails+1, error=? WHERE id=?", (iso(now), error, source["id"]))
@@ -255,6 +351,11 @@ class Radar:
             self._tell_broken()
             return out
 
+    def _stranger(self, source: str, items: list[dict]) -> bool:
+        """Una página que no conserva nada de lo leído antes es otra página: un bloqueo, un error o un rediseño. Volver a sumarla la acepta."""
+        before = self._db.execute("SELECT COUNT(*) FROM items WHERE source=?", (source,)).fetchone()[0]
+        return before >= 3 and not any(self._db.execute("SELECT 1 FROM items WHERE id=?", (mark(source, i["key"]),)).fetchone() for i in items)
+
     def _wake(self, now: datetime) -> None:
         """Lo que se observa vuelve cuando llega su fecha."""
         for card in self._db.execute("SELECT * FROM cards WHERE verdict=? AND until IS NOT NULL AND until<=?", (WATCH, now.astimezone(ART).date().isoformat())).fetchall():
@@ -276,16 +377,26 @@ class Radar:
         if now.hour < int(rule["hora"]) or self._meta("leido") == today and self._meta("abierta") == week:
             return
         if self._meta("leido") != today:
-            self._meta("leido", today)
             self.read()
+            self._enqueue()
             pending = self.pending()
-            if pending:
+            # Una sola evaluación abierta, y otra nueva sólo si entró algo desde la última o quedó mucho afuera.
+            open_one = self._meta("evaluacion")
+            newest = self._newest()
+            if pending and not (open_one and self._state(open_one) in IN_QUEUE) and (newest > (self._meta("evaluado") or "") or len(pending) == BATCH):
+                self._meta("evaluacion", f"radar-{today}")
+                self._meta("evaluado", newest)
                 self._work(f"radar-{today}", f"Radar: evaluar {len(pending)} novedades de tecnología", "Son nuevas en las fuentes que seguimos.",
                            "Fuentes del radar, sin evaluar", "chico", "Cada novedad quedó en una ficha (probar, observar o descartar con motivo) o marcada como vista, y lo que vence o toca seguridad va primero.")
+            self._meta("leido", today)  # Al final: un corte en el medio se retoma.
         if self._meta("abierta") != week and now.weekday() >= int(rule["dia_abierta"]):
-            self._meta("abierta", week)
             self._work(f"abierta-{week}", f"Radar: pasada abierta de la semana {week}", "Buscar lo que nadie nombró: necesidades de comercios y del estudio, no marcas.", "docs/radar.md, pasada abierta", "medio",
                        "La pasada quedó entregada al Bridge y aceptada, con sus búsquedas, el origen de cada ficha y un resumen corto.")
+            self._meta("abierta", week)
+
+    def _newest(self) -> str:
+        with self._lock:
+            return self._db.execute("SELECT MAX(seen) FROM items WHERE state=?", (NEW,)).fetchone()[0] or ""
 
     def _work(self, id: str, title: str, why: str, evidence: str, size: str, done: str) -> str | None:
         if self._queue is None:
@@ -328,15 +439,25 @@ class Radar:
         return keep | {"otras_fuentes": [str(u) for u in raw.get("otras_fuentes") or [] if str(u).startswith("https://")][:5], "urgente": bool(raw.get("urgente")),
                        "esfuerzo": raw["esfuerzo"] if raw.get("esfuerzo") in ("chico", "medio", "grande") else "medio"}
 
+    @staticmethod
+    def _key(card: dict) -> str:
+        return mark("ficha", plain(card["titulo"]), plain(card["proveedor"]))[:12]
+
     def deliver(self, body: dict) -> dict:
         """Entra una pasada entera o no entra: las reglas de exploración, reparto y fuentes se comprueban acá."""
+        for part in ("fichas", "busquedas", "fuentes"):
+            if not isinstance(body.get(part) or [], list) or not all(isinstance(x, dict) for x in body.get(part) or []):
+                raise BadCard(f"«{part}» tiene que ser una lista de objetos.")
+        if not isinstance(body.get("vistas") or [], list):
+            raise BadCard("«vistas» tiene que ser una lista de ids.")
         cards = [self._card(c) for c in body.get("fichas") or []]
-        searches = [s for s in body.get("busquedas") or [] if isinstance(s, dict) and str(s.get("busqueda") or "").strip() and s.get("tipo") in (FREE, SEED)]
-        run, wide = clean(str(body.get("pasada") or ""), 60), bool(body.get("abierta"))
+        searches = list({plain(str(s["busqueda"])): s for s in body.get("busquedas") or [] if str(s.get("busqueda") or "").strip() and s.get("tipo") in (FREE, SEED)}.values())
+        run = clean(str(body.get("pasada") or ""), 60)
+        wide = bool(body.get("abierta")) or plain(run).startswith("abierta")
         if not run:
             raise BadCard("Falta el nombre de la pasada.")
         free, own = sum(s["tipo"] == FREE for s in searches), sum(c["origen"] == "radar" for c in cards)
-        with self._lock:
+        with self._whole():
             known = {plain(r["query"]) for r in self._db.execute("SELECT query FROM searches WHERE run<>?", (run,))}
             repeated = [s["busqueda"] for s in searches if plain(s["busqueda"]) in known]
             if wide:
@@ -346,24 +467,26 @@ class Radar:
                     raise BadCard(f"Lo encontrado por el radar: {own} de {len(cards)} fichas; tiene que ser al menos la mitad.")
                 if len(repeated) * 2 > len(searches):
                     raise BadCard("Más de la mitad de las búsquedas ya se hicieron en otra pasada: cambialas.")
-            vendors: dict[str, int] = {}
-            for c in cards:
-                if c["veredicto"] == TRY:
-                    vendors[plain(c["proveedor"])] = vendors.get(plain(c["proveedor"]), 0) + 1
-            crowded = [v for v, n in vendors.items() if n > PER_VENDOR]
+            # Por pasada, aunque se entregue en partes.
+            vendors: dict[str, set] = {}
+            for vendor, key in [*((r["vendor"], r["id"]) for r in self._db.execute("SELECT vendor,id FROM cards WHERE run=? AND verdict=?", (run, TRY))),
+                                *((c["proveedor"], self._key(c)) for c in cards if c["veredicto"] == TRY)]:
+                vendors.setdefault(plain(vendor), set()).add(key)
+            crowded = [v for v, found in vendors.items() if len(found) > PER_VENDOR]
             if crowded:
                 raise BadCard(f"Más de {PER_VENDOR} propuestas de un mismo proveedor: {', '.join(crowded)}.")
             now, new, skipped, urgent = iso(self._now()), [], [], []
             for c in cards:
-                key = mark("ficha", plain(c["titulo"]), plain(c["proveedor"]))[:12]
+                key = self._key(c)
                 old = self._db.execute("SELECT * FROM cards WHERE id=?", (key,)).fetchone()
                 if old and not (c.get("cambio") or old["verdict"] == WATCH and c["veredicto"] != WATCH):
                     skipped.append(c["titulo"])  # Ya evaluado: vuelve sólo si cambió algo.
                     continue
+                busy = old["work"] if old and old["work"] and c["veredicto"] == TRY and self._state(old["work"]) in IN_QUEUE else None
                 until = c.get("volver_a_mirar") or ""
                 until = until if DATE.fullmatch(until) else None
                 self._db.execute("INSERT OR REPLACE INTO cards VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                                 (key, c["titulo"], c["proveedor"], c["veredicto"], OPEN, until, c["origen"], int(c["urgente"]), json.dumps(c, ensure_ascii=False), run, old["created"] if old else now, now, None, None))
+                                 (key, c["titulo"], c["proveedor"], c["veredicto"], old["state"] if busy else OPEN, until, c["origen"], int(c["urgente"]), json.dumps(c, ensure_ascii=False), run, old["created"] if old else now, now, None, busy))
                 new.append(key)
                 if c["urgente"]:
                     urgent.append(c)
@@ -378,7 +501,7 @@ class Radar:
                     skipped.append(f"fuente {clean(str(f.get('nombre')), 40)}: {exc}")
             out = {"fichas": len(new), "repetidas": skipped, "busquedas": len(searches), "exploracion_libre": free, "encontradas_por_el_radar": own, "fuentes_nuevas": added}
             self._db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?)", (run, "abierta" if wide else "novedades", now, json.dumps(out, ensure_ascii=False)))
-            self._enqueue()
+        self._enqueue()
         for c in urgent:
             self._send("urgente", f"Tecnología, urgente: {c['titulo']}", f"{c['que_es']} {c['motivo']}", c["titulo"], URGENT)
         if wide and new:
@@ -398,16 +521,23 @@ class Radar:
 
     def _enqueue(self) -> None:
         """Las que hay que probar, a la cola visible; de a tres abiertas, primero lo urgente y lo chico."""
-        busy = self._db.execute("SELECT COUNT(*) FROM cards WHERE work IS NOT NULL AND state IN (?,?)", (OPEN, TRYING)).fetchone()[0]
+        with self._lock:
+            self._line_up()
+
+    def _line_up(self) -> None:
+        # Lo que Bruno sacó, se frenó o terminó sin anotarse no ocupa lugar.
+        busy = sum(self._state(r["work"]) in IN_QUEUE for r in self._db.execute("SELECT work FROM cards WHERE work IS NOT NULL AND verdict=? AND state IN (?,?)", (TRY, OPEN, TRYING)))
         size = {"chico": 0, "medio": 1, "grande": 2}
         rows = sorted((dict(r) for r in self._db.execute("SELECT * FROM cards WHERE verdict=? AND state=? AND work IS NULL", (TRY, OPEN))),
                       key=lambda r: (not r["urgent"], size[json.loads(r["body"])["esfuerzo"]], r["created"]))
         for row in rows[:max(0, 3 - busy)]:
             c = json.loads(row["body"])
-            work = self._work(f"prueba-{row['id']}", f"Radar: probar {c['titulo']}", f"{c['que_es']} Para {c['para']}. En contra: {c['objecion']}", f"Ficha {row['id']} del radar, con su fuente oficial", c["esfuerzo"],
+            turn = int(self._meta(f"intento:{row['id']}") or 0) + 1  # Una ficha que vuelve porque algo cambió se prueba de nuevo.
+            work = self._work(f"prueba-{row['id']}" + (f"-{turn}" if turn > 1 else ""), f"Radar: probar {c['titulo']}", f"{c['que_es']} Para {c['para']}. En contra: {c['objecion']}", f"Ficha {row['id']} del radar, con su fuente oficial", c["esfuerzo"],
                               f"{c['prueba']} Medido contra lo actual, en dev, y el resultado anotado en la ficha.")
             if work:
                 self._db.execute("UPDATE cards SET work=? WHERE id=?", (work, row["id"]))
+                self._meta(f"intento:{row['id']}", str(turn))
 
     def settle(self, id: str, state: str, outcome: str) -> dict:
         """Cómo terminó una prueba. Lo adoptado se cuenta; lo descartado queda con su motivo."""
@@ -440,7 +570,7 @@ class Radar:
             c = json.loads(r["body"])
             full = {"ficha": c} if everything else {}
             return {"id": r["id"], "titulo": r["title"], "que_es": c["que_es"], "para": c["para"], "origen": "la encontró el radar solo" if r["origin"] == "radar" else "salió de algo que nombró Bruno o el equipo",
-                    "fuente": c.get("fuente_oficial"), "motivo": c["motivo"], "resultado": r["outcome"], "volver_a_mirar": c.get("volver_a_mirar"), "en_cola": bool(r["work"]), **full}
+                    "fuente": c.get("fuente_oficial"), "motivo": c["motivo"], "resultado": r["outcome"], "volver_a_mirar": c.get("volver_a_mirar"), "en_cola": bool(r["work"]) and self._state(r["work"]) in IN_QUEUE, **full}
 
         pick = lambda test, n: [line(r) for r in cards if test(r)][: 400 if everything else n]  # noqa: E731
         return {"activo": self.active, "urgente": pick(lambda r: r["urgent"] and r["state"] == OPEN and r["verdict"] != NO, 5), "adoptado": pick(lambda r: r["state"] == ADOPTED, 5),

@@ -136,3 +136,31 @@ def test_the_phone_gets_an_id_it_accepts_and_an_answered_one_is_withdrawn(tmp_pa
     d.desk.answer(rows[0][2], {"action": "deny"})
     assert ask_for_push(state, rows[0][2]) is None
     assert sqlite3.connect(base).execute("SELECT cancelled_at FROM bridge_push_events WHERE session_id='s1'").fetchone()[0]
+
+
+def test_a_warning_that_fails_is_tried_again_and_the_night_s_rings_in_the_morning(tmp_path):
+    night = datetime(2026, 12, 24, 4, tzinfo=timezone.utc)
+    d = desk(tmp_path, automatic=True, at=night)
+    d.cards = [card(kind="question", tool="AskUserQuestion")]
+    d.desk.tick()
+    assert d.told == []
+    d.clock[0] = night + timedelta(hours=8)
+    ring, d.desk._notify = d.desk._notify, lambda a: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))
+    d.desk.tick()
+    d.desk._notify = ring
+    d.desk.tick(), d.desk.tick()
+    assert len(d.told) == 1
+
+
+def test_what_the_other_machine_went_on_without_is_informed_here(tmp_path):
+    d, there = desk(tmp_path / "mac"), desk(tmp_path / "lenovo")
+    there.desk._sources = list
+    there.cards = d.team.cards = [card("jl", "rl"), card("jl", "r2")]
+    there.desk.tick(), d.desk.tick()
+    d.team.informed = lambda: there.desk.view()["informados"]
+    there.desk.skipped("jl", "rl")
+    there.cards = d.team.cards = []
+    there.desk.tick(), d.desk.tick()
+    view = d.desk.view()
+    assert view["esperan"] == [] and [i["interaction"]["request_id"] for i in view["informados"]] == ["rl"]
+    assert view["informados"][0]["origin_label"] == "Lenovo"

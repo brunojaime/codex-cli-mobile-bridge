@@ -184,6 +184,11 @@ class Governor:
                              (id, *(fields[k] for k in ("title", "why", "evidence", "done")), size, project or self._rule()["proyecto"], source, READY, prio, iso(self._now())))
             return dict(self._db.execute("SELECT * FROM queue WHERE id=?", (id,)).fetchone())
 
+    def state(self, id: str) -> str | None:
+        with self._lock:
+            row = self._db.execute("SELECT state FROM queue WHERE id=?", (id,)).fetchone()
+        return row["state"] if row else None
+
     def change(self, id: str, action: str) -> dict:
         with self._lock:
             self.follow()
