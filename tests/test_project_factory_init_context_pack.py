@@ -3,8 +3,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 from backend.app.application.services.project_factory_generator_service import (
     ProjectFactoryGeneratedFile,
     ProjectFactoryGenerationResult,
@@ -224,12 +222,8 @@ def test_context_pack_redacts_secrets_from_json_markdown_and_state(
 
 
 def test_business_prompts_consume_context_pack_without_recreating_setup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.setenv(
-        "VISUAL_UX_POLISH_SKILL_PATH",
-        str(Path(__file__).parent / "fixtures/visual-ux-polish/SKILL.md"),
-    )
     service = _service(tmp_path)
     job = _ready_job(service)
     completed = service.run_llm_context_pack_phase(job.id)

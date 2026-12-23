@@ -5,6 +5,7 @@ PROJECTS_ROOT, …). Sin esto, las pruebas que construyen ``Settings()`` abren
 la base real de ese Bridge y le aplican migraciones.
 """
 import os
+from pathlib import Path
 
 from backend.app.application.services.script_environment import script_environment
 from backend.app.infrastructure.config.settings import Settings
@@ -22,3 +23,8 @@ Settings.model_config["env_file"] = None
 # Los scripts generados se prueban con el mismo ``python3`` que les da el Bridge:
 # el del sistema puede no traer PyYAML (macOS no lo trae).
 os.environ["PATH"] = script_environment()["PATH"]
+
+# La habilidad de diseño se instala por equipo; las pruebas usan una propia.
+os.environ["VISUAL_UX_POLISH_SKILL_PATH"] = str(
+    Path(__file__).parent / "fixtures/visual-ux-polish/SKILL.md"
+)
