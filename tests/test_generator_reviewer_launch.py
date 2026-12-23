@@ -250,8 +250,8 @@ def test_idempotency_across_concurrent_services_and_restart(rig):
         ("generator_prompt", "  "),
         ("reviewer_prompt", "x" * 12001),
         ("kickoff", ""),
-        ("source_session_id", str(uuid4())),
-        ("source_message_id", str(uuid4())),
+        ("source_session_id", "00000000-0000-4000-8000-000000000001"),
+        ("source_message_id", "00000000-0000-4000-8000-000000000002"),
         ("workspace_path", "/tmp"),
     ],
 )
