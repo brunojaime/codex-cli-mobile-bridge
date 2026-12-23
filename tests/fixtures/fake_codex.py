@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import time
 import json
+import os
 
 from prompt_text import said_by_user
 
@@ -11,6 +12,9 @@ def main() -> int:
     if len(sys.argv) < 2:
         print("Missing message.", file=sys.stderr)
         return 1
+
+    # Para las pruebas que necesitan encontrar el turno todavía en marcha.
+    time.sleep(float(os.environ.get("FAKE_CODEX_DELAY_SECONDS", "0")))
 
     message = sys.argv[-1]
     request = said_by_user(message)

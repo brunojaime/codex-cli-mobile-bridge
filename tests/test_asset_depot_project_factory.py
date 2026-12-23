@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-import pytest
 
 from fastapi.testclient import TestClient
 
@@ -69,12 +68,8 @@ def test_asset_depot_rejects_invalid_uploads(tmp_path: Path) -> None:
 
 
 def test_project_factory_promotes_asset_roles_and_preserves_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.setenv(
-        "VISUAL_UX_POLISH_SKILL_PATH",
-        str(Path(__file__).parent / "fixtures/visual-ux-polish/SKILL.md"),
-    )
     client = _client(tmp_path)
     draft_id = _create_draft(client)
     assets = {
