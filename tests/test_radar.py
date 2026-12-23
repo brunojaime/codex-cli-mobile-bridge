@@ -1,6 +1,7 @@
 """El radar tecnológico: lee sin modelo, no repite, dice qué no pudo leer y hace cumplir sus reglas de búsqueda."""
 from __future__ import annotations
 
+import sqlite3
 import time
 import urllib.error
 import urllib.request
@@ -199,7 +200,7 @@ def test_a_redirect_leaves_neither_https_nor_the_public_web():
     assert move("https://b.dev/x").full_url == "https://b.dev/x"  # Y esa conexión vuelve a pasar por public_ip.
 
 
-@pytest.mark.parametrize("body", [b"<h1>" * 200_000, b"<li>" * 200_000, b"<" * 800_000, b"## a\n" + b"](" * 300_000, b"# " + b" " * 400_000], ids=["h1", "li", "abiertos", "enlaces", "espacios"])
+@pytest.mark.parametrize("body", [b"<h1>" * 200_000, b"<li>" * 200_000, b"<" * 800_000, b"## a\n" + b"](" * 300_000, b"# " + b" " * 400_000, b"](" * 2_900_000, b"](x" * 1_900_000], ids=["h1", "li", "abiertos", "enlaces", "espacios", "enlaces6mb", "enlaces-largos"])
 def test_a_broken_page_does_not_freeze_the_bridge(body):
     start = time.monotonic()
     try:
@@ -296,3 +297,39 @@ def test_the_exploration_rules_cannot_be_dodged(tmp_path):
     d.radar.deliver({"pasada": "p", "fichas": [card(str(n), proveedor="Acme") for n in range(2)]})
     with pytest.raises(BadCard, match="mismo proveedor"):
         d.radar.deliver({"pasada": "p", "fichas": [card("9", proveedor="Acme")]})
+
+
+def test_a_failed_save_does_not_leave_the_radar_stuck(tmp_path):
+    d = radar(tmp_path)
+    d.radar._db.execute("PRAGMA busy_timeout=50")
+    other = sqlite3.connect(tmp_path / "radar.sqlite3", isolation_level=None)
+    other.execute("BEGIN")
+    other.execute("SELECT * FROM cards").fetchall()
+    with pytest.raises(sqlite3.OperationalError):
+        d.radar.deliver({"pasada": "p", "fichas": [card()]})
+    other.execute("COMMIT")
+    assert d.radar.deliver({"pasada": "p", "fichas": [card()]})["fichas"] == 1
+
+
+def test_a_queue_that_fails_once_does_not_lose_the_evaluation(tmp_path):
+    d = radar(tmp_path)
+    d.radar.add_source(name="A", kind="rss", url="https://a.dev/feed")
+    d.web["https://a.dev/feed"] = feed(("Algo nuevo", NOW))
+    work, d.radar._queue = d.radar._queue, lambda **k: (_ for _ in ()).throw(sqlite3.OperationalError("locked"))
+    with pytest.raises(sqlite3.OperationalError):
+        d.radar.tick()
+    d.radar._queue = work
+    d.radar.tick()
+    assert any(j["id"].startswith("radar-") for j in d.jobs)
+
+
+def test_adding_a_healthy_source_again_hides_nothing(tmp_path):
+    d = radar(tmp_path)
+    page = lambda *t: "".join(f"<h2>{x}</h2>" for x in t).encode()  # noqa: E731
+    d.radar.add_source(name="Web", kind="html", url="https://a.dev/n")
+    d.web["https://a.dev/n"] = page("Novedad número uno")
+    d.radar.read()
+    d.radar.add_source(name="Web", kind="html", url="https://a.dev/n")
+    d.web["https://a.dev/n"] = page("Novedad número dos", "Novedad número uno")
+    d.clock[0] += timedelta(days=1)
+    assert d.radar.read()["ejemplos"] == ["Novedad número dos"]
