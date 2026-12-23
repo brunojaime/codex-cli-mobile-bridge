@@ -29,7 +29,7 @@ Tercera tanda (`role_connectors_extra.py`):
 | Conector | Qué trae | Filtros |
 |---|---|---|
 | `mercadopago` | Lo que entró; `ver=todo` suma pagos y compras propias (gastos, no ingresos) | `ver`, `dias`, `limite` |
-| `whop`, `paypal` | Cobros con tarjeta; reclamos de PayPal (movimientos: falta Transaction Search) | |
+| `whop`, `paypal` | Cobros con tarjeta; reclamos y movimientos de PayPal | `dias=7` (PayPal) |
 | `elevenlabs`, `expo`, `dominios` | Consumo del plan; compilaciones; vencimiento de los dominios de `lista` | |
 | `grupos` | Lo que se escribió en los grupos, tal como lo guardó la cuenta que escucha. No marca como leído | `horas`, `grupo`, `limite` |
 | `reuniones` | Grabaciones que entraron y en qué quedó cada una | |
