@@ -63,10 +63,28 @@ refresh().catch(console.error); setInterval(() => refresh().catch(console.error)
 </body>
 </html>`
 
-export function createAdminServer({ state, host, port, logger }) {
-  const server = http.createServer((request, response) => {
+export function createAdminServer({ state, host, port, logger, outbound = null, teamGroups = null, clientMinutes = null, groupAudience = null, getSocket = null }) {
+  const server = http.createServer(async (request, response) => {
     const url = new URL(request.url || '/', 'http://localhost')
     const pathname = stripPublicPrefix(url.pathname)
+    if (pathname.startsWith('/api/outbound')) return handleOutbound(request, response, pathname, outbound, logger)
+    if (pathname.startsWith('/api/minutas')) return handleMinutes(request, response, pathname, { outbound, clientMinutes, groupAudience, state, logger })
+    // Delete a group created for the team (same local key as outbound sends).
+    if (pathname === '/api/team-groups/delete' && request.method === 'POST') {
+      if (!outbound?.authorized(request.headers['x-outbound-key'])) return sendJson(response, 401, { error: 'unauthorized' })
+      const socket = getSocket?.()
+      if (!teamGroups || !socket) return sendJson(response, 503, { error: 'not_connected' })
+      let body = ''
+      for await (const chunk of request) body += chunk
+      try {
+        const { groupId } = JSON.parse(body || '{}')
+        const result = await teamGroups.deleteGroup(socket, String(groupId || ''))
+        return sendJson(response, result.error ? 400 : 200, result)
+      } catch (error) {
+        logger?.warn?.({ err: error }, 'Could not delete the team group')
+        return sendJson(response, 500, { error: 'delete_failed' })
+      }
+    }
     if (request.method !== 'GET') return sendJson(response, 405, { error: 'method_not_allowed' })
 
     if (pathname === '/' || pathname === '/index.html') {
@@ -93,6 +111,69 @@ export function createAdminServer({ state, host, port, logger }) {
     logger.info({ host, port }, 'WhatsApp admin server listening')
   })
   return server
+}
+
+// Envíos «Mostrar» del Bridge. Clave en la cabecera x-outbound-key.
+export async function handleOutbound(request, response, pathname, outbound, logger) {
+  if (!outbound || !outbound.enabled) return sendJson(response, 503, { error: 'outbound_disabled' })
+  if (!outbound.authorized(request.headers['x-outbound-key'])) return sendJson(response, 401, { error: 'unauthorized' })
+  try {
+    if (pathname === '/api/outbound/targets' && request.method === 'GET') {
+      return sendJson(response, 200, await outbound.targets())
+    }
+    if (pathname === '/api/outbound' && request.method === 'POST') {
+      const body = await readBody(request, 24 * 1024 * 1024)
+      if (body === null) return sendJson(response, 413, { error: 'body_too_large' })
+      let parsed
+      try { parsed = JSON.parse(body) } catch { return sendJson(response, 400, { error: 'invalid_json' }) }
+      const result = await outbound.send(parsed)
+      return sendJson(response, result.status, result.payload)
+    }
+    return sendJson(response, 404, { error: 'not_found' })
+  } catch (error) {
+    logger?.warn({ err: { message: error?.message } }, 'Outbound request failed')
+    return sendJson(response, 502, { error: 'send_failed' })
+  }
+}
+
+// Minutas para el cliente. Acá se entregan reuniones, textos y destinos; aprobar sólo se puede desde el
+// WhatsApp de Bruno, así que no hay —ni tiene que haber— una ruta para eso.
+export async function handleMinutes(request, response, pathname, { outbound, clientMinutes, groupAudience, state, logger }) {
+  if (!clientMinutes || !outbound?.enabled) return sendJson(response, 503, { error: 'minutes_disabled' })
+  if (!outbound.authorized(request.headers['x-outbound-key'])) return sendJson(response, 401, { error: 'unauthorized' })
+  const actions = { '/api/minutas/reunion': 'meeting', '/api/minutas/texto': 'literal', '/api/minutas/destino': 'destination' }
+  try {
+    if (request.method === 'GET' && pathname === '/api/minutas') return sendJson(response, 200, await clientMinutes.status())
+    if (request.method === 'GET' && pathname === '/api/minutas/grupos') {
+      const groups = state.groups.filter((g) => g.active !== false && !['community', 'administrative'].includes(g.status))
+      return sendJson(response, 200, { groups: await Promise.all(groups.map(async (g) => ({
+        id: g.id, subject: g.subject, project: g.project || null, ...(await groupAudience(g.id).catch(() => ({ error: 'unavailable' }))) }))) })
+    }
+    if (request.method !== 'POST' || !Object.hasOwn(actions, pathname)) return sendJson(response, 404, { error: 'not_found' })
+    const body = await readBody(request, 1024 * 1024)
+    if (body === null) return sendJson(response, 413, { error: 'body_too_large' })
+    let parsed
+    try { parsed = JSON.parse(body) } catch { return sendJson(response, 400, { error: 'invalid_json' }) }
+    const result = await clientMinutes[actions[pathname]](parsed || {})
+    return sendJson(response, result.error ? 422 : 200, result)
+  } catch (error) {
+    logger?.warn({ err: { message: error?.message } }, 'Client minutes request failed')
+    return sendJson(response, 500, { error: 'failed' })
+  }
+}
+
+function readBody(request, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    request.on('data', (chunk) => {
+      size += chunk.length
+      if (size > limit) { resolve(null); request.destroy(); return }
+      chunks.push(chunk)
+    })
+    request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    request.on('error', reject)
+  })
 }
 
 function stripPublicPrefix(pathname) {
