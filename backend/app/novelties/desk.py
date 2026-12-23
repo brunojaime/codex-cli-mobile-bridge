@@ -184,6 +184,7 @@ class NoveltyDesk:
         self.memory = Memory(path.with_name("memoria.sqlite3"), now=now)
         # Si acá se pueden preparar correos (``role_mail``). Lo prende el servicio de voz.
         self.can_mail = False
+        self._given: dict[str, list[str]] = {}  # Direcciones que dio Bruno para un aviso y todavía no aprobó.
         self.inbox = Inbox(path, self._notify, now=now, act=self._act, learn=self._learn, cap=self._cap, offer=self._offers)
         self._safe, self._checked = True, None
         self._report: tuple[datetime, dict] | None = None
@@ -422,16 +423,27 @@ class NoveltyDesk:
         known = self.memory.address(p["contact"]) if p["contact"] and not to else None
         if known:
             to, missing, sources = [known], [], {known: "la que aprobaste la última vez"}
+        if self._given.get(uid):
+            to, missing = self._given[uid], []
+            sources = {a: "la que diste para este aviso" for a in to}
         return {"id": uid, "title": item["title"], "contact": p["contact"], "to": to, "missing": missing, "sources": sources,
                 "subject": p["subject"], "text": p["text"]}
+
+    def mail_to(self, uid: str, addresses: list[str]) -> None:
+        """La dirección que dio Bruno sigue valiendo si después pide otro cambio. No se guarda hasta que apruebe el envío."""
+        self._given[uid] = list(addresses)
+        for old in list(self._given)[:-40]:
+            self._given.pop(old)
 
     def mail_queue(self, role: str) -> list[dict]:
         """Los que esperan el sí. El Encargado los ve todos, porque cuenta el resumen de la mañana. Uno por correo, no por deuda."""
         out, seen = [], set()
         for item in self.inbox.drafts():
             plan = self.mail_plan(item["uid"]) if role in (item["role"], "encargado") else None
-            if plan and plan["text"] not in seen:
-                seen.add(plan["text"])
+            # Dos clientes pueden deber lo mismo: el texto solo no los distingue.
+            mail = (plan["contact"], *plan["to"], *plan["missing"], plan["text"]) if plan else None
+            if plan and mail not in seen:
+                seen.add(mail)
                 out.append(plan)
         return out
 
@@ -441,6 +453,7 @@ class NoveltyDesk:
         if item is None:
             return
         p = item["proposal"] or {}
+        self._given.pop(uid, None)
         if address and p.get("contact"):
             self.memory.keep_address(p["contact"], address)
         mine = {key for key, _ in p.get("covers") or []}
