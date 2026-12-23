@@ -13,7 +13,8 @@ from typing import Any, Callable
 
 from backend.app.application.services.role_connectors import ConnectorError, Reading, parse_at
 from backend.app.novelties.dates import ART, meeting_time, talks_about_meeting
-from backend.app.novelties.model import COMING, LOG, NORMAL, URGENT, Item, Open, Poll, clean, is_suspicious, plain
+from backend.app.novelties.drafts import debt, guest_name, invitation
+from backend.app.novelties.model import COMING, LOG, NORMAL, URGENT, Item, Open, Poll, clean, is_suspicious, plain, uid
 
 MIN, HOUR = 60, 3600
 Read = Callable[[dict[str, str]], Reading]
@@ -229,20 +230,25 @@ class Calendar(Adapter):
             for g in e["invitados"]:
                 answer = {"accepted": "aceptó", "declined": "no va a", "tentative": "respondió «quizás» a"}.get(g.get("response"))
                 if answer:
-                    poll.items.append(Item(f"{key}:{g['name']}", f"{clean(g['name'], 40)} {answer} {title}" + (
+                    poll.items.append(Item(f"{key}:{g['name']}", f"{guest_name(g)} {answer} {title}" + (
                         "" if g["response"] != "declined" else f" ({when})"), state=g["response"], topic="calendario:respuestas",
                         role=self.role, level=NORMAL if g["response"] == "declined" else LOG))
             left = start - now
             if timedelta(0) < left <= timedelta(days=2) or (e["dia_completo"] and left > timedelta(days=-1) and left <= timedelta(days=2)):
                 poll.open.append(Open(key, f"{title}, {when}", self.role, COMING, e["desde"]))
-                silent = [clean(g["name"], 40) for g in e["invitados"] if g.get("response") in (None, "needsAction")]
+                waiting = [g for g in e["invitados"] if g.get("response") in (None, "needsAction")]
+                silent = [guest_name(g) for g in waiting]
                 if silent and not e["dia_completo"]:
                     who = " y ".join([", ".join(silent[:-1]), silent[-1]] if len(silent) > 1 else silent)
                     verb = "respondieron" if len(silent) > 1 else "respondió"
-                    poll.open.append(Open(f"{key}:sin", f"{who} no {verb} la invitación a {title}", self.role))
+                    quiet = f"{who} no {verb} la invitación a {title}"
+                    poll.open.append(Open(f"{key}:sin", quiet, self.role))
                     if left <= timedelta(hours=24):
                         poll.items.append(Item(f"{key}:sin:{e['desde']}", f"{who} todavía no {verb} la invitación a {title}, {when}",
-                                               self.role, topic="calendario:sin-responder", timed=True, about=f"{key}:sin"))
+                                               self.role, topic="calendario:sin-responder", timed=True, about=f"{key}:sin",
+                                               # Vale mientras no contesten ni se mueva el horario.
+                                               proposal=invitation(title, when, waiting, [[uid(self.id, f"{key}:sin", ""), quiet],
+                                                                                          [uid(self.id, key, ""), f"{title}, {when}"]])))
             # Una reunión es con alguien: tiene invitados o enlace. Un bloque propio en la agenda no se prepara.
             people = [title, *(clean(g["name"], 40) for g in e["invitados"] if g.get("name"))]
             meeting = not e["dia_completo"] and bool(e["invitados"] or e.get("enlace"))
@@ -274,6 +280,15 @@ class Gestion(Adapter):
 
     def items(self, data, now, memo):
         poll, today = Poll(), now.astimezone(ART).date()
+
+        def late(client: str) -> dict | None:
+            """Todo lo vencido de ese cliente en un solo correo; vale mientras siga debiendo exactamente eso."""
+            rows = [r for r in data["vencidos"] if r["cliente"] == client]
+            days = [_day(datetime.fromisoformat(r["vence"]).replace(tzinfo=ART)) for r in rows]
+            return debt(clean(client, 40), [(r["concepto"], r["importe"], day) for r, day in zip(rows, days)],
+                        [[uid(self.id, f"{r['cliente']}|{r['concepto']}|{r['vence']}", ""), f"{clean(client, 40)} debe {r['importe']}, venció {day}"]
+                         for r, day in zip(rows, days)])
+
         for state, rows in (("vencido", data["vencidos"]), ("viene", data["por_vencer"])):
             for r in rows:
                 key = f"{r['cliente']}|{r['concepto']}|{r['vence']}"
@@ -282,7 +297,8 @@ class Gestion(Adapter):
                 if state == "vencido":
                     title = f"{who} debe {r['importe']}, venció {_day(due)}"
                     poll.open.append(Open(key, title, self.role, due=r["vence"]))
-                    poll.items.append(Item(key, title, self.role, state="vencido", about=key, topic=f"gestion:{plain(who)}"))
+                    poll.items.append(Item(key, title, self.role, state="vencido", about=key, topic=f"gestion:{plain(who)}",
+                                           proposal=late(r["cliente"])))
                 else:
                     days = (due.date() - today).days
                     if days <= 2:

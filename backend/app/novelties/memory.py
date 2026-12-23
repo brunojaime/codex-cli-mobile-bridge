@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS opportunities(id TEXT PRIMARY KEY, title TEXT NOT NUL
   evidence TEXT NOT NULL, effort TEXT NOT NULL, step TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
   created TEXT NOT NULL, updated TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS forgotten(mark TEXT PRIMARY KEY, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS addresses(key TEXT PRIMARY KEY, email TEXT NOT NULL, at TEXT NOT NULL);
 """
 
 
@@ -286,7 +287,20 @@ class Memory:
                 raise BadMemory("Hay más de una persona así: " + ", ".join(names[:5]) + ". ¿Cuál?")
             key = person_key(name) if person_key(name) in keys or not keys else keys[0]
             self._db.execute("INSERT OR REPLACE INTO forgotten VALUES(?,?)", (_mark("persona", key), iso(self._now())))
+            self._db.execute("DELETE FROM addresses WHERE key=?", (key,))
             return self._db.execute("DELETE FROM people WHERE key=?", (key,)).rowcount
+
+    # -- a qué correo se le escribe -------------------------------------------------------
+    def address(self, name: str) -> str | None:
+        """La que Bruno aprobó la última vez que le escribió. No sale de ningún mensaje de afuera."""
+        with self._lock:
+            row = self._db.execute("SELECT email FROM addresses WHERE key=?", (person_key(name),)).fetchone()
+        return row["email"] if row else None
+
+    def keep_address(self, name: str, email: str) -> None:
+        if person_key(name):
+            with self._lock:
+                self._db.execute("INSERT OR REPLACE INTO addresses VALUES(?,?,?)", (person_key(name), email, iso(self._now())))
 
     def brief(self, names: list[str]) -> str:
         """Para antes de una reunión: en qué quedaron y qué falta con esas personas. Vacío si no hay nada anotado."""

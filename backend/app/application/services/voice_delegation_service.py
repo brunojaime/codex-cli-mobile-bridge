@@ -1088,6 +1088,12 @@ class DelegationService:
             notice = next((n for n in self._load()["notices"] if n["id"] == result_id), None) or {}
             return notice.get("marked") or notice.get("content") or ""
 
+    def news_items(self, result_id: str) -> list[str]:
+        """Las novedades que junta ese aviso, para saber si alguna trae un correo escrito."""
+        with self._lock:
+            notice = next((n for n in self._load()["notices"] if n["id"] == result_id), None) or {}
+            return list(notice.get("items") or [])
+
     def add_news(self, notice: dict) -> dict | None:
         """Un aviso de novedades por rol: las que Bruno no abrió se juntan con las nuevas.
 
@@ -1102,22 +1108,25 @@ class DelegationService:
             title = "Resumen del día" if notice.get("digest") else "Novedades"
             count, summary = notice["count"], notice["summary"]
             content, joined = notice["content"], []
+            items, drafts = list(notice.get("items") or []), int(notice.get("drafts") or 0)
             before = None if notice.get("digest") else next(
                 (n for n in data["notices"] if n.get("kind") == NEWS and not n.get("seen_at")
                  and self._role_of(n) == role and n.get("project_name") == title), None)
             if before is not None:
                 joined = [*(before.get("joined") or []), before["id"]][-500:]
                 count += before.get("count") or 0
+                items, drafts = [*(before.get("items") or []), *items][-200:], drafts + int(before.get("drafts") or 0)
                 content = f"{content}\n{before.get('marked') or ''}"
                 data["notices"].remove(before)
                 if (data.get("offer") or {}).get("id") == before["id"]:
                     data.pop("offer", None)
             many = f"{count} novedades" if count != 1 else "una novedad"
+            ready = "" if not drafts else " Te dejé un correo escrito para que lo apruebes." if drafts == 1 else f" Te dejé {drafts} correos escritos para que los apruebes."
             saved = {
-                "id": notice["id"], "delegation_id": None, "session_id": None,
+                "id": notice["id"], "delegation_id": None, "session_id": None, "items": items, "drafts": drafts,
                 "project_name": title, "role_id": role, "kind": NEWS, "done": True,
                 "speech": (f"Buen día. {summary}." if notice.get("digest")
-                           else f"Hay {many}: {summary}."),
+                           else f"Hay {many}: {summary}.") + ready,
                 "summary": summary, "request": "", "content": _NEWS_ID.sub("", content[:RESULT_CONTENT_CHARS]),
                 # Con los identificadores que usa el rol para confirmar o deshacer: Bruno no los ve.
                 "marked": content[:RESULT_CONTENT_CHARS], "count": count, "joined": joined, "urgent": notice.get("level") == "urgente",
