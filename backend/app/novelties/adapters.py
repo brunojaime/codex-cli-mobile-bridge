@@ -613,9 +613,10 @@ class SearchConsole(Adapter):
     id, every, role = "searchconsole", 12 * HOUR, "ingeniera"
 
     def items(self, data, now, memo):
+        # Un sitio sin verificar no se puede leer: no es «sin errores».
         return Poll([Item(s["sitio"], f"Google encontró {s['errores']} errores en el mapa de {clean(s['sitio'].split('//')[-1].strip('/'), 60)}"
                           if s["errores"] else "Un sitio sin errores en Google", self.role, state=str(s["errores"]),
-                          level=NORMAL if s["errores"] else LOG, topic="searchconsole:errores") for s in data["sitios"]])
+                          level=NORMAL if s["errores"] else LOG, topic="searchconsole:errores") for s in data["sitios"] if s["verificado"]])
 
 
 class GoogleCloud(Adapter):
@@ -630,8 +631,29 @@ class ZeptoMail(Adapter):
     id, every, role = "zeptomail", HOUR, "ingeniera"
 
     def items(self, data, now, memo):
-        return Poll([Item(b["id"], f"Rebotó un correo de {clean(b['app'] or 'una app', 40)}", self.role, at=b["hora"], thread=f"rebotes:{b['app']}",
-                          level=NORMAL if b["tipo"] == "hard" else LOG, topic="zeptomail:rebotes") for b in data["rebotes"]])
+        poll = Poll([Item(b["id"], f"Rebotó un correo de {clean(b['app'] or 'una app', 40)}", self.role, at=b["hora"], thread=f"rebotes:{b['app']}",
+                          level=LOG if b["tipo"] == "rebote pasajero" else NORMAL, topic="zeptomail:rebotes") for b in data["rebotes"]])
+        credit = data["credito"]
+        if credit is None:
+            poll.partial.append("No sé cuánto crédito queda en ZeptoMail.")
+        else:
+            low = credit["poco"]
+            poll.items.append(Item("credito", f"Queda poco crédito para los correos de las apps: unos {credit['quedan_aprox']} envíos" if low
+                                   else "ZeptoMail tiene crédito", self.role, state="poco" if low else "bien", level=URGENT if low else LOG, topic="zeptomail:credito"))
+            if low:
+                poll.open.append(Open("credito", "Queda poco crédito en ZeptoMail", self.role))
+        return poll
+
+
+class Expenses(Adapter):
+    """Un aviso por resumen nuevo. No nombra comercios: el detalle lo cuenta el Tesorero cuando Bruno pregunta."""
+
+    id, every, role = "gastos", 12 * HOUR, "tesorero"
+
+    def items(self, data, now, memo):
+        n = len(data["dudosos"])
+        return Poll([Item(s["mes"], f"Llegó el resumen de la tarjeta: Nienfos gastó {s['nienfos']}" + (f"; {n} gastos para que digas «Nienfos» o «mío»" if n else "")
+                          + ("" if s["cierra"] else ". El total no cierra"), self.role, topic="gastos:resumen") for s in data["resumenes"]])
 
 
 class Anthropic(Adapter):
@@ -692,7 +714,7 @@ class Banks(Adapter):
 
 ADAPTERS: tuple[type[Adapter], ...] = (
     Bridge, Mail, Calendar, Gestion, MercadoPago, Whop, PayPal, Apps, GitHub, Cloudflare, Services, ClaudeUsage, Drive, Stores, Meta,
-    WhatsApp, Groups, Meetings, Domains, ElevenLabs, Expo, SearchConsole, GoogleCloud, ZeptoMail, Anthropic, MercadoLibre, Facebook, Web, Banks)
+    WhatsApp, Groups, Meetings, Domains, ElevenLabs, Expo, SearchConsole, GoogleCloud, ZeptoMail, Expenses, Anthropic, MercadoLibre, Facebook, Web, Banks)
 
 # Conectores que no pueden traer novedades, con el motivo.
 NO_NEWS: dict[str, str] = {}
