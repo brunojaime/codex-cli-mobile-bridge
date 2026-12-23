@@ -65,6 +65,11 @@ export class InteractiveIntake {
       return true
     })
   }
+  /** ¿Hay un pedido esperando que Bruno elija algo? */
+  async waiting() {
+    const state = await read(this.file)
+    return ['collecting', 'awaiting_vote'].includes(state?.phase) && Date.now() - (state.last_received || 0) <= 15 * 60000
+  }
   async dialogs() {
     const dir = path.join(this.root, 'dialogs')
     let names = []

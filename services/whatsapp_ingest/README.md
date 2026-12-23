@@ -411,3 +411,24 @@ un permiso de publicación adicional. No se necesita un release de APK para prob
 
 Para desactivar, poner `enabled: false` en el archivo privado de configuración.
 Los servicios deben reiniciarse sólo para cambios de código; el estado sobrevive.
+
+## Minuta para el cliente
+
+`src/client-minutes.mjs` recibe el resumen de cada reunión relevada, une las seguidas del mismo proyecto (menos
+de 6 h), escribe el borrador con Claude sin herramientas (`prompts/minuta-cliente.md`) y se lo muestra a Bruno en
+su chat directo: el texto exacto y una encuesta con el grupo destino.
+
+- Aprobar sólo se puede desde ese chat: un voto que se descifra como de Bruno, o su «sí» citando el texto. La API
+  local entrega reuniones, textos y destinos; no tiene ruta para aprobar y no hay que agregarla.
+- La aprobación está atada a la huella de texto + grupo. Si cambia algo, se muestra y se aprueba de nuevo.
+- Publica `GroupNotices.publishApproved`: diario local, un permiso de un solo uso atado a grupo **y** texto, y
+  acuse del servidor. Sin acuse queda «incierta», se avisa y no se reintenta. `never-reply.mjs` sigue bloqueando todo lo demás.
+- Un filtro (`moneyCheck`) frena lo que hable de pagos, costos o montos, también en textos dictados.
+- Sin grupo asociado al proyecto, pregunta cuál es. Guarda la respuesta en `client-minutes.json`, sin tocar el
+  registro de grupos ni el recorrido de los mensajes que entran.
+- Si el grupo ya tiene un mensaje casi igual, pregunta antes de repetir.
+
+`node minutas-cli.mjs estado|grupos|reunion|texto|destino` (clave en `~/.private/whatsapp-outbound.env`).
+
+El enganche en `src/index.mjs` corre en el equipo que escucha junto con otros cambios que todavía no están en este
+repositorio (grupos del equipo, envíos «Mostrar»): no reemplazar ese `index.mjs` por el de acá.
