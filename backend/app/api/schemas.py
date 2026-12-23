@@ -4023,6 +4023,20 @@ class BudgetRequest(BaseModel):
     frenar: bool = False
 
 
+class RadarOutcomeRequest(BaseModel):
+    estado: Literal["probando", "adoptada", "descartada"]
+    resultado: str = Field(default="", max_length=1000)
+
+
+class RadarSourceRequest(BaseModel):
+    role: str = Field(..., max_length=40)
+    accion: Literal["sumar", "silenciar", "activar"]
+    nombre: str = Field(..., min_length=2, max_length=120)
+    tipo: Literal["rss", "atom", "github", "npm", "pypi", "html"] | None = None
+    url: str | None = Field(default=None, max_length=400)
+    frente: str | None = Field(default=None, max_length=60)
+
+
 class BudgetWorkRequest(BaseModel):
     role: str | None = None
     titulo: str = Field(min_length=6, max_length=200)

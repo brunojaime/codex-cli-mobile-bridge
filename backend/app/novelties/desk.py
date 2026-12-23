@@ -22,6 +22,7 @@ from typing import Callable
 from backend.app.application.services.role_connectors import ConnectorError, parse_at, read_access
 from backend.app.application.services.voice_delegation_service import WORKING
 from backend.app.budget.governor import RULES as BUDGET_RULES
+from backend.app.novelties.radar import RULES as RADAR_RULES
 from backend.app.novelties.dates import ART
 from backend.app.novelties.detector import read_config, utcnow
 from backend.app.novelties.inbox import DAILY_CAP, BadNews, Inbox, _when
@@ -147,6 +148,7 @@ ABOUT_BUDGET = {
     "cola": (rf"(?:suma|agrega|encola|anota|pone|mete|manda|pasa|deja){_IT}|(?:sumar|agregar|encolar|anotar|poner|meter|mandar|pasar){_IT}|sumemos{_IT}", _TOPIC),
     "primero": (rf"(?:pone|pasa|manda|deja|hace|arranca|empeza|adelanta|prioriza){_IT}", r"\b(?:primer[oa]?|prioridad|prioriza\w*|adelanta\w*)\b"),
     "sacar": (rf"(?:saca|quita|borra|elimina|descarta){_IT}", _TOPIC + _THAT),
+    "fuente": (r"suma(?:le|me)?|agrega(?:le|me)?|silencia\w*|segui|anota(?:me)?|activa|saca|deja de (?:leer|seguir|mirar)", r"\b(?:fuente|radar|blog|changelog|novedades de)\b"),
     "reintentar": (rf"reintenta{_IT}|(?:proba|hace|lanza|intenta|manda){_IT} (?:de nuevo|otra vez)|volve a (?:probar|intentar|hacer|lanzar|mandar){_IT}|retoma{_IT}", ""),
 }
 _NOT = re.compile(r"\b(?:no|nunca|tampoco|ni|sin|(?:deja|para|dejen|paren|deje) de)(?: (?:me|te|se|lo|la|los|las|le|les|todavia|vuelvas a|quiero que))*$")
@@ -176,6 +178,7 @@ class NoveltyDesk:
         self._safe, self._checked = True, None
         self._report: tuple[datetime, dict] | None = None
         self._reminded: datetime | None = None
+        self.radar = None  # El radar tecnológico, si está configurado.
         self.budget = None  # El regulador (backend/app/budget), si está configurado.
         self._scout: tuple[datetime | None, dict] = (None, {})
 
@@ -205,7 +208,8 @@ class NoveltyDesk:
 
     def rules(self, url: str, role: str) -> str:
         return RULES.format(url=url, role=role) + "\n" + MEMORY_RULES.format(url=url, role=role) + (
-            "\n" + BUDGET_RULES.format(url=url, role=role) if self.budget is not None and self.budget.active else "")
+            "\n" + BUDGET_RULES.format(url=url, role=role) if self.budget is not None and self.budget.active else "") + (
+            "\n" + RADAR_RULES.format(url=url, role=role) if self.radar is not None and self.radar.active else "")
 
     def _cap(self) -> int:
         try:
