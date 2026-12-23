@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 import json
 import re
 from typing import Any
@@ -459,8 +460,9 @@ def test_web_preview_deploy_fails_when_public_health_missing_bindings(
     fake = _FakeCloudflareClient(health_assets_bound=False)
     sleep_calls: list[float] = []
     monkeypatch.setattr(
-        "backend.app.application.services.web_preview_deploy_service.time.sleep",
-        sleep_calls.append,
+        # Sólo el reloj de este módulo: time.sleep es de todos los hilos.
+        "backend.app.application.services.web_preview_deploy_service.time",
+        SimpleNamespace(sleep=sleep_calls.append),
     )
     service = _service(tmp_path, apply_enabled=True, fake=fake)
     plan = service.plan(WebPreviewPlanInput(project_path=str(project)))
@@ -497,8 +499,9 @@ def test_web_preview_deploy_retries_pending_health_bindings(
     fake = _FakeCloudflareClient(health_assets_bound_after_attempts=5)
     sleep_calls: list[float] = []
     monkeypatch.setattr(
-        "backend.app.application.services.web_preview_deploy_service.time.sleep",
-        sleep_calls.append,
+        # Sólo el reloj de este módulo: time.sleep es de todos los hilos.
+        "backend.app.application.services.web_preview_deploy_service.time",
+        SimpleNamespace(sleep=sleep_calls.append),
     )
     service = _service(tmp_path, apply_enabled=True, fake=fake)
     plan = service.plan(WebPreviewPlanInput(project_path=str(project)))
@@ -529,8 +532,9 @@ def test_web_preview_deploy_rejects_previous_project_worker_until_stable(
     fake = _FakeCloudflareClient(health_identity_after_attempts=4)
     sleep_calls: list[float] = []
     monkeypatch.setattr(
-        "backend.app.application.services.web_preview_deploy_service.time.sleep",
-        sleep_calls.append,
+        # Sólo el reloj de este módulo: time.sleep es de todos los hilos.
+        "backend.app.application.services.web_preview_deploy_service.time",
+        SimpleNamespace(sleep=sleep_calls.append),
     )
     service = _service(tmp_path, apply_enabled=True, fake=fake)
     plan = service.plan(WebPreviewPlanInput(project_path=str(project)))

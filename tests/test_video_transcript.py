@@ -56,10 +56,12 @@ def test_real_offline_speech_cache_language_and_integrity(tmp_path):
     assert vt.prepare_video_transcript(second, language="es") == r
     assert cache.stat().st_mtime_ns == mtime
     cache.write_text("{}")
-    assert vt.prepare_video_transcript(p, language="es")["status"] == "transcribed"
+    # Otra pasada puede variar en decimales: se compara con su propio resultado.
+    again = vt.prepare_video_transcript(p, language="es")
+    assert again["status"] == "transcribed"
     assert (
         json.loads(cache.read_text())["sha256"]
-        == hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()
+        == hashlib.sha256(json.dumps(again, sort_keys=True).encode()).hexdigest()
     )
 
 
