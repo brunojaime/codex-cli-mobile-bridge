@@ -24,6 +24,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import logging
 import re
 import threading
 import unicodedata
@@ -34,6 +35,7 @@ from types import SimpleNamespace
 from typing import Callable, Iterable
 from uuid import uuid4
 
+from backend.app.novelties.dates import ART
 from backend.app.novelties.model import FACTS
 from backend.app.domain.execution_origin import (
     LEGACY_EXECUTION_PREFIX,
@@ -114,13 +116,7 @@ ROLE_LABELS = {
     "ingeniera": "Ingeniera",
 }
 
-EXECUTION_BRIEF = (
-    "Ejecución pedida por Bruno, que lo charló con {role_name} de Nienfos y le "
-    "dio la orden explícita de ejecutarlo en este proyecto ({project}). Hacé el "
-    "trabajo completo acá, siguiendo AGENTS.md, CLAUDE.md y las reglas "
-    "habituales del proyecto.\n\n"
-    "Lo acordado (pedido completo armado por {role_name}):\n{brief}\n\n"
-    "{transcript}"
+EXECUTION_RULES = (
     "Reglas de la ejecución:\n"
     "- Podés publicar y probar en dev. QA de clientes y producción sólo con el "
     "OK explícito de Bruno; si hace falta, pedilo como decisión.\n"
@@ -137,6 +133,25 @@ EXECUTION_BRIEF = (
     "compruebe. Hechos: " + ", ".join(FACTS) + ". Por ejemplo «" + WAIT_MARKER + " "
     "meta.plantilla recordatorio_reunion | encender el recordatorio en dev»."
 )
+EXECUTION_BRIEF = (
+    "Ejecución pedida por Bruno, que lo charló con {role_name} de Nienfos y le "
+    "dio la orden explícita de ejecutarlo en este proyecto ({project}). Hacé el "
+    "trabajo completo acá, siguiendo AGENTS.md, CLAUDE.md y las reglas "
+    "habituales del proyecto.\n\n"
+    "Lo acordado (pedido completo armado por {role_name}):\n{brief}\n\n"
+    "{transcript}"
+    "{rules}"
+)
+
+# Nadie contesta un permiso en una ejecución que corre sola: se rechaza y sigue por otro lado. No saltea ningún permiso.
+UNANSWERED = (
+    "Nadie puede contestar este pedido ahora, así que no está permitido. No lo saltees: buscá otra forma de hacer lo mismo dentro de lo "
+    "permitido (por ejemplo, borrar con rutas literales en vez de una variable con comodín) o seguí con otra parte del trabajo. Si era "
+    "producción, terceros, plata, permisos de personas o borrar datos, dejalo listo y pedilo al final con «" + DECISION_MARKER + "»."
+)
+ANSWER_WITHIN = timedelta(minutes=10)            # Lo que pidió Bruno: tiene este rato para contestar desde el teléfono.
+ANSWER_WITHIN_AUTOMATIC = timedelta(minutes=2)
+QUIET_FROM, QUIET_TO = 22, 8                     # Lo automático no avisa de noche; queda en pendientes.
 
 # Lo escribe el programa, no Bruno: no amplía lo que ya estaba acordado.
 FACT_BRIEF = (
@@ -538,8 +553,14 @@ def delegation_meta_for_session(state_path: str | None, session_id: str | None) 
                 "delegation_id": record.get("id"),
                 "role_id": record.get("role") or DEFAULT_ROLE,
                 "project_name": record.get("project_name"),
+                "automatic": bool(record.get("automatic")),
             }
     return None
+
+
+def is_quiet(now: datetime) -> bool:
+    hour = now.astimezone(ART).hour
+    return hour >= QUIET_FROM or hour < QUIET_TO
 
 
 def news_for_push(state_path: str | None, notice_id: str | None) -> dict | None:
@@ -713,6 +734,7 @@ class DelegationService:
             "kind": d.get("kind", "project"),
             "role": d.get("role") or DEFAULT_ROLE,
             "request": d["request"],
+            "automatic": bool(d.get("automatic")),
             "session_id": d["session_id"],
             "status": d["status"],
             "status_text": STATUS_SPOKEN.get(d["status"], d["status"]),
@@ -777,7 +799,9 @@ class DelegationService:
         role: str | None = None,
         transcript: list[str] | None = None,
         origin_session_id: str | None = None,
+        automatic: str | None = None,
     ) -> LaunchResult:
+        """``automatic``: el título de un trabajo que lanzó el regulador, no Bruno. Lleva su propio encargo y no avisa de noche."""
         brief = (brief or "").strip()
         if len(brief) < 10:
             raise ValueError("El pedido de la ejecución está vacío: armalo con todo lo acordado.")
@@ -792,18 +816,19 @@ class DelegationService:
         role = role if role in ROLE_NAMES else DEFAULT_ROLE
         kind = "platform" if directory.is_platform(project) else "project"
         lines = [line for line in (transcript or []) if line.strip()]
-        execution = EXECUTION_BRIEF.format(
+        rules = EXECUTION_RULES.format(extra=(PLATFORM_EXTRA if kind == "platform" else "") + ROLE_EXTRA.get(role, ""))
+        execution = f"{brief}\n\n{rules}" if automatic else EXECUTION_BRIEF.format(
             role_name=ROLE_NAMES[role],
             project=project.display,
             brief=brief,
             transcript=TRANSCRIPT_BLOCK.format(lines="\n".join(lines)) if lines else "",
-            extra=(PLATFORM_EXTRA if kind == "platform" else "") + ROLE_EXTRA.get(role, ""),
+            rules=rules,
         )
         with self._lock:
             data = self._synced()
             # Título real y corto de lo pedido; el rol va como metadato y la
             # lista de chats lo muestra chiquito («vía Ingeniera»).
-            title = clean_request_title(brief)
+            title = clean_request_title(automatic or brief)
             session = self._messages.create_session(
                 title=title,
                 workspace_path=project.path,
@@ -820,7 +845,8 @@ class DelegationService:
                 "workspace_path": project.path,
                 "kind": kind,
                 "role": role,
-                "request": brief,
+                "request": automatic or brief,
+                "automatic": bool(automatic),
                 "session_id": session.id,
                 "origin_session_id": origin_session_id,
                 "status": WORKING,
@@ -834,7 +860,8 @@ class DelegationService:
             }
             data["delegations"].append(record)
             self._save(data)
-        self._refine_title_later(session.id, title, brief)
+        if not automatic:
+            self._refine_title_later(session.id, title, brief)
         return LaunchResult(
             "launched",
             f"Lancé la ejecución en {project.display}. Te aviso cuando termine.",
@@ -920,6 +947,62 @@ class DelegationService:
                 record["session_id"],
                 record["id"],
             )
+
+    # -- trabajo automático (regulador de cupo) ---------------------------------------
+    def stop_automatic(self, delegation_id: str) -> None:
+        """Lo frena por cupo: no es una falla ni un resultado para contarle a Bruno."""
+        with self._lock:
+            data = self._synced()
+            record = self._record(data, delegation_id)
+            if record is None or not record.get("automatic") or record["status"] != WORKING:
+                return
+            record.update(status=STOPPED, summary="En pausa por cupo.", paused=True, updated_at=_iso(self._now()))
+            self._save(data)
+            job_id = record.get("last_job_id")
+        try:
+            self._messages.cancel_job(job_id)
+        except Exception:
+            logging.getLogger(__name__).warning("no pude frenar el trabajo %s", delegation_id)
+
+    def continue_automatic(self, delegation_id: str, message: str) -> None:
+        with self._lock:
+            data = self._synced()
+            record = self._record(data, delegation_id)
+            if record is None or not record.get("automatic") or self._messages.get_session(record["session_id"]) is None:
+                raise ValueError("Ese trabajo ya no está.")
+            last = self._last_assistant(record["session_id"])
+            job = self._messages.submit_message(message, session_id=record["session_id"], execution_message=message)
+            # Lo último que dijo antes de frenarse no es el resultado de esta vuelta.
+            record.update(last_job_id=getattr(job, "id", None), status=WORKING, paused=False, waits_for=None, question=None,
+                          seen_message_id=getattr(last, "id", None), updated_at=_iso(self._now()))
+            self._mark_seen(data, record["id"])
+            self._save(data)
+
+    def _answer_unattended(self, data: dict, record: dict) -> None:
+        """Un permiso o una pregunta que nadie contesta no puede dejar colgada la ejecución ni el reinicio del Bridge."""
+        waiting = None
+        job = self._messages.get_job(record["last_job_id"]) if record.get("last_job_id") else None
+        if job is not None and _status(job.status) == "running":
+            waiting = next((a for a in job.activities if a.get("status") == "waiting" and a.get("interaction")), None)
+        if waiting is None:
+            if record.pop("asked", None):
+                data["_dirty"] = True
+            return
+        request_id = json.loads(waiting["interaction"])["request_id"]
+        asked = record.get("asked") or {}
+        if asked.get("id") != request_id:
+            record["asked"] = asked = {"id": request_id, "since": _iso(self._now())}
+            data["_dirty"] = True
+        limit = ANSWER_WITHIN_AUTOMATIC if record.get("automatic") else ANSWER_WITHIN
+        if self._now() - (_parse(asked["since"]) or self._now()) < limit:
+            return
+        try:
+            self._messages.respond_interaction(job.id, request_id, {"action": "deny", "message": UNANSWERED})
+        except (ValueError, AttributeError):
+            return
+        record.pop("asked", None)
+        record["unanswered"] = int(record.get("unanswered") or 0) + 1
+        data["_dirty"] = True
 
     # -- novedades de afuera ---------------------------------------------------------
     def waiting_for(self, fact: str, text: str) -> list[dict]:
@@ -1380,6 +1463,8 @@ class DelegationService:
             if record.get("origin_host"):
                 continue  # Corre en otro equipo: lo trae `import_remote`.
             if record["status"] in SETTLED_STATES:
+                if record.get("paused"):
+                    continue  # Lo frenó el regulador: sólo él lo retoma.
                 # Bruno también puede escribir en el chat de ejecución desde la app.
                 updated = _parse(record["updated_at"]) or now
                 if now - updated <= BUSY_RECHECK and self._child_busy(record):
@@ -1396,6 +1481,7 @@ class DelegationService:
                 data["_dirty"] = True
                 continue
             if self._child_busy(record):
+                self._answer_unattended(data, record)
                 continue
             message = self._last_assistant(record["session_id"])
             if message is None:
@@ -1469,6 +1555,7 @@ class DelegationService:
             "speech": speech,
             "summary": record.get("question") or record.get("summary") or "",
             "request": record["request"],
+            "automatic": bool(record.get("automatic")),
             "content": content[-RESULT_CONTENT_CHARS:],
             "created_at": now,
             "announced_at": None,
@@ -1610,6 +1697,7 @@ class DelegationService:
                 n for n in data["notices"]
                 if not n.get("seen_at") and not n.get("announced_at")
                 and (role_id is None or self._role_of(n) == role_id)
+                and not (n.get("automatic") and is_quiet(self._now()))
             ]
             if mode == "manual" or not fresh:
                 return None

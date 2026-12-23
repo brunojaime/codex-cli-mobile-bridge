@@ -434,46 +434,6 @@ def test_the_scout_keeps_only_what_has_two_sources_and_survives_its_own_objectio
     assert "no pregunté nada" in quiet.run()["resultado"] and calls == []
 
 
-def test_building_ahead_is_off_unless_configured_and_respects_every_limit(tmp_path, monkeypatch):
-    usage = tmp_path / "uso.json"
-    monkeypatch.setattr(desk_module, "USAGE", str(usage))
-    config = {"activo": True}
-    team = Team(tmp_path, adapters=[])
-    team.desk._config = lambda: config
-    one = team.desk.memory.propose(title="Salud de canales con aviso", kind="robustez", why="Fallas mudas.", evidence=["t1"], effort="chico",
-                                   step="Sumar el chequeo en dev", role="ingeniera")
-    night = NOW + timedelta(hours=12)  # 3 de la mañana
-    team.clock[0] = night
-    assert team.desk.build_ahead() is None  # Apagado por defecto.
-    config["oportunidades"] = {"construir": {"activo": True, "tope_semana": 70}}
-    assert team.desk.build_ahead() is None  # Sin saber cuánto cupo queda, no gasta.
-    fresh = lambda pct, when: usage.write_text(json.dumps({"actualizado": when.isoformat(), "barras": [{"nombre": "Semana, todos los modelos", "porcentaje": pct}]}))  # noqa: E731
-    fresh(82, night)
-    assert team.desk.build_ahead() is None  # Por encima del tope.
-    fresh(30, night - timedelta(days=3))
-    assert team.desk.build_ahead() is None  # Un número viejo no dice cuánto queda.
-    fresh(30, night)
-    busy = [{"status": "trabajando"}]
-    monkeypatch.setattr(team.desk._delegation, "board", lambda: busy, raising=False)
-    assert team.desk.build_ahead() is None  # Hay otra ejecución en curso.
-    busy.clear()
-    team.clock[0] = NOW  # De día no construye.
-    assert team.desk.build_ahead() is None
-    team.clock[0] = night
-    built = team.desk.build_ahead()
-    assert built["oportunidad"] == one["id"] and team.desk.memory.opportunity(one["id"])["state"] == "en_cola"
-    brief = team.last()["exec"]
-    assert "Salud de canales con aviso" in brief and "nada de producción" in brief and "no es un pedido de Bruno de hoy" in brief
-    team.desk.memory.propose(title="Respaldo diario de las bases", kind="robustez", why="x", evidence=["y"], effort="chico", step="z", role="ingeniera")
-    assert team.desk.build_ahead() is None  # Una por noche.
-    big = Team(tmp_path / "b", adapters=[])
-    big.desk._config = lambda: config
-    big.clock[0] = night
-    big.desk.memory.propose(title="Reescribir el motor de reservas", kind="capacidad", why="x", evidence=["y"], effort="grande", step="z", role="ingeniera")
-    big.desk.memory.propose(title="Campaña para dentistas", kind="negocio", why="x", evidence=["y"], effort="chico", step="z", role="vendedora")
-    assert big.desk.build_ahead() is None  # Ni lo grande ni lo que no es propio.
-
-
 def test_the_mail_of_a_person_carries_the_person_and_origin():
     item = Mail()._item({"id": "1", "de": "Carla Gómez <carla@ejemplo.com>", "asunto": "Presupuesto", "resumen": "te confirmo el viernes", "hora": at()}, check=False)
     assert (item.person, item.origin) == ("Carla Gómez", "mail de Carla Gómez")

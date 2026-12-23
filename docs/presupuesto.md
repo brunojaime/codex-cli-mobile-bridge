@@ -1,0 +1,64 @@
+# El regulador de cupo
+
+Reparte el cupo semanal de Claude entre los chats de Bruno y el trabajo automático, y usa lo que sobra en una cola de mejoras.
+Decide sin modelo: sólo lee la pantalla de uso y los registros de cada chat.
+
+```
+/usage cada 5 min ─┐
+registros de tokens│→ plan.py (cuentas) → governor.py (cola: lanza, frena, retoma, mide) → chats en dev
+Mac, Lenovo, Batata┘
+```
+
+## La regla (Bruno, 23/12/2026), en puntos del cupo semanal
+
+- Cada día: 10 para chats y 100/7 − 10 ≈ 4,3 para lo automático.
+- Lo que sobra pasa a lo automático de mañana. Los chats vuelven a 10.
+- Si los chats se pasan, baja lo automático de los días siguientes, nunca los 10.
+- `automático de hoy = libre al empezar − 10 × días que quedan (con hoy) − 4,3 × días posteriores`, mínimo 0.
+- Último día: todo lo automático y, en las últimas 5 horas, también lo que sobró de chats, de a poco. Si Bruno escribió hace
+  menos de 20 minutos no se libera nada, y lo que corre con su reserva se frena y se retoma después. Queda siempre 1 punto.
+- El día va de medianoche a medianoche. Como el reinicio es a las 2, el último día sigue hasta las 2.
+
+## Cuándo no arranca nada
+
+Dato de uso con más de 16 minutos, sin registros de la Mac, consumo extra pago encendido, ventana de 5 horas sobre 85% (hoy la
+pantalla no la muestra), en pausa, el Bridge esperando reinicio, o el trabajo no entra en lo que queda. Una lectura que baja se
+ignora hasta que se repite.
+
+## Qué cuenta como automático
+
+Lo que lanza el regulador y lo que figure en `sesiones`. Todo lo demás son chats, también lo que Bruno manda a ejecutar. El total
+es exacto (la pantalla); **el reparto es una estimación**: cada chat pesa según sus tokens a precio de lista de su modelo.
+
+## La cola
+
+Cada trabajo lleva motivo, evidencia, tamaño y cuándo está terminado; sin eso no entra. Lo chico que propone el motor de
+oportunidades entra solo. Si está vacía y sobran 2 puntos o más, avisa una vez por día y no inventa nada. El tamaño se estima con el
+promedio de los últimos trabajos iguales. Hasta dos a la vez, tres contando lo que mandó Bruno. Una falla se reintenta una vez.
+
+## Permisos que nadie contesta
+
+Una ejecución que pide permiso o pregunta algo queda parada, y además frena el reinicio del Bridge (23/12: casi 7 horas por un `rm`
+con variable y comodín, que Claude Code consulta siempre). Ahora, si nadie contesta en 10 minutos (2 si es automática), el Bridge
+responde **que no** y le pide otra forma o seguir con otra parte. Nunca concede nada.
+
+De 22 a 8 lo automático no avisa: queda en pendientes.
+
+## Usarlo
+
+```
+GET  /voice/budget                                  cuánto queda, qué corre, qué sigue, qué se hizo y cuánto costó
+POST /voice/budget/pausar {"frenar": true}          siempre se puede
+POST /voice/budget/seguir                           ┐
+POST /voice/budget/cola                             ├ sólo si Bruno lo pidió en esa charla (409 si no)
+POST /voice/budget/cola/{id}/primero|sacar|reintentar ┘
+```
+
+En `~/.config/codex-bridge/novedades.json`, sin reiniciar:
+
+```json
+{ "presupuesto": { "activo": true, "chats": 10, "simultaneas": 2, "equipos": ["lenovo", "batata"], "proyecto": "plataforma",
+                   "sesiones": [{ "id": "<conversación de Claude>", "chat": "<chat del Bridge>", "desde": "2026-12-23T08:45:00-03:00" }] } }
+```
+
+Sin esa sección, o con `"activo": false`, no lanza nada. Datos en `.data/presupuesto.sqlite3`.
