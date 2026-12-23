@@ -1103,6 +1103,17 @@ Backend tests:
 pytest
 ```
 
+The suite must end with no failures on macOS and Linux: a new failure is always
+from the change at hand. Tests that need a tool the host lacks (Flutter, Go, the
+offline speech model) are skipped with that exact reason; see `pytest -rs`.
+It takes about 10 minutes. With `pytest-xdist` installed it takes 3; the generator
+file runs apart because its scripts share fixed names in `/tmp`:
+
+```bash
+pytest -n 6 --ignore=tests/test_project_factory_generator_service.py
+pytest tests/test_project_factory_generator_service.py
+```
+
 Flutter checks:
 
 ```bash
