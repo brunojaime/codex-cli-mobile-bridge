@@ -219,6 +219,8 @@ def main() -> int:
         "--listen",
         "stdio://",
     ]:
+        # Como el app-server real: contesta con stdin abierto, sin esperar el cierre.
+        sys.stdout.reconfigure(line_buffering=True)
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:

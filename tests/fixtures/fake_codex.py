@@ -4,6 +4,8 @@ import sys
 import time
 import json
 
+from prompt_text import said_by_user
+
 
 def main() -> int:
     if len(sys.argv) < 2:
@@ -11,15 +13,16 @@ def main() -> int:
         return 1
 
     message = sys.argv[-1]
+    request = said_by_user(message)
 
-    if message.startswith("sleep:"):
-        _, raw_seconds = message.split(":", maxsplit=1)
+    if request.startswith("sleep:"):
+        _, raw_seconds = request.split(":", maxsplit=1)
         time.sleep(float(raw_seconds))
         print(f"Completed after {raw_seconds}s")
         return 0
 
-    if message.startswith("fail:"):
-        _, failure_message = message.split(":", maxsplit=1)
+    if request.startswith("fail:"):
+        _, failure_message = request.split(":", maxsplit=1)
         print(failure_message or "Forced failure", file=sys.stderr)
         return 1
 

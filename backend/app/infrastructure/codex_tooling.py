@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -743,24 +744,29 @@ def _run_codex_app_server_requests(
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ)
         deadline = time.monotonic() + timeout_seconds
+        # Se lee del descriptor y no con readline(): si dos respuestas llegan
+        # juntas, la segunda queda en el buffer de Python y select() no la ve.
+        pending = b""
         while not expected_ids.issubset(responses):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             if not selector.select(timeout=remaining):
                 break
-            raw_line = process.stdout.readline()
-            if not raw_line:
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
                 break
-            line = raw_line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(message, dict) and isinstance(message.get("id"), int):
-                responses[message["id"]] = message
+            *lines, pending = (pending + chunk).split(b"\n")
+            for raw_line in lines:
+                line = raw_line.strip()
+                if not line.startswith(b"{"):
+                    continue
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(message, dict) and isinstance(message.get("id"), int):
+                    responses[message["id"]] = message
     except (OSError, ValueError) as exc:
         return responses, str(exc)
     finally:

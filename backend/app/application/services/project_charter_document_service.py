@@ -35,6 +35,14 @@ from backend.app.domain.entities.project_management import (
 )
 
 
+# La última es donde macOS instala Chrome: ahí nunca queda en el PATH.
+_CHROME_CANDIDATES = (
+    "google-chrome",
+    "chromium",
+    "chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+)
+
 PLACEHOLDER_PATTERN = re.compile(
     r"\b(todo|lorem ipsum|placeholder|generated deterministic baseline)\b",
     re.IGNORECASE,
@@ -829,7 +837,7 @@ class ProjectCharterDocumentService:
         chrome = configured or next(
             (
                 candidate
-                for candidate in ("google-chrome", "chromium", "chromium-browser")
+                for candidate in _CHROME_CANDIDATES
                 if shutil.which(candidate)
             ),
             "",
