@@ -189,7 +189,7 @@ def case_meta():
 def case_whatsapp():
     f = Fake("whatsapp", {"chats": []})
     c = {"id": "c1", "nombre": "Pedro", "ultimo_mensaje": at(), "lo_escribio": "el contacto", "atiende": "una persona", "texto": "hola, me pasás el precio?"}
-    return f, lambda: f.data["chats"].append(c), "Pedro escribió al WhatsApp de Nienfos", "normal"
+    return f, lambda: f.data["chats"].append(c), "Pedro (contacto nuevo) escribió al WhatsApp de Nienfos", "normal"
 
 
 def case_grupos():
@@ -427,3 +427,28 @@ def test_the_same_alert_with_another_measure_is_not_news(tmp_path):
         d.poll("apps")
     news = [i for s in sent for i in s["items"]]
     assert len(news) == 1 and news[0]["level"] == "normal"
+
+
+def test_a_check_that_stays_red_is_told_once_and_stays_pending(tmp_path):
+    """Encontrado en el ensayo real: una rama en rojo hace días avisaba con cada cambio subido."""
+    fail = lambda n, m: {"tarea": "ci", "rama": "main", "hora": at(minutes=m), "enlace": f"https://github.com/x/{n}"}  # noqa: E731
+    connector, clock, sent = Fake("github", {"repos": [{"repo": "polo", "fallas": []}], "pr_abiertos": []}), [NOW], []
+    d = detector(tmp_path, connector, clock, sent)
+    d.poll("github")
+    for n in (1, 2, 3):
+        clock[0] = NOW + timedelta(minutes=40 * n)
+        connector.data["repos"][0]["fallas"].insert(0, fail(n, 40 * n - 1))
+        d.poll("github")
+    assert [i["level"] for s in sent for i in s["items"]] == ["normal", "registro", "registro"]
+    assert len(sent[-1]["open"]) == 1
+
+
+def test_a_new_whatsapp_contact_is_one_line(tmp_path):
+    connector, happen, title, _ = CASES["whatsapp"]()
+    clock, sent = [NOW], []
+    d = detector(tmp_path, connector, clock, sent)
+    d.poll("whatsapp")
+    happen()
+    clock[0] = NOW + timedelta(minutes=5)
+    d.poll("whatsapp")
+    assert [i["title"] for s in sent for i in s["items"] if i["level"] != "registro"] == [title]
