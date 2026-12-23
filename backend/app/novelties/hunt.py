@@ -44,9 +44,10 @@ WORK_BRANCH = re.compile(r"^(?:wip|respaldo|resguardo|rescate|archive|backup|mac
 MEDIA = "png jpg jpeg gif webp avif svg mp4 mov webm mp3 wav m4a ogg pdf zip gz tgz ttf otf woff woff2 ico psd glb sqlite sqlite3 db apk aab ipa".split()
 NOT_CODE = ("*.md", "*.mdx", "*.txt", "*.csv", "*.lock", "package-lock.json")
 BLOCKS_ROBOTS = {401, 403, 405, 406, 429, 451, 503}
+BRAKE = [timedelta(minutes=m) for m in (15, 30, 60, 120, 240, 1440)]          # Si falla (no si no encuentra): cada vez más, hasta una prueba por día.
 GATHER = timedelta(hours=6)                                              # Cuánto espera lo terminado a que termine lo que corre, para contarlo junto.
 CACHE = Path.home() / ".cache/nienfos-busqueda"
-DEFAULTS = {"activo": False, "pausada": False, "cola_corta": 2, "minimo": 3.0, "cada_horas": 20, "maximo": 2, "dias": 30, "dueno": "",
+DEFAULTS = {"activo": False, "pausada": False, "cola_corta": 2, "minimo": 3.0, "maximo": 2, "dias": 30, "dueno": "",
             "excluidos": [], "ignorar": [], "ramas": {}, "locales": {}, "fuera": {}, "equipo_fabrica": "lenovo",
             # Cuántos enlatados más puede empezar sola. La frecuencia la decide Bruno con la medición del primero; nunca dos a la vez.
             "enlatados": 1,
@@ -303,12 +304,18 @@ class Hunt:
         return rows[0]["id"] if rows else None
 
     def _next(self) -> datetime | None:
-        """Desde cuándo se puede buscar otra vez. Cada búsqueda seguida que no deja nada duplica la espera, hasta una semana."""
-        last = self._meta("ultima")
-        if not last:
-            return None
-        hours = float(self.rule()["cada_horas"]) * 2 ** min(5, int(self._meta("vacias") or 0))
-        return datetime.fromisoformat(last) + timedelta(hours=min(7 * 24, hours))
+        """Sin esperas fijas: con cupo, una sale apenas termina la otra. Sólo frena haber fallado."""
+        brake = self._meta("freno")
+        return datetime.fromisoformat(brake) if brake else None
+
+    def _failed(self) -> str:
+        times = int(self._meta("fallas") or 0)
+        return "La última búsqueda se cortó" if times < 2 else f"Las últimas {times} búsquedas se cortaron"
+
+    def _dry(self) -> list[str]:
+        """Los terrenos de las últimas salidas seguidas que no dejaron nada: ahí no se vuelve enseguida."""
+        times = min(RECENT, int(self._meta("vacias") or 0))
+        return [r["ground"] for r in self._rows("SELECT DISTINCT ground FROM searches WHERE ground<>'' AND run IN (SELECT id FROM runs WHERE delivered IS NOT NULL ORDER BY delivered DESC LIMIT ?)", times)]
 
     def why_not(self) -> str:
         """Por qué no sale a buscar ahora. Vacío si puede."""
@@ -319,7 +326,7 @@ class Hunt:
             return "La búsqueda está en pausa en la configuración."
         if stopped := self._governor.blocked():
             return stopped
-        if self._open_run():
+        if self._open_run() or self._governor.busy(SEARCH):
             return "Ya hay una búsqueda en la cola o corriendo."
         waiting, room = self._governor.spare()
         if waiting > int(rule["cola_corta"]):
@@ -328,8 +335,7 @@ class Hunt:
             return f"Después de lo que ya está en la cola quedan {max(0.0, room):.1f} puntos: para buscar y empezar a armar hacen falta {float(rule['minimo']):.0f}."
         again = self._next()
         if again and self._now() < again:
-            empty = int(self._meta("vacias") or 0)
-            return f"Ya busqué hace poco{' y no dejó nada nuevo' if empty else ''}: vuelvo a buscar desde el {again.astimezone(ART):%d/%m a las %H:%M}."
+            return f"{self._failed()} sin entregar nada: pruebo de nuevo el {again.astimezone(ART):%d/%m a las %H:%M}."
         retry = self._meta("reintento")
         if retry and self._now() < datetime.fromisoformat(retry):
             return f"No pude leer ningún proyecto: pruebo de nuevo a las {datetime.fromisoformat(retry).astimezone(ART):%H:%M}."
@@ -357,12 +363,13 @@ class Hunt:
         day = now.astimezone(ART).date().isoformat()
         id = f"{SEARCH}-{day}-{len(self._rows('SELECT 1 FROM runs WHERE id LIKE ?', f'{SEARCH}-{day}-%')) + 1}"
         read = len(self._rows("SELECT 1 FROM projects WHERE error IS NULL"))
+        dry = self._dry()
         self._governor.add(id=id, title=f"Búsqueda abierta: qué hay de nuevo ahí afuera que valga la pena armar ({day})", source=SEARCH, size="medio",
-                           why="Sobra cupo y queda poco en la cola. Bruno pidió que esto se busque solo.", evidence=f"Id del trabajo: {id}. {read} proyectos leídos en su rama vigente",
+                           why="Sobra cupo y queda poco en la cola. Bruno pidió que esto se busque solo.", evidence=f"Id del trabajo: {id}. {read} proyectos leídos en su rama vigente"
+                                    + (f". La anterior no dejó nada: esta vez no vayas a {'; '.join(dry)[:350]}" if dry else ""),
                            done="El Bridge aceptó la entrega: búsquedas en terrenos nuevos (la mayoría, cosas que no nombró nadie) e ideas con fuentes, objeción y estudio de UX, o por qué no hay ninguna.")
         with self._lock:
             self._db.execute("INSERT INTO runs VALUES(?,?,NULL,NULL,NULL)", (id, iso(now)))
-        self._meta("ultima", iso(now))
 
     def _follow(self) -> None:
         """Lo que terminó, se frenó o se sacó de la cola sin entregar nada no deja la búsqueda trabada."""
@@ -372,8 +379,10 @@ class Hunt:
                 continue
             with self._lock:
                 self._db.execute("UPDATE runs SET closed=? WHERE id=?", (now, run["id"]))
-            if not run["delivered"]:
-                self._meta("vacias", str(int(self._meta("vacias") or 0) + 1))
+            if not run["delivered"]:  # Se cortó: no es que no haya encontrado. Se reintenta, cada vez más espaciado.
+                times = int(self._meta("fallas") or 0) + 1
+                self._meta("fallas", str(times))
+                self._meta("freno", iso(self._now() + BRAKE[min(times, len(BRAKE)) - 1]))
             self.projects.drop()
         for idea in self._rows("SELECT id FROM ideas WHERE state=?", QUEUED):
             if self._governor.state(idea["id"]) not in IN_QUEUE:
@@ -477,6 +486,8 @@ class Hunt:
         self._promote()
         saved = self._rows("SELECT title,state,reason FROM ideas WHERE run=?", run)
         chosen = [i["title"] for i in saved if i["state"] in (QUEUED, READY)]
+        self._meta("fallas", "0")
+        self._meta("freno", "")
         self._meta("vacias", "0" if chosen else str(int(self._meta("vacias") or 0) + 1))
         return out | {"ideas": [{"titulo": i["title"], "estado": i["state"], "motivo": i["reason"]} for i in saved]}
 
@@ -510,6 +521,8 @@ class Hunt:
         known = sum(bool(repeats(s["terreno"], old)) for s in found)
         if known * 2 > n:
             raise BadHunt(f"{known} de {n} búsquedas son de terrenos de las últimas salidas: salí a otro lado.")
+        if (dry := self._dry()) and sum(bool(repeats(s["terreno"], dry)) for s in found) > 1:
+            raise BadHunt("La salida anterior no dejó nada y estás volviendo a los mismos terrenos: salí a otro lado.")
         return found, {"busquedas": n, "libres": free, "repetidas": len(again), "terrenos": len(grounds), "terrenos_repetidos": known}
 
     def _roamed(self, run: str, sites: set[str]) -> dict:
@@ -640,12 +653,12 @@ class Hunt:
                 *(i["title"] for i in self._rows("SELECT title FROM ideas WHERE state<>?", NO))]
 
     def _promote(self) -> int:
-        """Lo elegible entra a la cola, de a pocas abiertas a la vez, primero lo de más puntaje y lo más chico."""
+        """Lo elegible entra a la cola, primero lo de más puntaje y lo más chico. Se limitan las que esperan, no las que corren: apenas se libera un lugar hay otra lista."""
         if not self.active:
             return 0
         entered = 0
         with self._lock:
-            open_now = len(self._rows("SELECT 1 FROM ideas WHERE state=?", QUEUED))
+            open_now = sum(self._governor.state(i["id"]) != "corriendo" for i in self._rows("SELECT id FROM ideas WHERE state=?", QUEUED))
             size = {"chico": 0, "medio": 1, "grande": 2}
             rows = sorted(self._rows("SELECT * FROM ideas WHERE state=?", READY), key=lambda i: (-i["score"], size[json.loads(i["body"])["esfuerzo"]], i["created"]))
             for row in rows:
@@ -767,9 +780,13 @@ class Hunt:
         run, last = self._open_run(), self._rows("SELECT * FROM runs WHERE delivered IS NOT NULL ORDER BY delivered DESC LIMIT 1")
         state = self._governor.state(run) if run else None
         again = self._next()
+        again = again if again and again > self._now() else None
+        why = "" if state == "corriendo" else self.why_not()
+        soon = "Apenas termine esta, si sigue sobrando cupo." if run else f"El {again.astimezone(ART):%d/%m a las %H:%M}." if again else "En cuanto se destrabe lo de arriba, sin esperar más." if why else "Ahora."
+        spent = [{"id": r["id"], "puntos": round(self._governor.used(r["id"]), 2)} for r in self._rows("SELECT id FROM runs ORDER BY at DESC LIMIT 5")]
         return {"activo": self.active, "pausada": bool(self.rule()["pausada"]), "que_busca": list(LOOKS_FOR),
-                "ahora": {"id": run, "estado": state} if run else None, "por_que_no_arranca": "" if state == "corriendo" else self.why_not(),
-                "proxima_desde": iso(again.astimezone(ART)) if again else None, "sin_nada_seguidas": int(self._meta("vacias") or 0),
+                "ahora": {"id": run, "estado": state} if run else None, "por_que_no_arranca": why, "proxima": soon, "uso": spent,
+                "proxima_desde": iso(again.astimezone(ART)) if again else None, "sin_nada_seguidas": int(self._meta("vacias") or 0), "fallas_seguidas": int(self._meta("fallas") or 0),
                 "ultima": {"id": last[0]["id"], "cuando": last[0]["delivered"], "ideas": self._count(last[0]["id"]), "amplitud": json.loads(last[0]["body"] or "{}").get("amplitud")} if last else None,
                 "enlatados": {"empezados": int(self._meta("enlatados") or 0), "habilitados": int(self.rule()["enlatados"]), "espera": self._canned_wait()}}
 
