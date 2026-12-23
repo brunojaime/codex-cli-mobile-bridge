@@ -1298,8 +1298,9 @@ OPS_CONNECTORS = (AppsConnector, GitHubConnector, CloudflareConnector, ServicesC
 def build_ops(config: dict) -> list:
     """Sólo las que esta máquina configuró; las declaradas pendientes dicen qué les falta."""
     from backend.app.application.services.role_connectors_extra import EXTRA_CONNECTORS
+    from backend.app.application.services.role_expenses import ExpensesConnector
 
-    built = [c(config[c.id]) for c in (*OPS_CONNECTORS, *EXTRA_CONNECTORS) if isinstance(config.get(c.id), dict)]
+    built = [c(config[c.id]) for c in (*OPS_CONNECTORS, *EXTRA_CONNECTORS, ExpensesConnector) if isinstance(config.get(c.id), dict)]
     ready = {c.id for c in built} | {"bridge", "correo", "calendario", "gestion"}
     waiting = config.get("pendientes") if isinstance(config.get("pendientes"), dict) else {}
     return built + [PendingConnector(id, str(p.get("nombre") or id), str(p.get("motivo") or "Falta conectarlo."))

@@ -18,18 +18,22 @@ import sqlite3
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from backend.app.application.services.role_connectors import (
+    ART,
     MAX_BODY,
+    BadQuery,
     ConnectorError,
     Reading,
     _int,
     _no_redirect,
+    day_text,
     http_json,
     local,
+    parse_at,
     read_access,
 )
 from backend.app.application.services.role_connectors_ops import (
@@ -244,6 +248,9 @@ class PayPalConnector(Closed):
             body = self._get("/v1/reporting/transactions", start_date=stamp(self._now() - timedelta(days=days)),
                              end_date=stamp(self._now()), fields="transaction_info", page_size=100)
             moves = [t["transaction_info"] for t in self._rows(body, "transaction_details")]
+            if int(body.get("total_pages") or 1) > 1:
+                warnings.append(f"Hay {body.get('total_items')} movimientos: esta lista está cortada en {len(moves)}. Pedí menos días.")
+            warnings.append("PayPal muestra los movimientos con hasta 3 horas de demora.")
         except ConnectorError as exc:
             if exc.code != "sin_permiso":
                 raise
@@ -480,6 +487,24 @@ class MeetingsConnector:
 
 # -- fuentes que esperan permiso ---------------------------------------------------------------------------------------------
 
+def zoho_session(form, access: dict, scopes: set[str], service: str) -> str:
+    """Una sesión de Zoho con ese permiso exacto; si permite más, no se usa."""
+    status, body = form("https://accounts.zoho.com/oauth/v2/token", {
+        "grant_type": "refresh_token", "refresh_token": access["token"],
+        "client_id": str(access.get("client_id")), "client_secret": str(access.get("client_secret"))})
+    body = body if isinstance(body, dict) else {}
+    if status in (400, 401) or body.get("error"):
+        # Zoho limita las renovaciones: insistir lo empeora.
+        if "too many" in str(body.get("error_description", "")).lower():
+            raise ConnectorError("rate_limited", f"{service} pidió esperar: demasiadas consultas seguidas.")
+        raise ConnectorError("acceso_rechazado", f"{service} no acepta el acceso: fue revocado o está mal cargado.")
+    if status != 200 or not body.get("access_token"):
+        raise rejected(service, status if status != 200 else 502)
+    if set(re.split(r"[\s,]+", str(body.get("scope", "")).lower().strip())) != scopes:
+        raise ConnectorError("permiso_excesivo", "El acceso no tiene el permiso exacto: no lo uso.")
+    return body["access_token"]
+
+
 class GoogleReader(Closed):
     """Una lectura de Google con permiso de sólo lectura propio (cliente y permiso guardados juntos)."""
 
@@ -507,22 +532,83 @@ class GoogleReader(Closed):
 
 
 class SearchConsoleConnector(GoogleReader):
+    """Con permiso de sólo lectura Google rechaza cualquier cambio. El rendimiento y la inspección se piden con POST, pero sólo leen."""
+
     id, name, service = "searchconsole", "Google Search Console", "Search Console"
     HOST = "https://www.googleapis.com"
+    INSPECT = "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect"
     PATHS = (r"/webmasters/v3/sites", r"/webmasters/v3/sites/[^/]+/sitemaps")
     SCOPE = "https://www.googleapis.com/auth/webmasters.readonly"
-    params: frozenset[str] = frozenset()
-    usage = "searchconsole: sitios verificados y errores de sus mapas"
+    params = frozenset({"ver", "sitio", "dias", "url"})
+    cache_seconds = 900.0
+    usage = ("searchconsole: cómo aparecen las webs en Google (dias=28): clics, impresiones y mapas; ver=busquedas o ver=paginas con sitio=…; "
+             "ver=indexacion con sitio=… (y url=… para una página)")
+    BY = {"busquedas": "query", "paginas": "page"}
+    VERDICT = {"PASS": "sí", "NEUTRAL": "no (excluida)", "FAIL": "no (con error)", "PARTIAL": "a medias"}
+
+    def __init__(self, config: dict, get: Get = get_json, form=http_form, now: Callable[[], datetime] = utcnow, ask=http_json) -> None:
+        super().__init__(config, get, form, now)
+        self._post = ask
+
+    def _ask(self, url: str, body: dict) -> dict:
+        if url != self.INSPECT and not re.fullmatch(re.escape(self.HOST) + r"/webmasters/v3/sites/[^/]+/searchAnalytics/query", url):
+            raise ConnectorError("solo_lectura", "Este acceso sólo lee.")
+        status, answer = self._post("POST", url, self._headers(self.access())["Authorization"].removeprefix("Bearer "), body)
+        if status != 200:
+            raise self._rejected(status, answer)
+        if not isinstance(answer, dict):
+            raise ConnectorError("respuesta", "Search Console respondió algo que no entiendo.")
+        return answer
+
+    def _numbers(self, site: str, start: date, end: date, by: str | None = None, limit: int = 25) -> list[dict]:
+        body = {"startDate": start.isoformat(), "endDate": end.isoformat(), "rowLimit": limit, **({"dimensions": [by]} if by else {})}
+        rows = self._ask(f"{self.HOST}/webmasters/v3/sites/{urllib.parse.quote(site, safe='')}/searchAnalytics/query", body).get("rows") or []
+        return [{**({"que": r["keys"][0]} if by else {}), "clics": int(r["clicks"]), "impresiones": int(r["impressions"]),
+                 "ctr": f"{r['ctr'] * 100:.1f} %".replace(".", ","), "posicion": round(r["position"], 1)} for r in rows]
 
     def read(self, params: dict[str, str]) -> Reading:
-        rows = []
-        for site in self._get("/webmasters/v3/sites").get("siteEntry") or []:
-            url = site["siteUrl"]
-            maps = self._get(f"/webmasters/v3/sites/{urllib.parse.quote(url, safe='')}/sitemaps").get("sitemap") or []
-            rows.append({"sitio": url, "verificado": site.get("permissionLevel") != "siteUnverifiedUser",
-                         "errores": sum(int(m.get("errors") or 0) for m in maps),
-                         "avisos": sum(int(m.get("warnings") or 0) for m in maps)})
-        return Reading(source="Google Search Console", data={"sitios": rows})
+        what = view(params, ("resumen", *self.BY, "indexacion"))
+        days = _int(params, "dias", 28, 1, 480)
+        sites = [(s["siteUrl"], s.get("permissionLevel") != "siteUnverifiedUser") for s in self._get("/webmasters/v3/sites").get("siteEntry") or []]
+        end = self._now().astimezone(ART).date() - timedelta(days=1)
+        start = end - timedelta(days=days - 1)
+        warnings = ["Google tarda 2 o 3 días en cerrar los números: los últimos días pueden faltar."]
+        zero = {"clics": 0, "impresiones": 0, "ctr": None, "posicion": None}
+        if what == "resumen":
+            rows = []
+            for url, verified in sites:
+                if not verified:
+                    warnings.append(f"{url} está sin verificar: Google no deja leer sus datos.")
+                    rows.append({"sitio": url, "verificado": False, "errores": None, "avisos": None, "mapas": None, "ultimos": None, "anteriores": None})
+                    continue
+                maps = self._get(f"/webmasters/v3/sites/{urllib.parse.quote(url, safe='')}/sitemaps").get("sitemap") or []
+                rows.append({"sitio": url, "verificado": True,
+                             "errores": sum(int(m.get("errors") or 0) for m in maps), "avisos": sum(int(m.get("warnings") or 0) for m in maps),
+                             "mapas": [{"mapa": m.get("path"), "leido_por_google": local(m.get("lastDownloaded")), "pendiente": bool(m.get("isPending")),
+                                        "paginas_enviadas": sum(int(c.get("submitted") or 0) for c in m.get("contents") or [])} for m in maps],
+                             "ultimos": (self._numbers(url, start, end) or [zero])[0],
+                             "anteriores": (self._numbers(url, start - timedelta(days=days), start - timedelta(days=1)) or [zero])[0]})
+            return Reading(source="Google Search Console", warnings=warnings, data={"desde": start.isoformat(), "hasta": end.isoformat(), "sitios": rows})
+        wanted = (params.get("sitio") or "").strip().rstrip("/").removeprefix("https://").lower()
+        site = next((u for u, ok in sites if ok and wanted and u.rstrip("/").removeprefix("https://") == wanted), None)
+        if site is None:
+            raise BadQuery("Falta «sitio», o no está verificado. Se puede: " + ", ".join(u for u, ok in sites if ok) + ".")
+        if what in self.BY:
+            rows = self._numbers(site, start, end, self.BY[what])
+            if len(rows) == 25:
+                warnings.append("Son los 25 primeros por clics.")
+            return Reading(source="Google Search Console", warnings=warnings, data={"sitio": site, "desde": start.isoformat(), "hasta": end.isoformat(), what: rows})
+        pages = [params["url"]] if params.get("url") else list(dict.fromkeys(
+            [site, *(r["que"] for r in self._numbers(site, start, end, "page", 5))]))[:6]
+        if any(not p.startswith(site) for p in pages):
+            raise BadQuery(f"La página tiene que ser de {site}")
+        warnings.append("Google no deja leer por programa el total de páginas indexadas: se revisan una por una. El total está en su panel.")
+        out = []
+        for page in pages:
+            state = (self._ask(self.INSPECT, {"inspectionUrl": page, "siteUrl": site, "languageCode": "es-AR"}).get("inspectionResult") or {}).get("indexStatusResult") or {}
+            out.append({"pagina": page, "en_google": self.VERDICT.get(state.get("verdict"), "sin dato"), "motivo": state.get("coverageState"),
+                        "ultima_visita_de_google": local(state.get("lastCrawlTime"))})
+        return Reading(source="Google Search Console", warnings=warnings, data={"sitio": site, "paginas": out})
 
 
 class GoogleCloudConnector(GoogleReader):
@@ -540,22 +626,74 @@ class GoogleCloudConnector(GoogleReader):
 
 
 class ZeptoMailConnector(Closed):
+    """Permiso propio de sólo lectura (Zeptomail.email.READ): con él no se puede mandar. Las claves con que mandan las apps no se usan acá."""
+
     id, name, service = "zeptomail", "ZeptoMail (correos que mandan las apps)", "ZeptoMail"
-    HOST = "https://api.zeptomail.com"
-    PATHS = (r"/v1\.1/email/bounces",)
+    HOST = "https://cpaas.zoho.com"
+    PATHS = (r"/v1\.1/email",)
+    SCOPE = "zeptomail.email.read"
     params = frozenset({"dias"})
     permission = READ_ONLY
-    usage = "zeptomail: correos de las apps que rebotaron (dias=3)"
+    cache_seconds = 1800.0
+    usage = "zeptomail: correos que mandaron las apps, los que rebotaron y crédito que queda, estimado (dias=7)"
+    PAGE, PAGES = 100, 60
+    KEEP = 60  # Días que ZeptoMail guarda la lista.
+
+    def __init__(self, config: dict, get: Get = get_json, form=http_form, now: Callable[[], datetime] = utcnow) -> None:
+        super().__init__(config, get, now)
+        self._form = form
+        self._session: tuple[datetime, str] | None = None
 
     def _headers(self, access: dict) -> dict[str, str]:
-        return {"Authorization": f"Zoho-oauthtoken {access['token']}"}
+        if self._session is None or self._session[0] <= self._now():
+            self._session = (self._now() + timedelta(minutes=50), zoho_session(self._form, access, {self.SCOPE}, "ZeptoMail"))
+        return {"Authorization": f"Zoho-oauthtoken {self._session[1]}"}
+
+    def _emails(self, since: datetime, **only: str) -> tuple[list[dict], bool]:
+        rows: list[dict] = []
+        stamp = lambda at: at.astimezone(ART).strftime("%d/%m/%Y, %I:%M %p")  # noqa: E731
+        for _ in range(self.PAGES):
+            page = self._rows(self._get("/v1.1/email", date_from=stamp(since), date_to=stamp(self._now()), offset=len(rows), limit=self.PAGE, **only), "data")
+            rows += page
+            if len(page) < self.PAGE:
+                return rows, True
+        return rows, False
 
     def read(self, params: dict[str, str]) -> Reading:
-        since = self._now() - timedelta(days=_int(params, "dias", 3, 1, 30))
-        rows = self._rows(self._get("/v1.1/email/bounces", date_from=since.strftime("%Y-%m-%d"), limit=100), "data")
-        return Reading(source="ZeptoMail", data={"rebotes": [{
-            "id": str(b.get("request_id")), "app": b.get("mailagent"), "tipo": b.get("bounce_type"), "motivo": (b.get("reason") or "")[:160],
-            "hora": local(b.get("time"))} for b in rows]})
+        days = _int(params, "dias", 7, 1, 30)
+        since = self._now() - timedelta(days=days)
+        sent, whole = self._emails(since)
+        warnings = [] if whole else [f"Hay más de {len(sent)} correos: la cuenta está cortada."]
+        failed = []
+        for kind, flag in (("rebote definitivo", "is_hb"), ("rebote pasajero", "is_sb"), ("no salió", "is_mailfailure")):
+            failed += [(kind, m) for m in self._emails(since, **{flag: "true"})[0]]
+        apps = self._config.get("agentes") if isinstance(self._config.get("agentes"), dict) else {}
+        app = lambda m: apps.get(str(m.get("agent_key")), str(m.get("agent_name") or m.get("agent_key") or "")[:12] or None)  # noqa: E731
+        by_app: dict[str, int] = {}
+        for m in sent:
+            by_app[app(m) or "sin nombre"] = by_app.get(app(m) or "sin nombre", 0) + 1
+        warnings.append("ZeptoMail no informa el motivo del rebote por este camino: el detalle está en su panel.")
+        return Reading(source="ZeptoMail (cuenta Nienfos)", warnings=warnings, data={
+            "dias": days, "enviados": len(sent), "por_app": by_app, "credito": self._credit(warnings), "rebotes": [{
+                "id": str(m.get("email_reference") or m.get("request_id")), "app": app(m), "tipo": kind,
+                "asunto": (m.get("subject") or "")[:80], "hora": local(m.get("sent_time"))} for kind, m in failed]})
+
+    def _credit(self, warnings: list[str]) -> dict | None:
+        """La API no lo dice: es lo que mostraba el panel un día, menos lo enviado desde entonces."""
+        base = self._config.get("credito") if isinstance(self._config.get("credito"), dict) else {}
+        seen, ends = parse_at(base.get("visto")), parse_at(base.get("vence"))
+        if not seen or not isinstance(base.get("quedaban"), int) or self._now() - seen > timedelta(days=self.KEEP):
+            warnings.append("No sé cuánto crédito queda: ZeptoMail no lo informa por este camino y el último dato del panel es viejo.")
+            return None
+        used, whole = self._emails(seen)
+        if not whole:
+            warnings.append("No pude estimar el crédito: hay demasiados correos para contar.")
+            return None
+        left = max(0, base["quedaban"] - len(used))
+        warnings.append(f"El crédito es una cuenta: {base['quedaban']} que mostraba el panel el {day_text(seen)}, menos {len(used)} enviados desde entonces.")
+        if ends and ends - self._now() < timedelta(days=30):
+            warnings.append(f"El crédito vence el {day_text(ends)}.")
+        return {"quedan_aprox": left, "poco": left < int(self._config.get("avisar_con") or 2000), "vence": day_text(ends) if ends else None}
 
 
 class AnthropicConnector(Closed):

@@ -1,0 +1,110 @@
+"""ZeptoMail, Search Console y PayPal: permiso exacto, sólo lectura, y nada cortado o sin leer que parezca vacío."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from backend.app.application.services import role_connectors_extra as extra
+from backend.app.application.services.role_connectors import BadQuery, ConnectorError
+
+NOW = datetime(2026, 12, 23, 1, 0, tzinfo=timezone.utc)  # Martes 22, 22:00 en Argentina.
+
+
+def zepto(answer, scope="Zeptomail.email.READ", status=200, **config):
+    seen: list[str] = []
+    c = extra.ZeptoMailConnector(config, get=lambda url, headers: (seen.append(url), answer(url))[1], now=lambda: NOW,
+                                 form=lambda *_: (status, {"access_token": "t", "scope": scope}))
+    c.access = lambda: {"token": "r"}
+    return c, seen
+
+
+def test_zeptomail_counts_bounces_and_estimates_credit():
+    mails = [{"email_reference": f"m{i}", "agent_key": "k1", "sent_time": "2026-12-22T20:00:00Z"} for i in range(130)]
+
+    def answer(url):
+        if "is_hb" in url:
+            return 200, {"data": [mails[0] | {"subject": "Turno"}]}
+        if "is_" in url:
+            return 200, {"data": []}
+        start = int(url.split("offset=")[1].split("&")[0])
+        return 200, {"data": mails[start:start + 100]}
+
+    c, seen = zepto(answer, agentes={"k1": "Polo"}, credito={"quedaban": 7093, "visto": "2026-12-22T22:00:00-03:00", "vence": "2027-04-12T23:59:00-03:00"})
+    r = c.read({})
+    assert r.data["enviados"] == 130 and r.data["por_app"] == {"Polo": 130}
+    assert r.data["rebotes"] == [{"id": "m0", "app": "Polo", "tipo": "rebote definitivo", "asunto": "Turno", "hora": r.data["rebotes"][0]["hora"]}]
+    assert r.data["credito"] == {"quedan_aprox": 6963, "poco": False, "vence": r.data["credito"]["vence"]}
+    assert any("El crédito es una cuenta" in w for w in r.warnings) and any("motivo del rebote" in w for w in r.warnings)
+    assert all(u.startswith("https://cpaas.zoho.com/v1.1/email?") for u in seen)
+
+
+def test_zeptomail_refuses_wider_access_and_says_when_it_ignores_the_credit():
+    for scope in ("Zeptomail.email.ALL", "Zeptomail.email.READ,ZohoMail.messages.CREATE", ""):
+        c, seen = zepto(lambda _u: (200, {"data": []}), scope=scope)
+        with pytest.raises(ConnectorError) as failure:
+            c.read({})
+        assert failure.value.code == "permiso_excesivo" and not seen
+    old = {"quedaban": 9000, "visto": (NOW - timedelta(days=61)).isoformat()}
+    r = zepto(lambda _u: (200, {"data": []}), credito=old)[0].read({})
+    assert r.data["credito"] is None and any("No sé cuánto crédito" in w for w in r.warnings)
+    with pytest.raises(ConnectorError):
+        zepto(lambda _u: (200, {"data": []}), status=400)[0].read({})
+    with pytest.raises(ConnectorError):
+        zepto(lambda _u: (200, {"data": []}))[0]._get("/v1.1/email/template")
+
+
+def console(sites=None):
+    asked: list[tuple] = []
+
+    def ask(method, url, token, body):
+        asked.append((url, body))
+        if "inspect" in url:
+            return 200, {"inspectionResult": {"indexStatusResult": {"verdict": "NEUTRAL", "coverageState": "Rastreada: actualmente sin indexar"}}}
+        key = {"query": "peluquería", "page": "https://nienfos.com/precios"}.get((body.get("dimensions") or [None])[0])
+        return 200, {"rows": [{**({"keys": [key]} if key else {}), "clicks": 5, "impressions": 100, "ctr": 0.05, "position": 8.26}]}
+
+    def get(url, _h):
+        if url.endswith("/sites"):
+            return 200, {"siteEntry": sites if sites is not None else [
+                {"siteUrl": "https://nienfos.com/", "permissionLevel": "siteOwner"}, {"siteUrl": "sc-domain:nienfos.com", "permissionLevel": "siteUnverifiedUser"}]}
+        assert "sc-domain" not in url, "No se pide lo que Google no deja leer."
+        return 200, {"sitemap": [{"path": "https://nienfos.com/sitemap.xml", "errors": "1", "warnings": "0", "contents": [{"submitted": "12"}]}]}
+
+    c = extra.SearchConsoleConnector({}, get=get, form=lambda *_: (200, {"access_token": "t", "scope": extra.SearchConsoleConnector.SCOPE}), now=lambda: NOW, ask=ask)
+    c.access = lambda: {"token": "r"}
+    return c, asked
+
+
+def test_search_console_performance_sitemaps_and_index():
+    c, asked = console()
+    r = c.read({})
+    good, unverified = r.data["sitios"]
+    assert good["ultimos"] == {"clics": 5, "impresiones": 100, "ctr": "5,0 %", "posicion": 8.3} and good["errores"] == 1 and good["mapas"][0]["paginas_enviadas"] == 12
+    assert unverified["verificado"] is False and unverified["ultimos"] is None and any("sin verificar" in w for w in r.warnings)
+    assert (r.data["desde"], r.data["hasta"]) == ("2026-11-24", "2026-12-21")
+    assert asked[1][1]["endDate"] == "2026-11-23"  # El período anterior no se pisa con este.
+    assert c.read({"ver": "busquedas", "sitio": "nienfos.com"}).data["busquedas"][0]["que"] == "peluquería"
+    index = c.read({"ver": "indexacion", "sitio": "https://nienfos.com"})
+    assert [p["pagina"] for p in index.data["paginas"]] == ["https://nienfos.com/", "https://nienfos.com/precios"]
+    assert index.data["paginas"][0]["en_google"] == "no (excluida)" and any("no deja leer por programa el total" in w for w in index.warnings)
+
+
+def test_search_console_only_asks_what_it_must():
+    c, _ = console()
+    for bad in ({"ver": "paginas"}, {"ver": "indexacion", "sitio": "otro.com"}, {"ver": "indexacion", "sitio": "nienfos.com", "url": "https://malo.com/"},
+                {"ver": "busquedas", "sitio": "sc-domain:nienfos.com"}):
+        with pytest.raises(BadQuery):
+            c.read(bad)
+    for url in ("https://www.googleapis.com/webmasters/v3/sites/x", "https://indexing.googleapis.com/v3/urlNotifications:publish"):
+        with pytest.raises(ConnectorError):
+            c._ask(url, {})
+
+
+def test_paypal_says_when_the_list_is_cut():
+    move = {"transaction_info": {"transaction_id": "T1", "transaction_status": "S", "transaction_amount": {"value": "-3.00", "currency_code": "USD"}, "transaction_updated_date": "2026-12-20T10:00:00Z"}}
+    c = extra.PayPalConnector({}, get=lambda url, _h: (200, {"items": []} if "disputes" in url else {"transaction_details": [move], "total_pages": 3, "total_items": 240}),
+                              enter=lambda *_: (200, {"access_token": "t"}), now=lambda: NOW)
+    c.access = lambda: {"token": "x", "client_id": "c"}
+    r = c.read({})
+    assert r.data["movimientos"][0]["sentido"] == "salió" and any("cortada" in w and "240" in w for w in r.warnings)
