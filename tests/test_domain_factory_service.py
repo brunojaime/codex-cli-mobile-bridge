@@ -372,7 +372,7 @@ def test_domain_factory_rejects_workspace_outside_projects_root(
 
 def test_domain_factory_route_registered_on_root_and_api_v1() -> None:
     app = create_app()
-    paths = {route.path for route in app.routes}
+    paths = set(app.openapi()["paths"])
 
     assert "/sessions/{session_id}/domain-factory/start" in paths
     assert "/api/v1/sessions/{session_id}/domain-factory/start" in paths
