@@ -425,7 +425,7 @@ class PushNotificationService:
             "title": f"{label} · {ask['project']} {what}" if label else f"{ask['project']} {what}",
             "body": " · ".join([text or "Tocá para verlo.", *extra]),
             "summary": "Te necesita",
-            "session_id": event["session_id"],
+            "session_id": event["session_id"] or "equipo",
             "workspace_path": ask["project"],
             "message_id": ask["key"],
             "job_id": ask["key"],

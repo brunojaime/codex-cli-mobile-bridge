@@ -9,6 +9,8 @@ import 'package:flutter/foundation.dart';
 import 'package:record/record.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/pending_permission.dart';
+import '../models/run_overview.dart';
 import '../models/voice_mode.dart';
 import 'android_audio_focus_controller.dart';
 import 'api_client.dart';
@@ -209,6 +211,13 @@ class ApiVoiceBackend implements VoiceBackend {
 
   @override
   Future<List<VoiceResult>> results() => _api.listVoiceResults();
+
+  @override
+  Future<PermissionBoard> permissions() => _api.listPermissions();
+
+  @override
+  Future<bool> answerPermission(String id, InteractionDecision decision) =>
+      _api.answerPermission(id, decision);
 
   @override
   Future<VoiceNoticeMode?> noticeMode() => _api.getVoiceNoticeMode();

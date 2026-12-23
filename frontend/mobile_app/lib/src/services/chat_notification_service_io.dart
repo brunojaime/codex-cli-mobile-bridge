@@ -235,6 +235,11 @@ class _LocalChatNotificationService
     } catch (_) {/* Other notification kinds have their own parser. */}
     final chat = ChatNotificationTarget.parse(payload);
     if (chat != null) {
+      if (chat.permissionId != null) {
+        _pendingVoice = chat;
+        _voiceTaps.add(chat);
+        return;
+      }
       if (chat.delegated) {
         unawaited(_openDelegated(chat, actionId));
         return;

@@ -1,3 +1,4 @@
+import '../models/pending_permission.dart';
 import '../models/voice_mode.dart';
 import '../models/relevo.dart';
 import '../models/fleet.dart';
@@ -2599,6 +2600,29 @@ class ApiClient {
     return ((payload['items'] as List<dynamic>?) ?? const <dynamic>[])
         .map((item) => VoiceResult.fromJson(item as Map<String, dynamic>))
         .toList();
+  }
+
+  /// What waits for Bruno on every machine. Empty on older Bridges.
+  Future<PermissionBoard> listPermissions() async {
+    final response = await _client.get(Uri.parse('$baseUrl/voice/permissions'));
+    if (response.statusCode == 404) return const PermissionBoard();
+    if (response.statusCode != 200) {
+      throw Exception('Failed to fetch permissions: ${response.statusCode}');
+    }
+    return PermissionBoard.fromJson(
+        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>);
+  }
+
+  /// False: it was not waiting anymore.
+  Future<bool> answerPermission(String id, InteractionDecision decision) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/voice/permissions/${Uri.encodeComponent(id)}'),
+      headers: const <String, String>{'Content-Type': 'application/json'},
+      body: jsonEncode(decision.toJson()),
+    );
+    if (response.statusCode == 200) return true;
+    if (response.statusCode == 409 || response.statusCode == 404) return false;
+    throw Exception('Failed to answer: ${response.statusCode}');
   }
 
   Future<VoiceNoticeMode?> getVoiceNoticeMode() async {
