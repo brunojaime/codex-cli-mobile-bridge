@@ -596,7 +596,8 @@ def test_different_things_stay_apart_and_a_new_date_moves_the_same_one(tmp_path)
     things = ("presupuesto", "contrato", "diseño", "manual", "catálogo")
     for who, thing in zip(("Bruno (Nienfos)", "Nienfos (Bruno)", "Bruno y Mariano (Nienfos)", "Bruno y equipo (Nienfos)", "Mariano (Nienfos, tentativo)"), things):
         assert m.commit(who=who, to="Tarano", what=f"entregar el {thing} firmado")["mine"] is True, who
-    assert m.commit(who="Cliente (Tarano)", to="Nienfos", what="mandar la lista de precios vigente")["mine"] is False
+    theirs = m.commit(who="Cliente (Tarano)", to="Nienfos", what="mandar la lista de precios vigente")
+    assert theirs["mine"] is False and theirs["person"] == "cliente tarano" and "lista de precios" in m.brief(["Reunión Tarano"])
 
 
 def test_what_was_closed_or_deleted_is_not_announced_later(tmp_path):
