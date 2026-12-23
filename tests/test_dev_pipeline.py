@@ -968,6 +968,7 @@ def test_stage_run_uses_reviewer_auto_chain_preset_and_records_evidence(
         environment="dev",
         repo_root=repo_root,
         api_base_url=stage["backend_url"],
+        codex_command=f"env FAKE_CODEX_DELAY_SECONDS=1.5 {_FAKE_CODEX}",
         projects_root=tmp_path,
     )
     session_id = stage_client.post(
