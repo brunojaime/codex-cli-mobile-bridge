@@ -53,7 +53,8 @@ Bruno con hechos comprobables, y muestra la prueba. **Nace apagada.**
 
 - Si la fuente dice que falta (la cuota sigue impaga), eso le gana a cualquier parecido: no se propone.
 - Pedir dos cosas a la vez, o dar a elegir, nunca cierra solo. Un repo muestra que algo se hizo, no que se mandó.
-- Lo propuesto sale de «falta» y queda en una sola línea hasta que Bruno conteste. Se pregunta una vez.
+- Lo propuesto sale de «falta» y queda en una sola línea hasta que Bruno conteste. Se pregunta una vez,
+  y todo junto: un solo aviso de la encargada con la lista completa (tema `cierres:preguntas`), contado como uno en el tope del día.
 - Si Bruno dice que no estaba, esa prueba no vuelve; una nueva se propone, pero ya no cierra sola.
 - Una decisión no se contesta: deja de listarse, y su ejecución queda abierta por si seguía algo. Si cambia la pregunta, vuelve.
 - Lo que no se pudo leer se informa en `sin_leer` y no prueba nada. Git se lee de los clones de esta máquina, sin traer ni escribir:

@@ -24,6 +24,7 @@ GATHER, BETWEEN = timedelta(minutes=10), timedelta(minutes=45)
 WAKE, SLEEP, DIGEST_UNTIL = 8, 22, 14
 SHOW = 8
 DAILY_CAP = 12
+ASKS = "cierres:preguntas"  # Tema de lo que parece hecho y espera que Bruno diga.
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items(uid TEXT PRIMARY KEY, source TEXT NOT NULL, role TEXT NOT NULL, level TEXT NOT NULL, topic TEXT NOT NULL,
@@ -191,9 +192,9 @@ class Inbox:
     def _tell(self, role: str, rows: list, level: str, now: datetime) -> dict | None:
         if not rows:
             return None
-        lines = [self._line(r) for r in rows]
+        news, asks = [self._line(r) for r in rows if r["topic"] != ASKS], self._asks(rows)
         notice = {"id": _notice_id([r["uid"] for r in rows]), "role": role, "level": level, "digest": False, "count": len(rows),
-                  "summary": _join([r["title"] for r in rows]), "content": "\n".join(lines[:20]) + (f"\n- Y {len(lines) - 20} más." if len(lines) > 20 else ""),
+                  "summary": _join([r["title"] for r in rows]), "content": "\n\n".join(b for b in (_list(news, 20), asks) if b),
                   "items": [r["uid"] for r in rows], "drafts": _drafts(rows)}
         self._send(notice, now)
         if level == NORMAL:
@@ -218,8 +219,10 @@ class Inbox:
         if not news and not fresh and not coming:
             return None  # Sólo sigue faltando lo mismo de ayer: no hay nada para contar.
         blocks = []
-        if news:
-            blocks.append("Pasó:\n" + _list([self._line(r) for r in news], 12))
+        if happened := [self._line(r) for r in news if r["topic"] != ASKS]:
+            blocks.append("Pasó:\n" + _list(happened, 12))
+        if asks := self._asks(news):
+            blocks.append(asks)
         if fresh:
             blocks.append("Falta:\n" + _list([f"- {r['title']}. [{r['key']}]" for r in fresh], SHOW))
         if old:
@@ -237,6 +240,11 @@ class Inbox:
         notice |= {k: friendly(notice[k], now) for k in ("summary", "content")}
         self._notify(notice)
         self._db.executemany("UPDATE items SET told_at=?, notice=? WHERE uid=?", [(iso(now), notice["id"], u) for u in notice["items"]])
+
+    def _asks(self, rows: list) -> str:
+        """Lo que parece ya hecho va junto y entero: es una sola pregunta con su lista."""
+        lines = [self._line(r) for r in rows if r["topic"] == ASKS]
+        return "Parece que esto ya está; preguntale todo junto cuáles doy por cumplidos:\n" + "\n".join(lines) if lines else ""
 
     @staticmethod
     def _line(r) -> str:
