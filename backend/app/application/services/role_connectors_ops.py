@@ -830,6 +830,9 @@ class StoresConnector:
         self._http, self._form, self._now = http, form, now
         self._play_seen: dict[str, tuple[datetime, dict[str, list[dict] | None]]] = {}
 
+    def pause_key(self, params: dict[str, str]) -> str:
+        return f"tiendas:{params.get('tienda') or 'ambas'}"
+
     def probe(self) -> dict[str, str]:
         return {"app": self._packages[0]} if self._packages else {}  # Una sola: el cupo de Google es chico.
 
