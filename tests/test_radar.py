@@ -70,6 +70,8 @@ def test_every_kind_of_source():
     assert parse("npm", "svelte", b'{"version":"5.9.1"}')[0]["title"] == "svelte 5.9.1"
     assert parse("pypi", "fastapi", b'{"info":{"version":"1.0"}}')[0]["key"] == "1.0"
     assert [i["title"] for i in parse("html", "x", b"<h1>Corto</h1><h2>Una <b>novedad</b> grande</h2>")] == ["Una novedad grande"]
+    markdown = "# Cambios\n\n## 22 de diciembre\n\n- Sale el modelo nuevo de [voz](https://a.dev) con pantalla compartida\n- corto\n".encode()
+    assert [i["title"] for i in parse("html", "x", markdown)] == ["22 de diciembre", "Sale el modelo nuevo de [voz] con pantalla compartida"]
     atom = b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>t1</id><title>v2.0</title><updated>2026-12-20T10:00:00Z</updated><link href="https://github.com/a/b"/></entry></feed>'
     assert parse("github", "sveltejs/kit", atom)[0] | {"at": None} == {"key": "t1", "title": "kit v2.0", "url": "https://github.com/a/b", "at": None, "detail": ""}
     with pytest.raises(ValueError, match="entidades"):
