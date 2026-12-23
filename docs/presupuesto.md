@@ -46,9 +46,9 @@ promedio de los últimos trabajos iguales. Hasta dos a la vez, tres contando lo 
 
 ## Permisos que nadie contesta
 
-Una ejecución que pide permiso o pregunta algo queda parada, y además frena el reinicio del Bridge (23/12: casi 7 horas por un `rm`
-con variable y comodín, que Claude Code consulta siempre). Ahora, si nadie contesta en 10 minutos (2 si es automática), el Bridge
-responde **que no** y le pide otra forma o seguir con otra parte. Nunca concede nada.
+El Bridge **nunca concede un permiso solo**: Permitir es siempre un toque de Bruno. Cómo se avisa y se contesta:
+[permisos.md](permisos.md). Un permiso de un trabajo mandado a ejecutar que nadie contesta en 10 minutos no lo deja colgado ni frena
+el reinicio: el agente sigue con otra parte, sin ese permiso, y queda informado en Pendientes. Preguntas y planes esperan siempre.
 
 De 22 a 8 lo automático no avisa: queda en pendientes.
 
