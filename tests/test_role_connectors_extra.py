@@ -54,6 +54,33 @@ def test_zeptomail_refuses_wider_access_and_says_when_it_ignores_the_credit():
         zepto(lambda _u: (200, {"data": []}))[0]._get("/v1.1/email/template")
 
 
+EL_404 = {"error": {"code": "EL_404", "message": "Email log not found"}, "status": "failure"}
+
+
+def test_zeptomail_without_bounces_is_zero():
+    mail = {"email_reference": "m", "agent_key": "k", "sent_time": "2026-12-22T20:00:00Z"}
+    for empty in ((200, {"data": []}), (400, EL_404), (200, EL_404)):
+        r = zepto(lambda url, empty=empty: empty if "is_" in url else (200, {"data": [mail]}))[0].read({})
+        assert r.data["enviados"] == 1 and r.data["rebotes"] == []
+        assert zepto(lambda _u, empty=empty: empty)[0].read({}).data["enviados"] == 0
+
+
+def test_zeptomail_never_takes_the_unknown_for_zero(caplog):
+    mail = {"subject": "Turno de Ana", "to": "ana@x.test"}
+    for answer, code in (((200, {"status": "success"}), "respuesta"), ((200, {"data": None}), "respuesta"), ((200, {"data": {"ana@x.test": mail}}), "respuesta"),
+                         ((200, {"data": ["x"]}), "respuesta"), ((200, None), "respuesta"), ((200, {"data": [], "error": {"code": "XX_1"}}), "respuesta"),
+                         ((400, {"error": {"code": "LE_101", "message": "ana@x.test"}}), "servicio"), ((500, EL_404), "servicio"),
+                         ((401, None), "acceso_rechazado"), ((403, EL_404), "sin_permiso"), ((429, None), "rate_limited")):
+        # También cuando sólo falla el filtro de rebotes: no se informa «sin rebotes».
+        for only in ("", "is_mailfailure"):
+            c, _ = zepto(lambda url, answer=answer, only=only: answer if only in url else (200, {"data": [mail]}))
+            with pytest.raises(ConnectorError) as failure:
+                c.read({})
+            assert failure.value.code == code
+    assert "lista de 1" in caplog.text and "LE_101" in caplog.text
+    assert "ana@" not in caplog.text and "Turno" not in caplog.text
+
+
 def console(sites=None):
     asked: list[tuple] = []
 
