@@ -194,28 +194,71 @@ def test_pausing_or_turning_it_off_also_holds_what_is_in_the_queue(tmp_path):
     assert d.hunt.holds(IDEA) and d.hunt.holds(SEARCH) and not d.hunt.holds("radar")
 
 
-def test_each_search_that_leaves_nothing_doubles_the_wait_and_a_good_one_resets_it(tmp_path):
+def test_with_room_the_next_search_leaves_as_soon_as_the_last_one_ends(tmp_path):
     d = Night(tmp_path)
-    waits = []
-    for n in range(3):
-        run = d.search()
-        started = datetime.fromisoformat(d.hunt._meta("ultima"))
-        d.hunt.deliver(delivery(run, *([idea()] if n == 2 else []), tag=f"v{n}"))
-        d.finish(run)
-        waits.append((d.hunt._next() - started) / timedelta(hours=1))
-        d.hunt.tick()
-        assert "busqué hace poco" in d.hunt.why_not() or n == 2
-        # La semana del cupo de la prueba es una sola: se corre la espera, no el reloj.
-        d.hunt._meta("ultima", (d.clock[0] - timedelta(days=30)).isoformat())
-    assert waits == [40, 80, 20]
+    first = d.search()
+    d.hunt.deliver(delivery(first, tag="v0"))
+    d.hunt.tick()
+    assert d.hunt.status()["ahora"]["id"] == first and "Apenas termine" in d.hunt.status()["proxima"]  # Entregó, pero sigue corriendo: nunca dos.
+    d.finish(first)
+    second = d.search()
+    assert second != first and (d.clock[0] - datetime.fromisoformat(d.item(first)["ended"])) <= timedelta(minutes=10)
+    assert len(d.governor._items(READY, PAUSED, RUNNING)) == 1
 
 
-def test_a_search_that_ends_without_delivering_does_not_block_the_next(tmp_path):
+def test_finding_nothing_changes_the_ground_instead_of_waiting(tmp_path):
     d = Night(tmp_path)
     run = d.search()
+    d.hunt.deliver(delivery(run, tag="v0"))
     d.finish(run)
-    d.hunt.tick()
-    assert d.item(run)["state"] == DONE and d.hunt._open_run() is None and d.hunt._meta("vacias") == "1"
+    run = d.search()
+    old = [s["terreno"] for s in searches("v0")]
+    assert "no dejó nada" in d.item(run)["evidence"] and old[0] in d.item(run)["evidence"] and d.hunt.status()["sin_nada_seguidas"] == 1
+    back = [s | {"terreno": old[k]} if k < 2 else s for k, s in enumerate(searches("v1"))]
+    with pytest.raises(BadHunt, match="mismos terrenos"):
+        d.hunt.deliver(delivery(run, busquedas=back))
+    d.hunt.deliver(delivery(run, idea(), tag="v1"))
+    assert d.hunt.status()["sin_nada_seguidas"] == 0 and d.hunt._dry() == []
+
+
+def test_without_quota_nothing_leaves_after_the_last_one(tmp_path):
+    d = Night(tmp_path)
+    run = d.search()
+    d.hunt.deliver(delivery(run))
+    d.finish(run)
+    d.used = 98
+    for _ in range(4):
+        d.round()
+    assert len(d.hunt._rows("SELECT 1 FROM runs")) == 1 and "puntos" in d.hunt.status()["por_que_no_arranca"]
+
+
+def test_searches_that_break_are_retried_less_and_less(tmp_path):
+    d = Night(tmp_path)
+    waits = []
+    for n in range(8):
+        run = d.search()
+        d.finish(run)
+        d.hunt.tick()
+        waits.append((d.hunt._next() - d.clock[0]) / timedelta(minutes=1))
+        assert "sin entregar nada" in d.hunt.why_not() and d.hunt._open_run() is None and d.hunt.status()["fallas_seguidas"] == n + 1
+        d.round()
+        assert len(d.hunt._rows("SELECT 1 FROM runs")) == n + 1  # No sale otra enseguida.
+        d.hunt._meta("freno", d.clock[0].isoformat())  # El cupo de la prueba es de una sola semana: se corre la espera, no el reloj.
+    assert waits == [15, 30, 60, 120, 240, 1440, 1440, 1440]
+    run = d.search()
+    d.hunt.deliver(delivery(run))
+    assert d.hunt._next() is None and d.hunt.status()["fallas_seguidas"] == 0
+
+
+def test_one_that_someone_brings_back_to_life_also_counts_as_running(tmp_path):
+    d = Night(tmp_path)
+    run = d.search()
+    with d.governor._lock:
+        d.governor._set(run, state="frenada")
+    d.hunt._follow()
+    d.governor._set(run, state=RUNNING)
+    d.hunt._meta("freno", "")
+    assert d.hunt._open_run() is None and "Ya hay una búsqueda" in d.hunt.why_not()
 
 
 # -- los proyectos ------------------------------------------------------------------------
@@ -377,6 +420,16 @@ def test_only_two_are_open_at_once_and_the_rest_enter_when_there_is_room(tmp_pat
     d.hunt.settle(first, {"estado": "descartada", "resultado": "Ya lo resuelve la agenda"})
     d.hunt.tick()
     assert states(d)[names[2]][0] == QUEUED
+
+
+def test_what_is_being_built_does_not_take_the_place_of_what_waits(tmp_path):
+    d = Night(tmp_path)
+    run = d.search()
+    names = ["Recordatorio de turno montable", "Lista de espera para horarios llenos", "Seña al reservar con reembolso"]
+    d.hunt.deliver(delivery(run, *(idea(n) for n in names)))
+    d.finish(run)
+    d.round(), d.round()
+    assert len(d.governor._items(RUNNING)) == 2 and [i["state"] for i in d.governor._items(READY)] == [READY]  # Al liberarse un lugar ya hay otra lista.
 
 
 def test_same_thing_said_in_other_words():
@@ -628,8 +681,8 @@ def test_search_and_build_finish_without_a_notice_but_a_decision_still_reaches_b
     run = d.search()
     d.finish(run)
     assert d.delegation.next_notice(mode="auto") is None
-    d.hunt._meta("ultima", (d.clock[0] - timedelta(days=30)).isoformat())
     d.hunt.tick()
+    d.hunt._meta("freno", "")
     second = d.search()
     d.finish(second, "DECISIÓN: ¿Sigo?")
     assert d.delegation.next_notice(mode="auto")["kind"] == "decision"

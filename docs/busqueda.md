@@ -22,8 +22,9 @@ Todo esto a la vez; si no, `GET /voice/budget` → `busqueda.por_que_no_arranca`
 |---|---|---|
 | Trabajos esperando | 2 o menos | Son los que corren a la vez: con más, ya hay qué hacer |
 | Puntos libres **después** de lo que está en la cola | 3 | 2 de una búsqueda más 1 para empezar a armar lo que encuentre |
-| Desde la anterior | 20 horas | Una por día, sin correrse de horario |
-| Si no dejó nada | 40 h, 80 h, hasta 7 días | No repetirse en vano; una que sirve vuelve a 20 h |
+| Desde la anterior | Nada: sale apenas termina | Bruno, 23/12: mientras sobre cupo, sigue. Siempre una sola a la vez |
+| Si no dejó nada | No espera: cambia de terreno | Los terrenos de las que no dejaron nada quedan vedados para la siguiente |
+| Si se cortó sin entregar | 15 y 30 min, 1, 2 y 4 h; después, una por día | Es un error, no falta de ideas. Vuelve a cero con la primera que entrega |
 
 Los puntos son de lo automático: los 10 de los chats no se tocan. Rigen además todas las barreras del regulador (pausa, dato viejo, consumo
 extra, reinicio pendiente).
@@ -71,7 +72,8 @@ estudiado. **De a uno**, como trabajo «grande» de la cola: el regulador la fre
 
 Completa, no repetida (ni con otras palabras: oportunidades, cola, radar), no rechazada por Bruno, con dos apoyos independientes, 3 o más
 sobre 5 después de pesar la objeción, y chica o media (o un enlatado). Una diferencia comprobada entre proyectos vale dos apoyos; cada sitio y cada fuente
-de señales, uno. Dos abiertas a la vez, primero las de más puntaje; el resto espera lugar.
+de señales, uno. Esperan dos como mucho, además de las que corren: al
+liberarse un lugar ya hay otra lista. Primero las de más puntaje.
 
 Para `excluidos`, o si es algo que un cliente tendría que adoptar, queda como **diferencia**: se anota y no se construye.
 
@@ -90,7 +92,7 @@ haberla dicho Bruno en ese chat.
 En `~/.config/codex-bridge/novedades.json`, sin reiniciar:
 
 ```json
-{ "busqueda": { "activo": true, "pausada": false, "dueno": "<cuenta de GitHub>", "cola_corta": 2, "minimo": 3, "cada_horas": 20, "maximo": 2, "dias": 30,
+{ "busqueda": { "activo": true, "pausada": false, "dueno": "<cuenta de GitHub>", "cola_corta": 2, "minimo": 3, "maximo": 2, "dias": 30,
                 "excluidos": ["patsa"], "ignorar": ["repo-que-no-es-proyecto"], "ramas": {"sea": "main"}, "enlatados": 1, "nombrados": ["mcp"], "equipo_fabrica": "lenovo",
                 "locales": {"orilla": "~/carpeta"}, "fuera": {"peloteo": "por qué no se puede leer"} } }
 ```
