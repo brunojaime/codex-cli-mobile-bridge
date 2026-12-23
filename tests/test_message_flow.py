@@ -134,6 +134,12 @@ def build_json_only_client() -> TestClient:
     return TestClient(app)
 
 
+def _user_request_body(response: str) -> str:
+    """Texto del usuario dentro del prompt, sin el bloque de aceptación que se agrega detrás."""
+    body = response.split("User request:\n", 1)[1]
+    return body.split("\n\nAcceptance intake for this human message.", 1)[0]
+
+
 def build_app_server_streaming_client() -> TestClient:
     state_file = (
         Path(tempfile.gettempdir())
@@ -6540,9 +6546,7 @@ def test_app_server_streaming_exposes_partial_response_before_completion() -> No
     assert payload["status"] == "completed"
     # DEV acceptance intake appends instructions after the original message.
     # Verify the full user body is intact without mistaking those for user text.
-    user_body = payload["response"].split("User request:\n", 1)[1]
-    user_body = user_body.split("\n\nAcceptance intake for this human message.", 1)[0]
-    assert user_body == message
+    assert _user_request_body(payload["response"]) == message
     assert payload["response"].startswith("turn 1: Mobile client context:")
 
 
@@ -6574,7 +6578,7 @@ def test_app_server_streaming_accepts_legacy_delta_events(
 
     payload = wait_for_job(client, job_id)
     assert payload["status"] == "completed"
-    assert payload["response"].endswith(f"User request:\n{message}")
+    assert _user_request_body(payload["response"]) == message
     assert payload["response"].startswith("turn 1: Mobile client context:")
 
 
@@ -6592,7 +6596,7 @@ def test_app_server_streaming_ignores_reasoning_tool_and_commentary_events(
     payload = wait_for_job(client, job_id)
 
     assert payload["status"] == "completed"
-    assert payload["response"].endswith(f"User request:\n{message}")
+    assert _user_request_body(payload["response"]) == message
     assert payload["response"].startswith("turn 1: Mobile client context:")
     assert "call-mcp-tool" not in payload["response"]
     assert "internal reasoning" not in payload["response"]
@@ -6717,7 +6721,7 @@ def test_app_server_streaming_resumes_same_thread_for_follow_up_turns() -> None:
     assert first_response.status_code == 202
     first_job = wait_for_job(client, first_response.json()["job_id"])
     assert first_job["response"].startswith("turn 1: Mobile client context:")
-    assert first_job["response"].endswith("User request:\nfirst turn")
+    assert _user_request_body(first_job["response"]) == "first turn"
 
     second_response = client.post(
         f"/sessions/{first_job['session_id']}/messages",
@@ -6727,7 +6731,7 @@ def test_app_server_streaming_resumes_same_thread_for_follow_up_turns() -> None:
     second_job = wait_for_job(client, second_response.json()["job_id"])
 
     assert second_job["response"].startswith("turn 2: Mobile client context:")
-    assert second_job["response"].endswith("User request:\nsecond turn")
+    assert _user_request_body(second_job["response"]) == "second turn"
     assert second_job["provider_session_id"] == first_job["provider_session_id"]
 
 
