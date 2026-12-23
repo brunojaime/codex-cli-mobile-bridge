@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from fixtures.requirements import needs_flutter
 from backend.app.application.services.project_factory_init_service import (
     INIT_PHASES,
     ProjectFactoryInitConflictError,
@@ -102,6 +103,7 @@ def test_init_service_phase_completion_is_idempotent_and_persisted(
     assert loaded.phases[0].command_evidence[0].argv == ("gh", "auth", "status")
 
 
+@needs_flutter
 def test_init_service_run_pipeline_generates_workspace_and_blocked_context(
     tmp_path: Path,
 ) -> None:
