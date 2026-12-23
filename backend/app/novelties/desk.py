@@ -29,7 +29,7 @@ from backend.app.novelties.radar import RULES as RADAR_RULES
 from backend.app.novelties.dates import ART
 from backend.app.novelties.detector import read_config, utcnow
 from backend.app.novelties.drafts import MAIL
-from backend.app.novelties.inbox import DAILY_CAP, BadNews, Inbox, _when
+from backend.app.novelties.inbox import ASKS, DAILY_CAP, BadNews, Inbox, _when
 from backend.app.novelties.adapters import decision_title
 from backend.app.novelties.closing import EXACT, EXACT_RULES, RULES as CLOSING_RULES, SEEMS
 from backend.app.novelties.memory import CLOSED, OPEN, PROPOSED, REFUSED, BadMemory, Memory, day_name, say
@@ -98,8 +98,8 @@ ABOUT_NOTICES = re.compile(r"avis|molest|silenci|notific|interes|conta|enter|imp
 ABOUT_MEMORY = {
     "borrar": re.compile(r"borr|olvid|elimin|\bsac[ao]|quit[ao]"),
     "cumplir": re.compile(r"ya (?:esta|lo|la|se|le|fue|pago|pagaron|llego|mande|entregue|termine)|cumpl|(?:se )?l[oa]s? (?:mande|entregue|termine|pague)|"
-                          r"(?:esta|estan|quedo|por|como) (?:listo|hech|cerrad|cumplid|entregad|terminad)|cerral[oa]|dal[oa] por"),
-    "reabrir": re.compile(r"reabr|sigue (?:pendiente|abiert|faltando)|todavia|no (?:esta|se|lo|la) (?:hech|cumpl|mand|hic|listo|entreg)|"
+                          r"(?:esta|estan|quedo|por|como) (?:listo|hech|cerrad|cumplid|entregad|terminad)|cerral[oa]|(?<!no )\bcerra(?:r|me)?\b|dal[oa] por"),
+    "reabrir": re.compile(r"reabr|siguen? (?:pendiente|abiert|faltando)|todavia|no (?:esta|se|lo|la) (?:hech|cumpl|mand|hic|listo|entreg)|"
                           r"me equivoque|recuper|volve(?:lo)? a|no (?:lo )?borr"),
     "corregir": re.compile(r"correg|cambi|no es\b|no era|es para|era para|en realidad|en vez|pasal[oa]|movel[oa]|posterg|adelant|atras[ao]|"
                            r"se lo debo|es de\b"),
@@ -344,7 +344,9 @@ class NoveltyDesk:
                 self.inbox.drop(uid("bridge", target, ""))
             who, _, question = title.partition(" espera tu Decisión, ")
             what = title if kind == "compromiso" else f"{who} ya no espera tu respuesta: {question}" if question else title
-            rows.append({"uid": id, "role": role, "level": NORMAL, "topic": "compromisos:cierres" if kind == "compromiso" else "bridge:cierres",
+            # Las preguntas salen todas del encargado: un solo aviso con la lista, no uno por rol.
+            rows.append({"uid": id, "role": role if state == CLOSED else "encargado", "level": NORMAL,
+                         "topic": ASKS if state == PROPOSED else "compromisos:cierres" if kind == "compromiso" else "bridge:cierres",
                          "title": (f"Di por cumplido: {what}" if kind == "compromiso" else what) if state == CLOSED else
                          f"Parece hecho: {title}" if kind == "compromiso" else f"Puede que esto ya esté: {title}",
                          "detail": f"{clean(c['prueba'], 240)}. " + ("Si no es así, decímelo y lo reabro." if state == CLOSED else "¿Lo doy por cumplido?" if kind == "compromiso" else "¿Lo saco de pendientes?")})
