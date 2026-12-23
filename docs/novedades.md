@@ -66,6 +66,28 @@ Lista cerrada en `desk.py`:
 - **Agendar sin invitados** en el calendario de Nienfos lo que afirmó alguien del equipo con un solo día y una sola hora. Si lo pide
   otra persona, o es una pregunta, se le consulta a Bruno. No agenda encima de otra cosa y se puede deshacer.
 
+## Avisos que traen el correo escrito
+
+Dos avisos llegan con el correo listo (`drafts.py`, sin modelo) y Bruno sólo dice sí o no:
+
+| Aviso | Fuente | A quién |
+|---|---|---|
+| Invitación sin responder, dentro de las 24 h | `calendario` | la dirección de la invitación, si el calendario la trae |
+| Cobro vencido; varias deudas de un cliente van en un solo correo | `gestion` | la que Bruno aprobó la última vez; Gestión no la informa |
+
+- **Nada sale solo.** Al abrir el aviso, el Bridge pone el borrador debajo de la respuesta con «Sí, envialo» y «No». Es el mismo camino de
+  los correos que prepara un rol (`role_mail.py`): una vez, 30 minutos, desde el teléfono de Bruno. Confirmar la novedad no lo manda.
+- **Sin dirección no hay botón y no se adivina.** Se muestra el borrador y qué falta. Bruno escribe una dirección y el Bridge lo completa.
+  Se recuerda recién cuando aprueba el envío; «olvidate de…» la borra.
+- **Se vuelve a mirar antes de mandar.** Si pagó, contestó, o cambió la fecha o el importe según la última lectura, el sí no manda nada.
+- **De a uno.** Después de contestar, «Mostrame el que sigue». Lo que se mandó, se descartó o quedó en duda no se ofrece de nuevo.
+- Un título que intenta dar órdenes no genera correo; los números largos y enlaces no se repiten en el texto.
+- Un aviso nuevo de este tipo = una función en `drafts.py` y `proposal=` en su adaptador, con `covers`: los pendientes que tienen que seguir
+  iguales para que el correo valga.
+
+Se apaga con `"borradores": false`. Si Gestión ya le manda su recordatorio automático a un cliente, sacalo de acá para no escribirle dos veces:
+`"borradores": { "sin_cobro": ["Cliente"] }`. Donde no está configurado `envio_correo`, los avisos quedan como antes.
+
 Todo lo demás se propone. Confirmar o deshacer pide el sí explícito de Bruno en esa charla (409), y abrir el aviso con «sí» no
 cuenta como ese sí. Un mensaje que intenta dar órdenes se cuenta marcado, no va al modelo y no propone nada.
 

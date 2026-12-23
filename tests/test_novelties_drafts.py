@@ -84,7 +84,7 @@ def test_an_unanswered_invitation_brings_the_mail_and_yes_sends_it_once(tmp_path
     assert view["options"] == ["Sí, envialo", "No"]
     assert "**Para:** ana.perez@cliente.com" in view["response"] and "«Demo Orilla», el miércoles 23/12 a las 11:00" in view["response"]
     assert "la de la invitación" in view["response"] and "⚠️" not in view["response"]
-    assert "ya trae el correo escrito" in team.last()["exec"] and team.zoho.sent == []
+    assert "un solo correo ya escrito" in team.last()["exec"] and team.zoho.sent == []
     assert "Listo, salió" in team.say("Sí, envialo", "vendedora")["response"]
     [sent] = team.zoho.sent
     assert sent.to == ["ana.perez@cliente.com"] and sent.subject == "¿Confirmamos la reunión del miércoles 23/12 a las 11:00?"
@@ -133,6 +133,40 @@ def test_a_debt_without_address_shows_the_mail_and_asks_only_for_that(tmp_path):
     assert view["options"] == ["Sí, envialo", "No"] and "la que aprobaste la última vez" in view["response"]
     team.desk.memory.forget_person("Panadería")
     assert team.desk.memory.address("Panadería") is None
+
+
+def test_bruno_writes_the_missing_address_and_the_bridge_completes_the_mail(tmp_path):
+    team = debts(tmp_path, owes())
+    team.open()
+    view = team.say("dale, es Pan@Panaderia.com")
+    assert view["options"] == ["Sí, envialo", "No"] and "**Para:** pan@panaderia.com" in view["response"] and "⚠️" not in view["response"]
+    assert "espera el sí de Bruno" in team.last()["exec"] and "sin efecto" not in team.last()["exec"]
+    assert team.zoho.sent == []
+    team.say("Sí, envialo")
+    assert team.zoho.sent[0].to == ["pan@panaderia.com"]
+
+
+def test_the_address_survives_another_change_and_next_moves_on(tmp_path):
+    team = debts(tmp_path, owes(), owes("Vivero"))
+    team.open()
+    team.say("pan@panaderia.com")
+    [first, _] = team.desk.mail_queue("tesorero")
+    turn = team.voice.submit_text("cambiale el asunto", forced_role_id="tesorero", own_chat=True)
+    team.voice.prepare_mail("tesorero", novedad=first["id"], para=[], cc=[], cco=[], asunto="Abono", texto="", adjuntos=[])
+    team.bridge.finish(turn.session_id, "Listo.")
+    view = team.voice.job_view(turn.job_id)
+    assert view["options"] == ["Sí, envialo", "No"] and "pan@panaderia.com" in view["response"] and "**Asunto:** Abono  " in view["response"]
+    assert team.desk.memory.address("Panadería") is None  # Todavía no lo aprobó.
+    assert "Vivero" in team.say(NEXT_MAIL)["response"]
+    assert "pan@panaderia.com" in team.say(NEXT_MAIL)["response"]  # Da la vuelta.
+
+
+def test_two_addresses_or_no_draft_waiting_go_to_the_role(tmp_path):
+    team = debts(tmp_path, owes())
+    assert team.say("anotá pan@panaderia.com")["options"] == []
+    team.open()
+    assert team.say("es a@b.com o c@d.com")["options"] == []
+    assert team.say("pan@panaderia.com")["options"] == []  # Ya hablaron de otra cosa.
 
 
 def test_several_debts_one_mail_per_client_and_one_at_a_time(tmp_path):
