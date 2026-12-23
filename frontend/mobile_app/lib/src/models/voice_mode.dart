@@ -288,7 +288,8 @@ class VoiceResult {
   final String? originLabel;
 
   /// finished | stopped | decision | failed | question (a role asked it in its
-  /// chat on another machine and nobody answered)
+  /// chat on another machine and nobody answered) | novedad (something that
+  /// happened outside, told by the Bridge)
   final String kind;
 
   /// The execution chat flagged the whole job as finished.
@@ -312,6 +313,8 @@ class VoiceResult {
         return 'Se detuvo sin terminar';
       case 'failed':
         return 'Falló';
+      case 'novedad':
+        return 'Novedad';
       default:
         return done ? 'Terminado' : 'Respondió';
     }

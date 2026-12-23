@@ -582,6 +582,15 @@ void main() {
     content: 'Cambié el título.\nEJECUCIÓN: TERMINADA',
   );
 
+  test('una novedad de afuera se muestra como novedad, no como ejecución', () {
+    final news = VoiceResult.fromJson(const <String, dynamic>{
+      'id': 'n1', 'kind': 'novedad', 'done': true, 'project_name': 'Novedades',
+      'role_id': 'vendedora', 'session_id': null, 'delegation_id': null,
+    });
+    expect(news.statusLabel, 'Novedad');
+    expect(news.sessionId, isNull);
+  });
+
   VoiceModeController noticeController(FakeBackend backend) => VoiceModeController(
         backend: backend,
         microphone: FakeMic(),
