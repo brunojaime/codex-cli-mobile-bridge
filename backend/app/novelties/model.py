@@ -92,12 +92,15 @@ _CONTROL = re.compile(r"\b(DECISI[ÓO]N|EJECUCI[ÓO]N|PARA BRUNO|ESPERA|CLIENTES
 # Correos, teléfonos y números largos (tarjetas, códigos, CBU) no viajan en un aviso.
 _PRIVATE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+|\+?\d[\d\s().-]{8,}\d|\b\d{6,}\b")
 
+# Una fecha, con su hora o el número de un trabajo del día (2026-12-23-1), no es un teléfono.
+_DATE = re.compile(r"20\d\d-(?:0\d|1[0-2])-[0-3]\d(?:[- ]\d{1,2})?")
+
 
 def clean(text: str | None, limit: int = 160) -> str:
     """Texto de afuera, apto para mostrar: sin enlaces, marcas ni nada que otro programa pueda tomar como señal."""
     out = _LINK.sub("(enlace)", " ".join((text or "").split()))
     out = _CONTROL.sub(lambda m: m.group(1).capitalize() + ",", _MARKS.sub(" ", out))
-    out = " ".join(_PRIVATE.sub("(dato)", out).split())
+    out = " ".join(_PRIVATE.sub(lambda m: m.group() if _DATE.fullmatch(m.group()) else "(dato)", out).split())
     return out if len(out) <= limit else out[: limit - 1].rstrip() + "…"
 
 

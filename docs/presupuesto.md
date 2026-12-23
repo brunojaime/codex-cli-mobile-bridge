@@ -22,7 +22,7 @@ Mac, Lenovo, Batata┘
 ## Cuándo no arranca nada
 
 Dato de uso con más de 16 minutos, sin registros de la Mac, consumo extra pago encendido, ventana de 5 horas sobre 85% (hoy la
-pantalla no la muestra), en pausa, el Bridge esperando reinicio, o el trabajo no entra en lo que queda. Una lectura que baja se
+pantalla no la muestra), en pausa, quedan menos de 6 GB libres en la Mac (`disco_minimo_gb`), el Bridge esperando reinicio, o el trabajo no entra en lo que queda. Una lectura que baja se
 ignora hasta que se repite; si se confirma, resta (sólo un reinicio cuenta desde cero).
 
 Lo que ya corre se frena, y se retoma después donde quedó, si: se pasa de lo suyo, se enciende el consumo extra pago, no hay dato
