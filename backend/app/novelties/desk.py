@@ -136,23 +136,32 @@ def _call(base: str, path: str, token: str, body: dict) -> tuple[int, dict]:
     except (OSError, ValueError):
         return 0, {}
 
-# Gastar cupo pide una orden: el verbo de esa acción y de qué se habla. Una pregunta, un «no» o un «pausá» no alcanzan.
-_WORK = r"automatic|cola|cupo|presupuesto|regulador"
+# Gastar cupo pide una orden: el verbo de esa acción, en la misma frase que el tema, y sin un «no» pegado adelante.
+_IT = r"(?:me)?(?:l[oa]s?|le)?"
+_TOPIC = r"\b(?:automatic[oa]s?|cola|regulador)\b"
+_THAT = r"|\b(?:saca|quita|borra|elimina|descarta)(?:me)?l[oa]s?\b|\b(?:ese|esa|eso|este|esta|trabajo|tarea)\b"
 ABOUT_BUDGET = {
-    "seguir": (r"segu[ie]|sigan|reanud[ae]|retom[ae]|arranc[ae]|encend|prende|activ[ae]|despaus", _WORK),
-    "cola": (r"sum[ae](?:l[oa]s?|le)?\b|agreg[ae]|encol[ae]|anot[ae]|pon(?:e|elo|ela|gan)\b|met[ea](?:l[oa])?\b", _WORK),
-    "primero": (r"primer|priori|adelant[ae]", ""),
-    "sacar": (r"\bsac[ae]|quit[ae]|borr[ae]|elimin[ae]|descart[ae]", ""),
-    "reintentar": (r"reintent|prob[ae]|volve|retom[ae]|de nuevo|otra vez", ""),
+    "seguir": (r"segui|sigamos|sigan|siga|reanud(?:a|alo|emos|ar)|retom(?:a|alo|emos|ar)|arranc(?:a|alo|ar)|arranquemos|encend(?:e|elo|er)|"
+               r"prend(?:e|elo|er)|activ(?:a|alo|ar)|activemos|despaus(?:a|alo|ar)", _TOPIC),
+    "cola": (rf"(?:suma|agrega|encola|anota|pone|mete|manda|pasa|deja){_IT}|(?:sumar|agregar|encolar|anotar|poner|meter|mandar|pasar){_IT}|sumemos{_IT}", _TOPIC),
+    "primero": (rf"(?:pone|pasa|manda|deja|hace|arranca|empeza|adelanta|prioriza){_IT}", r"\b(?:primer[oa]?|prioridad|prioriza\w*|adelanta\w*)\b"),
+    "sacar": (rf"(?:saca|quita|borra|elimina|descarta){_IT}", _TOPIC + _THAT),
+    "reintentar": (rf"reintenta{_IT}|(?:proba|hace|lanza|intenta|manda){_IT} (?:de nuevo|otra vez)|volve a (?:probar|intentar|hacer|lanzar|mandar){_IT}|retoma{_IT}", ""),
 }
+_NOT = re.compile(r"\b(?:no|nunca|tampoco|ni|sin|(?:deja|para|dejen|paren|deje) de)(?: (?:me|te|se|lo|la|los|las|le|les|todavia|vuelvas a|quiero que))*$")
 
 
 def asks_for(action: str, said: str) -> bool:
     verb, topic = ABOUT_BUDGET[action]
-    text = plain(said)
-    return ("?" not in said and not re.search(r"\b(?:no|nada|ni|todavia|paus\w+|fren\w+|par[ae])\b", text)
-            and not re.match(r"(?:que|como|cual|cuanto|cuando|donde|por que|quien|hay)\b", text)
-            and bool(re.search(verb, text)) and bool(re.search(topic, text)))
+    if "?" in said or "¿" in said:
+        return False
+    for clause in re.split(r"[.,;:!\n]+", said):
+        text = plain(clause).strip()
+        if topic and not re.search(topic, text):
+            continue
+        if any(not _NOT.search(text[:m.start()].rstrip()) for m in re.finditer(rf"\b(?:{verb})\b", text)):
+            return True
+    return False
 
 
 class NoveltyDesk:

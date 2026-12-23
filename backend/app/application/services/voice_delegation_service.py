@@ -735,6 +735,7 @@ class DelegationService:
             "role": d.get("role") or DEFAULT_ROLE,
             "request": d["request"],
             "automatic": bool(d.get("automatic")),
+            "cancelled": bool(d.get("cancelled")) and d["status"] == FAILED,
             "session_id": d["session_id"],
             "status": d["status"],
             "status_text": STATUS_SPOKEN.get(d["status"], d["status"]),
@@ -953,11 +954,18 @@ class DelegationService:
     def _live_jobs(self, record: dict) -> list:
         """Lo que está corriendo de verdad en ese chat: si Bruno contestó ahí, ya no es el trabajo que se lanzó."""
         try:
-            ids = [j.id for j in self._messages.list_stored_jobs_for_session(record["session_id"])]
+            # Sólo los que figuran activos: consultar uno terminado vuelve a guardar sus mensajes.
+            ids = [j.id for j in self._messages.list_stored_jobs_for_session(record["session_id"]) if _status(j.status) in {"pending", "running"}]
         except Exception:
             ids = [record.get("last_job_id")]
         jobs = [self._messages.get_job(id) for id in ids if id]
         return [j for j in jobs if j is not None and _status(j.status) in {"pending", "running"}]
+
+    def _job_ids(self, record: dict) -> list[str]:
+        try:
+            return [j.id for j in self._messages.list_stored_jobs_for_session(record["session_id"])]
+        except Exception:
+            return record.get("paused_jobs") or []
 
     def stop_automatic(self, delegation_id: str) -> bool:
         """Lo frena por cupo: no es una falla ni un resultado para contarle a Bruno. ``False`` si no había nada que frenar."""
@@ -970,7 +978,8 @@ class DelegationService:
             if not jobs:
                 return False
             before = (record["status"], record.get("summary"))
-            record.update(status=STOPPED, summary="En pausa por cupo.", paused=True, updated_at=_iso(self._now()))
+            record.update(status=STOPPED, summary="En pausa por cupo.", paused=True, updated_at=_iso(self._now()),
+                          paused_jobs=self._job_ids(record))
             self._save(data)
         try:
             for job in jobs:
@@ -1483,7 +1492,11 @@ class DelegationService:
                 continue  # Corre en otro equipo: lo trae `import_remote`.
             if record["status"] in SETTLED_STATES:
                 if record.get("paused"):
-                    continue  # Lo frenó el regulador: sólo él lo retoma.
+                    # Lo frenó el regulador. Si después Bruno escribió en ese chat, lo siguió él: vuelve a contar.
+                    if set(self._job_ids(record)) - set(record.get("paused_jobs") or []):
+                        record.update(paused=False, status=WORKING, updated_at=_iso(now))
+                        data["_dirty"] = True
+                    continue
                 # Bruno también puede escribir en el chat de ejecución desde la app.
                 updated = _parse(record["updated_at"]) or now
                 if now - updated <= BUSY_RECHECK and self._child_busy(record):
@@ -1531,6 +1544,7 @@ class DelegationService:
         name = record["project_name"]
         question = marker_line(content, DECISION_MARKER)
         record["waits_for"] = None
+        record["cancelled"] = status == "cancelled"
         if status != "completed":
             record["status"] = FAILED
             record["summary"] = spoken_excerpt(content, 200) or "El trabajo no pudo terminar."
