@@ -4029,6 +4029,11 @@ class HuntAnswerRequest(BaseModel):
     motivo: str = Field(default="", max_length=200)
 
 
+class FaultAnswerRequest(BaseModel):
+    role: str | None = None
+    hacer: bool
+
+
 class RadarOutcomeRequest(BaseModel):
     estado: Literal["probando", "adoptada", "descartada"]
     resultado: str = Field(default="", max_length=1000)

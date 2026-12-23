@@ -10,6 +10,8 @@ class CodexRunOptions:
     skill_ids: tuple[str, ...] = ()
     mcp_server_ids: tuple[str, ...] = ()
     config_overrides: tuple[str, ...] = ()
+    # Trabajo automático que no puede tocar producción, terceros ni plata: lo frena el servidor (execution_guard).
+    guarded: bool = False
 
     def normalized(self) -> "CodexRunOptions":
         return CodexRunOptions(
@@ -18,6 +20,7 @@ class CodexRunOptions:
             skill_ids=_normalize_string_items(self.skill_ids),
             mcp_server_ids=_normalize_string_items(self.mcp_server_ids),
             config_overrides=_normalize_string_items(self.config_overrides),
+            guarded=self.guarded,
         )
 
     def is_empty(self) -> bool:
@@ -28,6 +31,7 @@ class CodexRunOptions:
             and not normalized.skill_ids
             and not normalized.mcp_server_ids
             and not normalized.config_overrides
+            and not normalized.guarded
         )
 
 

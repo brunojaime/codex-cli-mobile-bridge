@@ -116,8 +116,10 @@ class Governor:
         self._lock = threading.RLock()
         self._blind_since: datetime | None = None
         self.guides: dict[str, str] = {}  # Lo que necesita saber un trabajo según de dónde vino.
+        self.guarded: set[str] = set()    # A cuáles el servidor les frena producción, terceros y plata.
         self.silent: set[str] = set()     # De dónde vienen los que no avisan al terminar: su resultado se cuenta en otro lado.
         self.holds: Callable[[str], bool] = lambda _source: False  # Lo que está en la cola pero apagado.
+        self.waits: Callable[[dict], str] = lambda _item: ""        # Por qué un trabajo todavía no puede salir (otro está sobre la misma app).
         self.seeks: Callable[[], bool] = lambda: False             # Si con la cola vacía sale solo a buscar.
         self.runners: dict[str, object] = {}  # Lo que no es un chat de este Bridge (la fábrica): se lanza, frena y mide igual.
         self._rows: dict[str, tuple[datetime, list]] = {}
@@ -150,6 +152,11 @@ class Governor:
         return row["value"] if row else None
 
     @property
+    def home(self) -> str:
+        """El proyecto donde trabaja lo que no tiene uno propio."""
+        return str(self._rule()["proyecto"])
+
+    @property
     def paused(self) -> bool:
         return self._meta("pausa") == "si"
 
@@ -174,7 +181,7 @@ class Governor:
             self._db.execute(f"UPDATE queue SET {','.join(k + '=?' for k in values)} WHERE id=?", (*values.values(), id))
 
     def add(self, *, title: str, why: str, evidence: str, size: str, done: str, project: str | None = None, source: str = "equipo", id: str | None = None,
-            first: bool = False) -> dict:
+            first: bool = False, prio: float | None = None) -> dict:
         """Todo trabajo entra con motivo, evidencia, tamaño y cómo se sabe que terminó. Sin eso no hay gasto que justificar."""
         fields = {"title": clean(title, 160), "why": clean(why, 600), "evidence": clean(evidence, 600), "done": clean(done, 400)}
         if size not in SIZES or not all(fields.values()):
@@ -186,7 +193,7 @@ class Governor:
                 return self.change(id, "reintentar")
             if old and source != "motor":
                 raise ValueError(f"Ese trabajo ya está: {old['state'].replace('_', ' ')}.")
-            prio = self._db.execute("SELECT " + ("MIN(prio)-1" if first else "MAX(prio)+1") + " FROM queue WHERE state IN (?,?)", (READY, PAUSED)).fetchone()[0] or 1
+            prio = prio if prio is not None else self._db.execute("SELECT " + ("MIN(prio)-1" if first else "MAX(prio)+1") + " FROM queue WHERE state IN (?,?)", (READY, PAUSED)).fetchone()[0] or 1
             self._db.execute("INSERT OR IGNORE INTO queue(id,title,why,evidence,done,size,project,source,state,prio,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                              (id, *(fields[k] for k in ("title", "why", "evidence", "done")), size, project or self._rule()["proyecto"], source, READY, prio, iso(self._now())))
             return dict(self._db.execute("SELECT * FROM queue WHERE id=?", (id,)).fetchone())
@@ -403,14 +410,21 @@ class Governor:
             room = budget.auto_left - sum(self.estimate(i) for i in running)
             waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"])]
             if len(running) < int(self._rule()["simultaneas"]) and len(running) + others < 3:
-                fits = next((i for i in waiting if self.estimate(i) <= room), None)
-                if fits is None and waiting and budget.days_left == 1 and room >= .5:
-                    fits = min(waiting, key=self.estimate)  # Hoy se pierde lo que no se use: empieza y sigue la semana que viene.
+                able = [i for i in waiting if not self._waiting_for(i)]
+                fits = next((i for i in able if self.estimate(i) <= room), None)
+                if fits is None and able and budget.days_left == 1 and room >= .5:
+                    fits = min(able, key=self.estimate)  # Hoy se pierde lo que no se use: empieza y sigue la semana que viene.
                 if fits is not None:
                     self._launch(fits, room)
                     return
             if not waiting and not running and budget.auto_left >= LEFTOVER and not self.seeks():
                 self._empty(budget)
+
+    def _waiting_for(self, item: dict) -> str:
+        why = self.waits(item)
+        if why != (item["note"] or "") and (why or (item["note"] or "").startswith("Espera a que termine")):
+            self._set(item["id"], note=why)  # Se ve en la cola por qué no sale.
+        return why
 
     @staticmethod
     def _too_much(budget: Budget) -> bool:
@@ -429,7 +443,8 @@ class Governor:
                 self._set(item["id"], state=RUNNING, delegation=runner.launch(item), started=now, launched=now)
                 return
             brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points) + self.guides.get(item["source"], "")
-            launched = self._delegation.launch(item["project"], brief, role="ingeniera", automatic=item["title"], **({"silent": True} if item["source"] in self.silent else {}))
+            launched = self._delegation.launch(item["project"], brief, role="ingeniera", automatic=item["title"], **({"silent": True} if item["source"] in self.silent else {}),
+                                              **({"guarded": True} if item["source"] in self.guarded else {}))
             self._set(item["id"], state=RUNNING, delegation=launched.delegation_id, chat=launched.session_id, started=now, launched=now)
         except Exception as exc:  # noqa: BLE001 - un trabajo que no arranca no frena a los demás.
             log.error("lanzar %s: %s", item["id"], type(exc).__name__)
