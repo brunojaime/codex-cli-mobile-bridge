@@ -175,6 +175,8 @@ from backend.app.api.schemas import (
     VoiceRoleResponse,
     VoiceTextTurnRequest,
     VoiceDropReport,
+    NoveltyAnswerRequest,
+    NoveltyTopicRequest,
     VoiceDelegationMessageRequest,
     VoiceDelegationReplyResponse,
     VoiceDelegationRequest,
@@ -347,8 +349,12 @@ from backend.app.application.services.voice_speech_guard import (
     drop_log_path,
     log_drop,
 )
+from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, push_event
+from backend.app.novelties.inbox import BadNews
 from backend.app.application.services.role_connectors import (
+    EXTERNAL_NOTE,
     BadQuery,
+    ConnectorError,
     RoleConnectors,
     build_connectors,
 )
@@ -8219,6 +8225,8 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
         _VOICE_MODE_SERVICES[id(container)] = (container, service)
         _start_voice_rotation_loop(service)
         if delegation is not None:
+            if NEWS_CONFIG.expanduser().exists():
+                _start_news(container, service, delegation)
             _start_voice_delegation_loop(service, delegation)
             team_sync.append(_start_team_source_loop(service, delegation))
     return service
@@ -8265,6 +8273,27 @@ def _start_voice_delegation_loop(
                 logging.getLogger(__name__).exception("voice session compaction failed")
 
     Thread(target=loop, name="voice-delegations", daemon=True).start()
+
+
+def _start_news(container: AppContainer, service: VoiceModeService, delegation: DelegationService) -> None:
+    """Sólo donde se configuró: los demás Bridges siguen igual que antes."""
+    settings = container.settings
+    desk = NoveltyDesk(
+        path=Path(settings.voice_mode_state_path).parent / "novedades.sqlite3",
+        delegation=delegation,
+        push=push_event(settings.chat_store_path, service.any_role_session),
+    )
+    service.attach_news(desk)
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(20)
+            try:
+                desk.tick()
+            except Exception:
+                logging.getLogger(__name__).exception("news tick failed")
+
+    Thread(target=loop, name="voice-news", daemon=True).start()
 
 
 def _start_team_source_loop(
@@ -8676,6 +8705,96 @@ async def read_role_connector(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return JSONResponse(answer, status_code=200 if answer["ok"] else 503,
                         headers={"Cache-Control": "no-store"})
+
+
+def _news_desk(container: AppContainer) -> NoveltyDesk:
+    desk = _voice_mode_service(container).news
+    if desk is None:
+        raise HTTPException(status_code=404, detail="Las novedades no están activadas en esta máquina.")
+    return desk
+
+
+def _only_this_machine(request: Request) -> None:
+    """Lo entrega el detector de esta misma máquina; por la red privada no se puede."""
+    host = request.client.host if request.client else ""
+    if host not in {"127.0.0.1", "::1"} or request.headers.get("x-forwarded-for"):
+        raise HTTPException(status_code=403, detail="Sólo desde esta máquina.")
+
+
+@router.post("/voice/novelties")
+async def receive_novelties(
+    payload: dict, request: Request, container: AppContainer = Depends(get_container),
+) -> dict:
+    _only_this_machine(request)
+    try:
+        return await run_in_threadpool(_news_desk(container).inbox.receive, payload)
+    except (BadNews, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Formato de novedades inválido.") from exc
+
+
+@router.post("/voice/novelties/estado")
+async def report_novelties(
+    payload: dict, request: Request, container: AppContainer = Depends(get_container),
+) -> dict:
+    _only_this_machine(request)
+    _news_desk(container).report(payload)
+    return {"ok": True}
+
+
+@router.get("/voice/novelties/estado")
+async def get_novelties_status(container: AppContainer = Depends(get_container)) -> dict:
+    """Which sources are being watched, which one fails and what the model spent today."""
+    return _news_desk(container).status()
+
+
+@router.get("/voice/novelties")
+async def list_novelties(
+    rol: str | None = None, horas: int = Query(24, ge=1, le=720), registro: str | None = None,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    """What happened, what is missing and what comes next, already told or not."""
+    if rol is not None and rol not in VOICE_DELEGATION_ROLES:
+        raise HTTPException(status_code=422, detail="Rol desconocido.")
+    desk = _news_desk(container)
+    out = await run_in_threadpool(lambda: desk.inbox.view(role=rol, hours=horas, log=registro == "si"))
+    return {"nota": EXTERNAL_NOTE, "detector": desk.status()["detector"], **out}
+
+
+@router.put("/voice/novelties/temas")
+async def prefer_novelties(payload: NoveltyTopicRequest, container: AppContainer = Depends(get_container)) -> dict:
+    """«De esto no me avises más» / «avisame siempre»: only when Bruno asked for it."""
+    desk = _news_desk(container)
+    try:
+        await run_in_threadpool(_voice_mode_service(container).news_preference, payload.role)
+        return {"preferencias": await run_in_threadpool(desk.inbox.prefer, payload.tema, payload.valor)}
+    except (PermissionError, ValueError) as exc:
+        raise _execution_errors(exc) from exc
+
+
+@router.post("/voice/novelties/{novelty_id}/{action}")
+async def answer_novelty(
+    novelty_id: str, action: Literal["confirmar", "deshacer", "descartar"], payload: NoveltyAnswerRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    """Closed list of actions. Confirming or undoing needs Bruno's explicit order (409 otherwise)."""
+    desk = _news_desk(container)
+
+    def run() -> dict:
+        if action == "descartar":
+            return desk.discard(novelty_id)
+        _voice_mode_service(container).news_order(payload.role)
+        if action == "deshacer":
+            return desk.undo(novelty_id)
+        return desk.confirm(novelty_id, start=payload.start, title=payload.title)
+
+    try:
+        return await run_in_threadpool(run)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Esa novedad ya no está.") from exc
+    except ConnectorError as exc:
+        raise HTTPException(status_code=503, detail=exc.reason) from exc
+    except (PermissionError, ValueError) as exc:
+        raise _execution_errors(exc) from exc
 
 
 @router.get("/voice/notices/next")

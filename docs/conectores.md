@@ -24,6 +24,19 @@ Segunda tanda (`role_connectors_ops.py`), cada una sólo donde se configuró:
 | `meta` | Instagram de Nienfos; `ver=numero`: calidad y plantillas de WhatsApp | `ver`, `limite` |
 | `whatsapp` | Chats del número de Nienfos y grupos (nombre y avisos) | `ver=chats\|chat\|grupos`, `chat`, `buscar`, `dias` |
 
+Tercera tanda (`role_connectors_extra.py`):
+
+| Conector | Qué trae | Filtros |
+|---|---|---|
+| `mercadopago` | Lo que entró; `ver=todo` suma pagos y compras propias (gastos, no ingresos) | `ver`, `dias`, `limite` |
+| `whop`, `paypal` | Cobros con tarjeta; reclamos de PayPal (movimientos: falta Transaction Search) | |
+| `elevenlabs`, `expo`, `dominios` | Consumo del plan; compilaciones; vencimiento de los dominios de `lista` | |
+| `grupos` | Lo que se escribió en los grupos, tal como lo guardó la cuenta que escucha. No marca como leído | `horas`, `grupo`, `limite` |
+| `reuniones` | Grabaciones que entraron y en qué quedó cada una | |
+| `searchconsole`, `googlecloud`, `zeptomail`, `anthropic`, `mercadolibre`, `facebook`, `web`, `bancos` | Programados y probados con simulador: falta el permiso | |
+
+Lo que se detecta solo está en [novedades.md](novedades.md).
+
 ```
 GET /voice/connectors              estado de todos, sin salir a la red
 GET /voice/connectors?probar=si    una lectura mínima de cada uno y el estado que quedó
@@ -98,7 +111,7 @@ reiniciar. Tienen que ser archivos 0600.
 
 - El correo repetido dentro de 2 minutos usa la lectura anterior (`repetida: true`,
   con su hora). Si Zoho limita, no se insiste por 10 minutos.
-- Nada consulta solo. El aviso de vencimiento le llega al rol como una línea en su
+- Estos conectores no consultan solos: eso lo hace el detector de [novedades](novedades.md). El aviso de vencimiento le llega al rol como una línea en su
   próximo turno; no sale ninguna notificación.
 - Registro sin contenido en `.data/logs/connectors.jsonl` (hora, conector, si
   anduvo, motivo, duración).

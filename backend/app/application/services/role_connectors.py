@@ -420,7 +420,7 @@ class CalendarConnector:
                 when = {"dia_completo": True, "desde": start, "hasta": max(last, start)}
             else:
                 when = {"dia_completo": False, "desde": local(start), "hasta": local(end)}
-            events.append({"titulo": e.get("title"), **when, "invitados": e.get("guests") or [],
+            events.append({"id": e.get("id"), "titulo": e.get("title"), **when, "invitados": e.get("guests") or [],
                            "enlace": e.get("meetLink"), "actualizado": local(e.get("updated"))})
         return Reading(
             source=f"Google Calendar de {body.get('account')}",

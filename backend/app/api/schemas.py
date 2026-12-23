@@ -3982,6 +3982,18 @@ class VoiceDelegationMessageRequest(BaseModel):
     role: str | None = None
 
 
+class NoveltyTopicRequest(BaseModel):
+    role: str | None = None
+    tema: str = Field(min_length=1, max_length=80)
+    valor: Literal["nunca", "siempre", "normal"]
+
+
+class NoveltyAnswerRequest(BaseModel):
+    role: str | None = None
+    start: str | None = Field(default=None, max_length=40)
+    title: str | None = Field(default=None, max_length=100)
+
+
 class VoiceExecutionRequest(BaseModel):
     role: str | None = None
     project: str
