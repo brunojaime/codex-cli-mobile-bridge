@@ -13,6 +13,7 @@ import base64
 import csv
 import io
 import json
+import logging
 import re
 import sqlite3
 import urllib.error
@@ -47,6 +48,7 @@ from backend.app.application.services.role_connectors_ops import (
 )
 
 Get = Callable[[str, dict[str, str]], tuple[int, Any]]
+logger = logging.getLogger(__name__)
 
 
 def get_json(url: str, headers: dict[str, str], timeout: float = 25.0) -> tuple[int, Any]:
@@ -98,13 +100,16 @@ class Closed:
         if not any(re.fullmatch(p, path) for p in self.PATHS):
             raise ConnectorError("solo_lectura", "Este acceso sólo lee.")
         clean = {k: v for k, v in query.items() if v not in (None, "")}
-        url = self.HOST + path + ("?" + urllib.parse.urlencode(clean, doseq=True) if clean else "")
+        url = self.HOST + path + ("?" + urllib.parse.urlencode(clean, doseq=True, quote_via=urllib.parse.quote) if clean else "")
         status, body = self._request(url, self._headers(self.access()))
         if status != 200:
             raise self._rejected(status, body)
         if body is None:
-            raise ConnectorError("respuesta", f"{self.service} respondió algo que no entiendo.")
+            raise self._unknown(status, body)
         return body
+
+    def _unknown(self, status: int, body: Any) -> ConnectorError:
+        return ConnectorError("respuesta", f"{self.service} respondió algo que no entiendo.")
 
     def _rejected(self, status: int, body: Any) -> ConnectorError:
         return rejected(self.service, status)
@@ -692,6 +697,20 @@ class GoogleCloudConnector(GoogleReader):
                 p.get("lifecycleState"), p.get("lifecycleState"))} for p in self._get("/v1/projects", pageSize=100).get("projects") or []]})
 
 
+def shape_of(body: Any, depth: int = 0) -> Any:
+    """Sólo la forma de una respuesta (nombres de campos y tipos). Nunca un valor."""
+    if isinstance(body, dict):
+        return {k if re.fullmatch(r"[A-Za-z][A-Za-z_]{0,30}", str(k)) else f"campo {i}": shape_of(v, depth + 1)
+                for i, (k, v) in enumerate(list(body.items())[:20], 1)} if depth < 4 else "objeto"
+    if isinstance(body, list):
+        return [f"lista de {len(body)}", *([shape_of(body[0], depth + 1)] if body and depth < 4 else [])]
+    return "nulo" if body is None else type(body).__name__
+
+
+class _NoEmails(ConnectorError):
+    """EL_404 «Email log not found»: la búsqueda no encontró correos."""
+
+
 class ZeptoMailConnector(Closed):
     """Permiso propio de sólo lectura (Zeptomail.email.READ): con él no se puede mandar. Las claves con que mandan las apps no se usan acá."""
 
@@ -716,11 +735,41 @@ class ZeptoMailConnector(Closed):
             self._session = (self._now() + timedelta(minutes=50), zoho_session(self._form, access, {self.SCOPE}, "ZeptoMail"))
         return {"Authorization": f"Zoho-oauthtoken {self._session[1]}"}
 
+    def _page(self, **query: Any) -> list[dict]:
+        """Los correos de esa página. Vacío sólo si ZeptoMail lo dice de una forma conocida; lo demás es «no pude leer»."""
+        try:
+            body = self._get("/v1.1/email", **query)
+        except _NoEmails:
+            return []
+        if self._code(body) == "EL_404":
+            return []
+        rows = body.get("data") if isinstance(body, dict) and not body.get("error") else None
+        if not isinstance(rows, list) or not all(isinstance(m, dict) for m in rows):
+            raise self._unknown(200, body)
+        return rows
+
+    @staticmethod
+    def _code(body: Any) -> str | None:
+        error = body.get("error") if isinstance(body, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        return code if isinstance(code, str) and re.fullmatch(r"[A-Z]{2,8}_\d{1,5}", code) else None
+
+    def _unknown(self, status: int, body: Any) -> ConnectorError:
+        logger.warning("ZeptoMail: respuesta sin reconocer: estado %s, código %s, forma %s", status, self._code(body), shape_of(body))
+        return ConnectorError("respuesta", "ZeptoMail respondió algo que no reconozco: no pude leer los correos.")
+
+    def _rejected(self, status: int, body: Any) -> ConnectorError:
+        if status in (400, 404) and self._code(body) == "EL_404":
+            return _NoEmails("vacio", "Sin correos en el período.")
+        if status not in (401, 403, 429):
+            logger.warning("ZeptoMail: error %s, código %s, forma %s", status, self._code(body), shape_of(body))
+        return super()._rejected(status, body)
+
     def _emails(self, since: datetime, **only: str) -> tuple[list[dict], bool]:
         rows: list[dict] = []
         stamp = lambda at: at.astimezone(ART).strftime("%d/%m/%Y, %I:%M %p")  # noqa: E731
         for _ in range(self.PAGES):
-            page = self._rows(self._get("/v1.1/email", date_from=stamp(since), date_to=stamp(self._now()), offset=len(rows), limit=self.PAGE, **only), "data")
+            page = self._page(date_from=stamp(since), date_to=stamp(self._now()), offset=len(rows), limit=self.PAGE, **only)
             rows += page
             if len(page) < self.PAGE:
                 return rows, True
