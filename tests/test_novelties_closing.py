@@ -10,6 +10,7 @@ import pytest
 from backend.app.application.services.role_connectors import BadQuery, ConnectorError
 from backend.app.novelties import closing as cl
 from backend.app.novelties.adapters import Bridge
+from backend.app.novelties.dates import ART
 from backend.app.novelties.closing import EXACT, SEEMS, STILL, Closer, Facts, Git, Target, akin, amount, asked, judge, several, targets
 from backend.app.novelties.memory import PROPOSED
 from tests.test_novelties_adapters import NOW, Fake
@@ -289,6 +290,31 @@ def test_a_decision_already_solved_stops_being_listed_until_the_question_changes
     source.data["esperan_decision"][0]["pregunta"] = "¿La subo a producción?"
     team.look("bridge")
     assert "producción" in team.desk.inbox.view()["falta"][0]["que"]
+
+
+def test_all_the_questions_come_in_one_notice(tmp_path):
+    for morning in (False, True):
+        team = Team(tmp_path / str(morning))
+        m, ids = team.desk.memory, []
+        for n in range(14):
+            ids.append(m.commit(who="Nienfos", to="Ana", what=f"armar la pieza número {n} de {'abcdefghijklmn'[n] * 5}", role=("vendedora", "ingeniera")[n % 2])["id"])
+        body = {"cierres": [found(i, SEEMS, "cambios", mark=i)["cierres"][0] for i in ids]}
+        if morning:
+            team.clock[0] = (team.clock[0] + timedelta(days=1)).astimezone(ART).replace(hour=7)
+        assert team.desk.close(body)["propuestos"] == 14
+        team.clock[0] += timedelta(hours=1, minutes=5)
+        sent = [n for n in team.desk.inbox.tick() if "preguntale todo junto" in n["content"]]
+        assert len(sent) == 1 and sent[0]["role"] == "encargado" and sent[0]["digest"] is morning
+        assert sent[0]["content"].count("Parece hecho: ") == 14 and team.desk.inbox.tick() == []
+
+
+def test_he_can_answer_them_together():
+    from backend.app.application.services.voice_mode_service import normalize
+    from backend.app.novelties.desk import ABOUT_MEMORY
+    says = lambda action, text: bool(ABOUT_MEMORY[action].search(normalize(text)))  # noqa: E731
+    assert all(says("cumplir", t) for t in ("Cerrá todos menos el de Ana", "podés cerrar los ocho", "cerralos", "ya están todos"))
+    assert not any(says("cumplir", t) for t in ("sí, dale", "no cerrar nada todavía", "la reunión es muy cerrada", "está cerca"))
+    assert says("reabrir", "esos dos siguen pendientes")
 
 
 def test_the_doors(tmp_path, monkeypatch):
