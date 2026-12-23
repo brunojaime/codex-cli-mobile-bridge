@@ -8329,7 +8329,7 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
 def _start_radar(container: AppContainer, desk: NoveltyDesk) -> Radar:
     """El radar tecnológico. Sin «radar» en la configuración no lee nada. Lo que hay que pensar va a la cola del regulador."""
     url = f"http://127.0.0.1:{container.settings.api_port}"
-    radar = Radar(path=Path(container.settings.voice_mode_state_path).parent / "radar.sqlite3", config=desk._config, now=desk._now, queue=desk.budget.add,
+    radar = Radar(path=Path(container.settings.voice_mode_state_path).parent / "radar.sqlite3", config=desk._config, now=desk._now, queue=desk.budget.add, state=desk.budget.state,
                   notify=desk.inbox.receive, url=url)
     desk.budget.guides["radar"] = RADAR_GUIDE.format(url=url)
 
@@ -8387,10 +8387,12 @@ def _start_permissions(container: AppContainer, service: VoiceModeService, deleg
         d = next((d for d in delegation.board() if d["session_id"] == session_id and not d["origin_host"]), None)
         return {"project": d["project_name"], "role_id": d["role"], "automatic": d["automatic"]} if d else {}
 
+    home = team_declaration()["home"]
+    # Avisa un solo Bridge, el que tiene a Equipo. Los demás llevan la cuenta de lo suyo para que él la lea.
+    ring = {"notify": permission_push(settings.chat_store_path, service.any_role_session), "forget": permission_push_off(settings.chat_store_path)} if home else {}
     desk = PermissionDesk(
         path=Path(settings.voice_mode_state_path).parent / "permisos.sqlite3", waiting=messages.waiting_cards, respond=messages.respond_interaction,
-        about=about, sources=team_sources, quiet=is_quiet,
-        notify=permission_push(settings.chat_store_path, service.any_role_session), forget=permission_push_off(settings.chat_store_path))
+        about=about, sources=team_sources, quiet=is_quiet, **ring)
     delegation.on_unanswered = desk.skipped
     service.permissions = desk
 
@@ -8402,8 +8404,7 @@ def _start_permissions(container: AppContainer, service: VoiceModeService, deleg
             except Exception:
                 logging.getLogger(__name__).exception("permission desk tick failed")
 
-    if team_declaration()["home"]:  # Un solo Bridge avisa: el que tiene a Equipo.
-        Thread(target=loop, name="voice-permissions", daemon=True).start()
+    Thread(target=loop, name="voice-permissions", daemon=True).start()
 
 
 def _permission_desk(container: AppContainer) -> PermissionDesk:

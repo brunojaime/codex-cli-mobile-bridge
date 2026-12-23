@@ -348,6 +348,23 @@ def test_a_permission_nobody_answers_is_denied_with_a_way_out(tmp_path, automati
     assert len(answers) == 1  # Uno nuevo empieza a contar de cero.
 
 
+def test_each_permission_counts_on_its_own_and_a_question_in_front_does_not_hide_it(tmp_path):
+    clock = [datetime(2026, 12, 23, 1, 33, tzinfo=ART)]
+    _, delegation, bridge = _setup(tmp_path, clock)
+    answers, taken = [], {"r3"}
+    bridge.respond_interaction = lambda job, request, decision: request not in taken and not answers.append(request)
+    told = []
+    delegation.on_unanswered = lambda job, request: told.append(request)
+    delegation.launch("plataforma", "Un pedido con suficiente detalle", automatic="Un trabajo de la cola")
+    job = next(iter(bridge.jobs.values()))
+    question = waiting("q")[0] | {"kind": "question"}
+    job.activities = [question, *waiting("r1"), *waiting("r2"), *waiting("r3")]
+    delegation.refresh()
+    clock[0] += timedelta(minutes=11)
+    delegation.refresh()
+    assert answers == told == ["r1", "r2"]  # Los dos juntos. Ni la pregunta, ni el que Bruno contestó justo antes.
+
+
 def test_a_permission_bruno_answers_in_time_is_left_alone(tmp_path):
     clock = [datetime(2026, 12, 23, 10, 0, tzinfo=ART)]
     _, delegation, bridge = _setup(tmp_path, clock)

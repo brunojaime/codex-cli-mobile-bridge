@@ -1,12 +1,15 @@
 """El radar tecnológico: lee sin modelo, no repite, dice qué no pudo leer y hace cumplir sus reglas de búsqueda."""
 from __future__ import annotations
 
+import time
 import urllib.error
+import urllib.request
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
+from backend.app.novelties import radar as tech
 from backend.app.novelties.dates import ART
 from backend.app.novelties.desk import asks_for
 from backend.app.novelties.radar import BadCard, Radar, parse
@@ -172,3 +175,124 @@ def test_a_source_that_gives_nothing_is_read_less_and_bruno_can_silence_it(tmp_p
     assert d.radar.read()["leidas"] == 0
     assert d.radar.silence("blog flojo") == {"fuente": "Blog flojo", "silenciada": True} and d.radar.view()["fuentes"] == 0
     assert asks_for("fuente", "silenciá esa fuente") and asks_for("fuente", "sumá el blog de Vercel al radar") and not asks_for("fuente", "¿qué hay de nuevo en el radar?")
+
+
+# -- lo que encontró la revisión independiente ------------------------------------------------
+@pytest.mark.parametrize("url", ["https://[::ffff:127.0.0.1]/f", "https://0x7f.1/f", "https://foo.localhost/f", "https://mac.tail0302.ts.net./x", "https://a.dev:8000/f", "https://[/f"])
+def test_disguised_private_addresses_are_not_sources(tmp_path, url):
+    with pytest.raises(BadCard):
+        radar(tmp_path).radar.add_source(name="Mala", kind="rss", url=url)
+
+
+@pytest.mark.parametrize("ip", ["127.0.0.1", "192.168.0.10", "100.83.181.33", "169.254.169.254", "::1", "::ffff:127.0.0.1", "fd7a::1", "2002:7f00:1::"])
+def test_a_name_that_resolves_inside_is_never_contacted(monkeypatch, ip):
+    monkeypatch.setattr(tech.socket, "getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("93.184.216.34", 443)), (0, 0, 0, "", (ip, 443))])
+    monkeypatch.setattr(tech.socket, "create_connection", lambda *a, **k: pytest.fail("se conectó"))
+    with pytest.raises(Exception, match="pública"):
+        tech.fetch("https://a.dev/f")
+
+
+def test_a_redirect_leaves_neither_https_nor_the_public_web():
+    move = lambda to: tech._StayHTTPS().redirect_request(urllib.request.Request("https://a.dev/"), None, 302, "x", {}, to)  # noqa: E731
+    with pytest.raises(ValueError, match="https"):
+        move("http://127.0.0.1:8000/")
+    assert move("https://b.dev/x").full_url == "https://b.dev/x"  # Y esa conexión vuelve a pasar por public_ip.
+
+
+@pytest.mark.parametrize("body", [b"<h1>" * 200_000, b"<li>" * 200_000, b"<" * 800_000, b"## a\n" + b"](" * 300_000, b"# " + b" " * 400_000], ids=["h1", "li", "abiertos", "enlaces", "espacios"])
+def test_a_broken_page_does_not_freeze_the_bridge(body):
+    start = time.monotonic()
+    try:
+        parse("html", "x", body)
+    except ValueError:
+        pass
+    assert time.monotonic() - start < 3
+
+
+def test_a_blocked_page_or_another_page_is_not_read_as_news(tmp_path):
+    d = radar(tmp_path)
+    page = lambda *t: "".join(f"<h2>{x}</h2>" for x in t).encode()  # noqa: E731
+    with pytest.raises(ValueError, match="bloqueo"):
+        parse("html", "x", page("Verify you are human before continuing"))
+    d.radar.add_source(name="Web", kind="html", url="https://a.dev/n")
+    d.web["https://a.dev/n"] = page("Novedad número uno", "Novedad número dos", "Novedad número tres")
+    d.radar.read()
+    d.web["https://a.dev/n"] = page("Bienvenido a nuestra página", "Elegí tu país para seguir")
+    d.clock[0] += timedelta(days=1)
+    out = d.radar.read()
+    assert (out["leidas"], out["nuevas"]) == (0, 0) and "no se parece" in out["no_leidas"][0]["motivo"]
+    d.radar.add_source(name="Web", kind="html", url="https://a.dev/n")  # Era un rediseño: se acepta volviendo a sumarla.
+    assert d.radar.read()["leidas"] == 1
+
+
+def test_a_rejected_delivery_leaves_nothing_behind(tmp_path):
+    d = radar(tmp_path)
+    for bad in ({"fuentes": ["x"]}, {"busquedas": "x"}, {"vistas": "x"}, {"fichas": [card(), "x"]}):
+        with pytest.raises(BadCard):
+            d.radar.deliver({"pasada": "p", "fichas": [card(urgente=True)]} | bad)
+    d.radar._mark = lambda *a: 1 / 0  # Un error cualquiera a mitad de camino.
+    with pytest.raises(ZeroDivisionError):
+        d.radar.deliver({"pasada": "p", "fichas": [card(urgente=True)]})
+    del d.radar._mark
+    assert d.radar.deliver({"pasada": "p", "fichas": [card(urgente=True)]})["fichas"] == 1 and "urgente" in d.told[0]["items"][0]["title"]
+
+
+def test_one_evaluation_at_a_time_and_only_with_something_new(tmp_path):
+    d = radar(tmp_path)
+    states = {}
+    d.radar._state = lambda id: states.get(id, "lista")
+    d.radar.add_source(name="A", kind="rss", url="https://a.dev/feed")
+    d.web["https://a.dev/feed"] = feed(("Algo nuevo", NOW))
+    evaluations = lambda: [j["id"] for j in d.jobs if j["id"].startswith("radar-")]  # noqa: E731
+    for _ in range(4):
+        d.radar.tick()
+        d.clock[0] += timedelta(days=1)
+    assert evaluations() == ["radar-2026-12-23"]
+    states["radar-2026-12-23"] = "hecha"
+    d.radar.tick()
+    assert len(evaluations()) == 1  # Terminó y no entró nada: no se repite.
+    d.web["https://a.dev/feed"] = feed(("Otra cosa", d.clock[0]))
+    d.clock[0] += timedelta(days=1)
+    d.radar.tick()
+    assert len(evaluations()) == 2
+
+
+def test_a_cut_in_the_middle_of_the_reading_is_taken_up_again(tmp_path):
+    d = radar(tmp_path)
+    d.radar.add_source(name="A", kind="rss", url="https://a.dev/feed")
+    d.web["https://a.dev/feed"] = feed(("Algo nuevo", NOW))
+    read, d.radar.read = d.radar.read, lambda: 1 / 0
+    with pytest.raises(ZeroDivisionError):
+        d.radar.tick()
+    d.radar.read = read
+    d.radar.tick()
+    assert any(j["id"] == "radar-2026-12-23" for j in d.jobs)
+
+
+def test_what_bruno_takes_out_frees_its_place_and_a_changed_card_is_tried_again(tmp_path):
+    d = radar(tmp_path)
+    states = {}
+    d.radar._state = lambda id: states.get(id, "lista")
+    d.radar.deliver({"pasada": "p1", "fichas": [card(str(n)) for n in range(4)]})
+    first = [j["id"] for j in d.jobs]
+    assert len(first) == 3
+    states |= {id: "sacada" for id in first}
+    d.radar.deliver({"pasada": "p2"})
+    assert len(d.jobs) == 4 and not {j["id"] for j in d.jobs[3:]} & set(first)  # Entra la que esperaba; lo sacado no vuelve.
+    title = d.jobs[0]["title"].removeprefix("Radar: probar ")
+    d.radar.deliver({"pasada": "p3", "fichas": [card(title, cambio="Ahora corre sin conexión")]})
+    assert d.jobs[-1]["id"] == first[0] + "-2"
+    d.radar.deliver({"pasada": "p4", "fichas": [card(title, cambio="Bajó de precio")]})
+    assert len(d.jobs) == 5  # Ya se está probando: no se duplica.
+
+
+def test_the_exploration_rules_cannot_be_dodged(tmp_path):
+    d = radar(tmp_path)
+    with pytest.raises(BadCard, match="un tercio"):  # Sin decir que es abierta.
+        d.radar.deliver({"pasada": "abierta-2026-52", "busquedas": searches(0, 3), "fichas": [card()]})
+    same = [{"busqueda": "La  misma búsqueda", "tipo": "libre"}, {"busqueda": "la misma búsqueda", "tipo": "libre"}]
+    with pytest.raises(BadCard, match="un tercio"):
+        d.radar.deliver({"pasada": "abierta-1", "busquedas": same + searches(0, 3)})
+    d.radar.deliver({"pasada": "p", "fichas": [card(str(n), proveedor="Acme") for n in range(2)]})
+    with pytest.raises(BadCard, match="mismo proveedor"):
+        d.radar.deliver({"pasada": "p", "fichas": [card("9", proveedor="Acme")]})

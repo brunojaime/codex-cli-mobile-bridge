@@ -72,17 +72,19 @@ class PermissionDesk:
     def tick(self) -> None:
         """Una pasada: lo nuevo se avisa, lo que ya no espera deja de mostrarse."""
         self._sync("", "", self._waiting())
+        self._ring()  # Lo de acá no espera a que conteste otra máquina.
         for team in self._sources():
             try:
                 found = team.waiting()
             except Exception as exc:  # noqa: BLE001 - sin conexión no se sabe: lo que había queda como estaba.
                 log.debug("permisos de %s: %s", team.label, type(exc).__name__)
                 continue
-            self._sync(team.host, team.label, found)
+            self._sync(team.host, team.label, found, getattr(team, "informed", list))
+        self._ring()
         self._db.execute("DELETE FROM asks WHERE state<>? AND ended<?", (WAITING, (self._now() - KEEP).isoformat()))
 
-    def _sync(self, host: str, label: str, cards: list[dict]) -> None:
-        live, fresh = set(), []
+    def _sync(self, host: str, label: str, cards: list[dict], informed: Callable[[], list[dict]] = list) -> None:
+        live = set()
         # Afuera del candado: el tablero de ejecuciones tiene el suyo y también avisa acá.
         known = {r["key"] for r in self._db.execute("SELECT key FROM asks")}
         abouts = {c["session_id"]: self._about(c["session_id"]) for c in cards
@@ -100,15 +102,36 @@ class PermissionDesk:
                     ask = {"key": key, "host": host, "label": label, "job": card["job_id"], "request": pending["request_id"], "session": card["session_id"],
                            "project": about.get("project") or card["workspace_name"], "chat": card["session_title"], "role": about.get("role_id") or card.get("role") or "",
                            "automatic": int(automatic), "card": json.dumps(pending, ensure_ascii=False), "marks": json.dumps(marks(pending.get("tool_name"), pending.get("input") or {})),
-                           "since": now.isoformat(), "notified": None if automatic and self._quiet(now) else now.isoformat(), "state": WAITING, "ended": None}
+                           "since": now.isoformat(), "notified": None, "state": WAITING, "ended": None}
                     self._db.execute(f"INSERT INTO asks({','.join(ask)}) VALUES({','.join('?' * len(ask))})", tuple(ask.values()))
-                    if ask["notified"]:
-                        fresh.append(ask)
             gone = [r["key"] for r in self._db.execute("SELECT key FROM asks WHERE host=? AND state=?", (host, WAITING)) if r["key"] not in live]
+        if not gone:
+            return
+        # Allá pudo terminar porque lo contestó Bruno o porque nadie contestó: esto último se le cuenta.
+        try:
+            skipped = {ask_key(host, i["job_id"], i["interaction"]["request_id"]) for i in informed()} if host else set()
+        except Exception as exc:  # noqa: BLE001 - no saber por qué terminó no puede dejarlo en pantalla.
+            log.debug("permisos de %s: %s", label, type(exc).__name__)
+            skipped = set()
+        with self._lock:
             for key in gone:
-                self._close(key, GONE)
-        for ask in fresh:
-            self._notify(ask)
+                self._close(key, SKIPPED if key in skipped else GONE)
+
+    def _ring(self) -> None:
+        """Avisa lo que todavía no se avisó: si falló se reintenta, y lo automático de la noche suena a la mañana."""
+        with self._lock:
+            rows = [dict(r) for r in self._db.execute("SELECT * FROM asks WHERE state=? AND notified IS NULL ORDER BY since", (WAITING,))]
+        now = self._now()
+        for ask in rows:
+            if ask["automatic"] and self._quiet(now):
+                continue
+            try:
+                self._notify(ask)
+            except Exception:  # noqa: BLE001
+                log.warning("no pude avisar un permiso; reintento", exc_info=True)
+                continue
+            with self._lock:
+                self._db.execute("UPDATE asks SET notified=? WHERE key=?", (now.isoformat(), ask["key"]))
 
     def _close(self, key: str, state: str) -> None:
         self._db.execute("UPDATE asks SET state=?, ended=? WHERE key=? AND state=?", (state, self._now().isoformat(), key, WAITING))
@@ -124,7 +147,7 @@ class PermissionDesk:
     def _public(row: sqlite3.Row, now: datetime) -> dict:
         card = json.loads(row["card"])
         since = datetime.fromisoformat(row["since"])
-        return {"id": row["key"], "project": row["project"], "chat": row["chat"], "role": row["role"], "origin_label": row["label"] or None,
+        return {"id": row["key"], "job_id": row["job"], "project": row["project"], "chat": row["chat"], "role": row["role"], "origin_label": row["label"] or None,
                 "session_id": row["session"], "local": not row["host"], "automatic": bool(row["automatic"]), "state": row["state"], "since": row["since"], "ended": row["ended"],
                 "waiting_seconds": max(0, int((now - since).total_seconds())), "marks": json.loads(row["marks"]),
                 "description": str((card.get("input") or {}).get("description") or "") or card.get("title") or "", "interaction": card}
