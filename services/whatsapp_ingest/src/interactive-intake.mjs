@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { decryptPollVote, jidNormalizedUser, normalizeMessageContent } from '@whiskeysockets/baileys'
 
 const PROJECTS_PER_PAGE = 5
+// Later messages would join a poll already scrolled away, with no visible answer.
+const JOIN_WINDOW_MS = 2 * 60000
 const RECIPIENT = '5491132788446@s.whatsapp.net'
 async function read(file) {
   try { return JSON.parse(await readFile(file, 'utf8')) }
@@ -15,12 +17,13 @@ async function save(file, value) {
   await rename(`${file}.tmp`, file)
 }
 export class InteractiveIntake {
-  constructor({ dataDir, recipient = RECIPIENT, settleMs = 6000 }) {
+  constructor({ dataDir, recipient = RECIPIENT, settleMs = 6000, joinWindowMs = JOIN_WINDOW_MS }) {
     this.dataDir = dataDir
     this.root = path.join(dataDir, 'interactive')
     this.file = path.join(this.root, 'dialog.json')
     this.recipient = recipient
     this.settleMs = settleMs
+    this.joinWindowMs = joinWindowMs
     this.queue = Promise.resolve()
   }
   serial(action) {
@@ -102,6 +105,7 @@ export class InteractiveIntake {
       const previous = await this.quotedRequest(socket, message)
       const replyTo = previous?.id || null
       const pending = state && ['collecting', 'awaiting_vote'].includes(state.phase) && !state.reset_next
+        && Date.now() - (state.last_received || 0) <= this.joinWindowMs
       // Multipart messages may join a pending selection only with the same reply target.
       if (!pending || (state.reply_to_request || null) !== replyTo) {
         if (state?.id) await this.saveDialog(state)

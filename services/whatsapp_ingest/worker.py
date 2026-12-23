@@ -14,6 +14,7 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock
 from typing import Callable
@@ -182,6 +183,11 @@ class TriageDecision:
     def task_title(self) -> str:
         value = str(self.value.get("task_title") or "Solicitud de WhatsApp").strip()
         return value or "Solicitud de WhatsApp"
+
+
+# The Bridge can take well over 15 s to accept a message (it prepares the chat
+# first). Giving up early leaves the job running with nobody waiting for it.
+MESSAGE_SUBMIT_TIMEOUT_SECONDS = 120.0
 
 
 class BridgeRequestError(RuntimeError):
@@ -368,6 +374,41 @@ class BridgeClient:
             raise BridgeRequestError(None, "Bridge returned an invalid job response.")
         return response
 
+    def find_submitted_job(
+        self, *, session_id: str, prompt: str, not_before: float
+    ) -> str | None:
+        """Find the job of a message whose acceptance response was lost."""
+        response = self._request(f"/sessions/{session_id}?limit=40")
+        messages = response.get("messages") if isinstance(response, dict) else None
+        if not isinstance(messages, list):
+            raise BridgeRequestError(None, "Bridge returned an invalid session.")
+        candidates: list[tuple[str, str]] = []
+        for position, message in enumerate(messages):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            # Some Bridge versions only put the job on the assistant reply.
+            job_id = message.get("job_id")
+            for reply in messages[position + 1 :]:
+                if job_id or reply.get("role") == "user":
+                    break
+                job_id = reply.get("job_id")
+            if not job_id:
+                continue
+            created = datetime.fromisoformat(
+                str(message.get("created_at") or "").replace("Z", "+00:00")
+            )
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if created.timestamp() >= not_before:
+                candidates.append(
+                    (str(job_id), str(message.get("content") or "").strip())
+                )
+        exact = [job for job, content in candidates if content == prompt.strip()]
+        if exact:
+            return exact[0]
+        # Attachments may alter the stored text; never guess between several.
+        return candidates[0][0] if len(candidates) == 1 else None
+
     def submit_planning(
         self,
         *,
@@ -458,6 +499,7 @@ class BridgeClient:
             "/message",
             method="POST",
             payload=payload,
+            timeout_seconds=max(self.timeout_seconds, MESSAGE_SUBMIT_TIMEOUT_SECONDS),
         )
 
     def _request_multipart(
@@ -476,7 +518,7 @@ class BridgeClient:
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=max(self.timeout_seconds, 240 * sum(
+            with urllib.request.urlopen(request, timeout=max(self.timeout_seconds, MESSAGE_SUBMIT_TIMEOUT_SECONDS, 240 * sum(
                     1 for path in attachments if path.suffix.lower() in {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp", ".3g2"}
                 ))) as response:
                 return json.loads(response.read().decode("utf-8"))
@@ -492,6 +534,7 @@ class BridgeClient:
         *,
         method: str = "GET",
         payload: dict[str, object] | None = None,
+        timeout_seconds: float | None = None,
     ) -> object:
         body = None if payload is None else json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(
@@ -501,7 +544,7 @@ class BridgeClient:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+            with urllib.request.urlopen(request, timeout=timeout_seconds or self.timeout_seconds) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:1000]

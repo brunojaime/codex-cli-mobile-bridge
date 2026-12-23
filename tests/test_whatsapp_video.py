@@ -28,7 +28,7 @@ class LocalAPIBridge(BridgeClient):
         self.client = client
         self.uploads = []
 
-    def _request(self, pathname, *, method='GET', payload=None):
+    def _request(self, pathname, *, method='GET', payload=None, timeout_seconds=None):
         response = self.client.request(method, pathname, json=payload)
         assert response.is_success, response.text
         return response.json()
