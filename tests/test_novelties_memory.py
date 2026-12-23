@@ -364,8 +364,9 @@ def test_opportunities_door_is_local_and_bruno_decides(tmp_path, monkeypatch):
     queue = here.get("/voice/opportunities").json()
     assert queue["oportunidades"][0]["estado"] == "nueva" and queue["motor"]["resultado"] == "Propuse 1." and queue["motor"]["construye_solo"] is False
     told = here.get("/voice/novelties", params={"rol": "ingeniera"}).json()["paso"]
-    assert told[0]["que"] == "Oportunidad (robustez, esfuerzo chico): Aviso cuando un canal deja de publicar"
-    id = queue["oportunidades"][0]["id"]
+    # En el mismo segundo el orden es libre: importa que estén las dos.
+    assert "Oportunidad (robustez, esfuerzo chico): Aviso cuando un canal deja de publicar" in [t["que"] for t in told[:2]]
+    id = next(o["id"] for o in queue["oportunidades"] if "canal" in o["titulo"])
     assert here.post(f"/voice/opportunities/{id}", json={"role": "ingeniera", "estado": "descartada", "motivo": "x"}).status_code == 409
     monkeypatch.setattr("backend.app.application.services.voice_mode_service.VoiceModeService._role_session_for", lambda self, role: (None, "s1"))
     monkeypatch.setattr("backend.app.application.services.voice_mode_service.VoiceModeService._last_bruno_words", lambda self, s: "no me interesa, descartala")

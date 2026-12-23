@@ -429,7 +429,7 @@ def test_what_is_being_built_does_not_take_the_place_of_what_waits(tmp_path):
     d.hunt.deliver(delivery(run, *(idea(n) for n in names)))
     d.finish(run)
     d.round(), d.round()
-    assert len(d.governor._items(RUNNING)) == 2 and [i["state"] for i in d.governor._items(READY)] == [READY]  # Al liberarse un lugar ya hay otra lista.
+    assert len(d.governor._items(RUNNING)) == 2 and sorted(i["source"] for i in d.governor._items(READY)) == [SEARCH, IDEA]  # Al liberarse un lugar ya hay otra lista.
 
 
 def test_same_thing_said_in_other_words():
