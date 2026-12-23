@@ -47,7 +47,8 @@ RULES = (
     "\"{role}\"}} (sumá \"frenar\": true si también quiere cortar lo que corre). Sólo si Bruno lo pide en esta charla: seguir, POST "
     "/voice/budget/seguir; sumar un trabajo, POST /voice/budget/cola con {{\"role\", \"titulo\", \"por_que\", \"evidencia\", "
     "\"tamano\": \"chico|medio|grande\", \"terminado\": \"cómo se sabe que está\", \"proyecto\"}}; ponerlo primero, sacarlo o "
-    "reintentarlo, POST /voice/budget/cola/<id>/primero|sacar|reintentar."
+    "reintentarlo, POST /voice/budget/cola/<id>/primero|sacar|reintentar. Permisos y preguntas de los agentes que esperan a Bruno: curl -s "
+    "{url}/voice/permissions; contalos si pregunta qué falta de él. Los contesta él desde Pendientes: nunca los contestes vos."
 )
 BRIEF = (
     "Trabajo automático del regulador de cupo del Equipo. No es un pedido de Bruno de hoy: el 23/12/2026 autorizó que lo que sobra del "
@@ -111,6 +112,7 @@ class Governor:
         self._usage, self._local, self._remote, self._restarting = usage, local, remote, restarting or restart_waiting
         self._lock = threading.RLock()
         self._blind_since: datetime | None = None
+        self.guides: dict[str, str] = {}  # Lo que necesita saber un trabajo según de dónde vino.
         self._rows: dict[str, tuple[datetime, list]] = {}
         self._budget = Budget(False, "Recién arranco: todavía no leí el uso.")
         self._state: dict = {}
@@ -370,7 +372,7 @@ class Governor:
                 self._delegation.continue_automatic(item["delegation"], CONTINUE)
                 self._set(item["id"], state=RUNNING, note="", launched=now)
                 return
-            brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points)
+            brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points) + self.guides.get(item["source"], "")
             launched = self._delegation.launch(item["project"], brief, role="ingeniera", automatic=item["title"])
             self._set(item["id"], state=RUNNING, delegation=launched.delegation_id, chat=launched.session_id, started=now, launched=now)
         except Exception as exc:  # noqa: BLE001 - un trabajo que no arranca no frena a los demás.
