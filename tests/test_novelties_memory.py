@@ -592,6 +592,11 @@ def test_different_things_stay_apart_and_a_new_date_moves_the_same_one(tmp_path)
     assert m.commit(who="Santiago Fernández", to="Nienfos", what="pasar los accesos del hosting")["mine"] is False
     assert m.commit(who="El equipo de Sureste", to="Nienfos", what="definir los roles del sistema")["mine"] is False
     assert m.commit(who="Mariano", to="Ana", what="llamar por la demo del jueves")["mine"] is True
+    # Así lo escriben los resúmenes de reuniones: sigue siendo el equipo.
+    things = ("presupuesto", "contrato", "diseño", "manual", "catálogo")
+    for who, thing in zip(("Bruno (Nienfos)", "Nienfos (Bruno)", "Bruno y Mariano (Nienfos)", "Bruno y equipo (Nienfos)", "Mariano (Nienfos, tentativo)"), things):
+        assert m.commit(who=who, to="Tarano", what=f"entregar el {thing} firmado")["mine"] is True, who
+    assert m.commit(who="Cliente (Tarano)", to="Nienfos", what="mandar la lista de precios vigente")["mine"] is False
 
 
 def test_what_was_closed_or_deleted_is_not_announced_later(tmp_path):
