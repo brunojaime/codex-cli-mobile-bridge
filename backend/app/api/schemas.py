@@ -4018,6 +4018,21 @@ class MemoryPreferenceRequest(BaseModel):
     motivo: str = Field(default="", max_length=200)
 
 
+class BudgetRequest(BaseModel):
+    role: str | None = None
+    frenar: bool = False
+
+
+class BudgetWorkRequest(BaseModel):
+    role: str | None = None
+    titulo: str = Field(min_length=6, max_length=200)
+    por_que: str = Field(min_length=6, max_length=800)
+    evidencia: str = Field(min_length=3, max_length=800)
+    tamano: Literal["chico", "medio", "grande"]
+    terminado: str = Field(min_length=6, max_length=500)
+    proyecto: str | None = Field(default=None, max_length=80)
+
+
 class OpportunityDecisionRequest(BaseModel):
     role: str | None = None
     estado: Literal["aceptada", "descartada", "hecha", "en_cola"]
