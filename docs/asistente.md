@@ -127,7 +127,7 @@ En `~/.config/codex-bridge/novedades.json`, sin reiniciar:
 
 26 compromisos y 7 decisiones, 6 segundos, 0 llamadas al modelo: 0 cierres solos, 8 compromisos y 2 decisiones propuestos, y las 2
 cuotas de SEA confirmadas como impagas. Contra repos que no son los suyos, un compromiso coincide por azar menos del 1 % de las veces.
-Los 14 restantes no tienen prueba en ninguna fuente que se lea (lo que se mandó por WhatsApp o correo, lo que debe el cliente).
+Los 16 restantes no tienen prueba en ninguna fuente que se lea (lo que se mandó por WhatsApp o correo, lo que debe el cliente).
 
 ## Medido con datos reales (23/12/2026, sólo lectura)
 
