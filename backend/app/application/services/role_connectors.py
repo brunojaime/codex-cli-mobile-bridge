@@ -742,8 +742,10 @@ class RoleConnectors:
             if hit and self._clock() < hit[0]:
                 return {**hit[1], "repetida": True}
             started = self._clock()
+            # Sólo espera el servicio que lo pidió: Google no frena la lectura de Apple.
+            pause = getattr(connector, "pause_key", lambda _params: connector_id)(params)
             try:
-                paused = self._pause.get(connector_id)
+                paused = self._pause.get(pause)
                 if paused and started < paused[0]:
                     raise paused[1]
                 with self._lock:
@@ -755,13 +757,13 @@ class RoleConnectors:
             except BadQuery:
                 raise
             except ConnectorError as exc:
-                return self._failed(connector, exc, started)
+                return self._failed(connector, exc, started, pause)
             except Exception:  # noqa: BLE001 - una forma inesperada no puede parecer «sin novedades»
                 import logging
                 logging.getLogger(__name__).exception("conector %s", connector_id)
                 return self._failed(
-                    connector, ConnectorError("inesperado", "Falló la lectura por un error propio del conector."), started)
-            self._pause.pop(connector_id, None)
+                    connector, ConnectorError("inesperado", "Falló la lectura por un error propio del conector."), started, pause)
+            self._pause.pop(pause, None)
             self._note(connector_id, error=None, expires_at=reading.expires_at,
                        ms=int((self._clock() - started) * 1000))
             answer = {
@@ -775,14 +777,14 @@ class RoleConnectors:
                 self._cache[key] = (now + connector.cache_seconds, answer)
             return answer
 
-    def _failed(self, connector, error: ConnectorError, started: float) -> dict:
-        if error.code == "rate_limited" and connector.id not in self._pause:
+    def _failed(self, connector, error: ConnectorError, started: float, pause: str) -> dict:
+        if error.code == "rate_limited" and pause not in self._pause:
             # Insistir alarga el límite de Zoho.
-            self._pause[connector.id] = (self._clock() + 600.0, error)
-        elif connector.id in self._pause and self._clock() >= self._pause[connector.id][0]:
-            self._pause.pop(connector.id)
+            self._pause[pause] = (self._clock() + 600.0, error)
+        elif pause in self._pause and self._clock() >= self._pause[pause][0]:
+            self._pause.pop(pause)
             if error.code == "rate_limited":
-                self._pause[connector.id] = (self._clock() + 600.0, error)
+                self._pause[pause] = (self._clock() + 600.0, error)
         self._note(connector.id, error=error, expires_at=None, ms=int((self._clock() - started) * 1000))
         return self._unread(connector, error, "NO SE PUDO LEER. No significa que no haya novedades: decile a Bruno que "
                                               "no pudiste leer y por qué.")
