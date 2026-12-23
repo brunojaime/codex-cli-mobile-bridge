@@ -14,6 +14,7 @@ import urllib.request
 from collections.abc import Iterator
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+import sqlite3
 import logging
 import time as _voice_time
 from functools import lru_cache
@@ -177,6 +178,8 @@ from backend.app.api.schemas import (
     VoiceDropReport,
     NoveltyAnswerRequest,
     NoveltyTopicRequest,
+    BudgetRequest,
+    BudgetWorkRequest,
     CommitmentRequest,
     MemoryPersonRequest,
     MemoryPreferenceRequest,
@@ -355,6 +358,8 @@ from backend.app.application.services.voice_speech_guard import (
 )
 from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, push_event
 from backend.app.novelties.inbox import BadNews
+from backend.app.api import claude_usage_routes
+from backend.app.budget.governor import Governor
 from backend.app.application.services.role_connectors import (
     EXTERNAL_NOTE,
     BadQuery,
@@ -8300,6 +8305,7 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
         delegation=delegation,
         push=push_event(settings.chat_store_path, service.any_role_session),
     )
+    desk.budget = _start_budget(container, desk, delegation)
     service.attach_news(desk)
 
     def loop() -> None:
@@ -8311,6 +8317,39 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
                 logging.getLogger(__name__).exception("news tick failed")
 
     Thread(target=loop, name="voice-news", daemon=True).start()
+
+
+def _start_budget(container: AppContainer, desk: NoveltyDesk, delegation: DelegationService) -> Governor:
+    """El regulador de cupo. Sin «presupuesto» en la configuración queda apagado y no lanza nada."""
+    messages, store = container.message_service, container.settings.chat_store_path
+
+    def provider(session_id: str) -> str | None:
+        session = messages.get_session(session_id)
+        return ((session.provider_session_id if session else None) or "").rpartition(":")[2] or None
+
+    def last_chat(skip: set[str]) -> datetime | None:
+        """El último mensaje que mandó Bruno, sin contar los chats automáticos."""
+        with sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=10) as db:
+            rows = db.execute("SELECT session_id, MAX(created_at) FROM messages WHERE role='user' AND author_type='human' "
+                              "GROUP BY session_id ORDER BY 2 DESC LIMIT 60").fetchall()
+        return next((datetime.fromisoformat(at) for session, at in rows if session not in skip), None)
+
+    budget = Governor(
+        path=Path(container.settings.voice_mode_state_path).parent / "presupuesto.sqlite3", delegation=delegation, config=desk._config,
+        now=desk._now, notify=desk.inbox.receive, last_chat=last_chat, provider=provider,
+        opportunities=desk.memory.opportunities, decide=desk.memory.decide)
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(60)
+            try:
+                budget.tick()
+            except Exception:
+                logging.getLogger(__name__).exception("budget tick failed")
+
+    Thread(target=loop, name="claude-budget", daemon=True).start()
+    claude_usage_routes.budget_view = lambda: budget.view(short=True) if budget.active else None
+    return budget
 
 
 def _start_team_source_loop(
@@ -9015,6 +9054,56 @@ async def forget_preference(preference_id: str, role: str | None = None, payload
 def _opportunity_view(o: dict) -> dict:
     return {"id": o["id"], "titulo": o["title"], "tipo": o["kind"], "por_que": o["why"], "evidencia": o["evidence"], "esfuerzo": o["effort"],
             "primer_paso": o["step"], "rol": o["role"], "estado": o["state"], "motivo": o["reason"], "propuesta": o["created"]}
+
+
+def _budget(container: AppContainer) -> Governor:
+    budget = _news_desk(container).budget
+    if budget is None:
+        raise HTTPException(status_code=404, detail="El regulador de cupo no está en esta máquina.")
+    return budget
+
+
+@router.get("/voice/budget")
+async def get_budget(container: AppContainer = Depends(get_container)) -> dict:
+    """What is left today for chats and for automatic work, what is running and what comes next."""
+    return await run_in_threadpool(_budget(container).view)
+
+
+@router.post("/voice/budget/cola", status_code=201)
+async def add_budget_work(payload: BudgetWorkRequest, container: AppContainer = Depends(get_container)) -> dict:
+    budget = _budget(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(payload.role, "presupuesto")
+        return budget.add(title=payload.titulo, why=payload.por_que, evidence=payload.evidencia, size=payload.tamano, done=payload.terminado,
+                          project=payload.proyecto)
+    return await run_in_threadpool(_memory_call, run)
+
+
+@router.post("/voice/budget/{action}")
+async def switch_budget(action: Literal["pausar", "seguir"], payload: BudgetRequest, container: AppContainer = Depends(get_container)) -> dict:
+    """Pausing is always allowed; starting again needs Bruno to ask for it."""
+    budget = _budget(container)
+
+    def run() -> dict:
+        if action == "pausar":
+            budget.pause(stop=payload.frenar)
+        else:
+            _voice_mode_service(container).memory_order(payload.role, "presupuesto")
+            budget.resume()
+        return budget.view(short=True)
+    return await run_in_threadpool(_memory_call, run)
+
+
+@router.post("/voice/budget/cola/{work_id}/{action}")
+async def change_budget_work(work_id: str, action: Literal["primero", "sacar", "reintentar"], payload: BudgetRequest,
+                             container: AppContainer = Depends(get_container)) -> dict:
+    budget = _budget(container)
+
+    def run() -> dict:
+        _voice_mode_service(container).memory_order(payload.role, "presupuesto")
+        return budget.change(work_id, action)
+    return await run_in_threadpool(_memory_call, run)
 
 
 @router.get("/voice/opportunities")

@@ -10,11 +10,14 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException
 
 router = APIRouter(tags=["claude-usage"])
+
+# Lo pone el regulador de cupo cuando está encendido: cuánto queda hoy para chats y para lo automático.
+budget_view: Callable[[], dict | None] = lambda: None
 
 DEFAULT_PATH = Path.home() / ".local/share/nienfos-runtime/uso-claude/estado.json"
 
@@ -34,4 +37,5 @@ def get_claude_usage() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="No pude leer el uso de Claude")
     if not isinstance(data, dict) or not data.get("barras"):
         raise HTTPException(status_code=503, detail="Todavía no hay datos de uso")
-    return data
+    budget = budget_view()
+    return {**data, "presupuesto": budget} if budget else data

@@ -56,10 +56,8 @@ Lo que Bruno acepta o descarta se guarda con el motivo, y el motor no insiste co
 - Vale sólo lo que cita **dos señales de fuentes distintas** (una en robustez), trae su objeción y se pone 4 o 5 sobre 5.
 - Lo parecido a algo ya propuesto o descartado no entra. La cola se ve en `GET /voice/opportunities`.
 - Lo que intentó dar órdenes no llega al motor ni como señal, y una propuesta con una orden adentro se descarta.
-- **Construir por adelantado** está apagado salvo `oportunidades.construir.activo`. Encendido: una ejecución por día en la franja
-  `desde`–`hasta` (por defecto 1 a 6; en la Mac se instaló 8 a 10, para que el resultado no llegue de noche), sólo robustez o
-  capacidad de esfuerzo chico, sólo si no hay otra ejecución en curso y la semana de Claude está por debajo del tope (con el dato
-  de uso de hace menos de una hora), en dev y sin terceros.
+- Lo chico de robustez o capacidad entra solo a la cola del regulador de cupo ([presupuesto.md](presupuesto.md)), que decide si
+  hay lugar y lo construye en dev, sin terceros.
 
 ## Robustez
 
@@ -89,8 +87,7 @@ En `~/.config/codex-bridge/novedades.json`, sin reiniciar:
 
 ```json
 { "activo": true, "compromisos": true, "tope_avisos_diario": 12,
-  "oportunidades": { "activo": true, "hora": 7, "maximo": 2, "modelo": "claude-sonnet-5-6",
-                     "construir": { "activo": false, "tope_semana": 70, "desde": 1, "hasta": 6 } } }
+  "oportunidades": { "activo": true, "hora": 7, "maximo": 2, "modelo": "claude-sonnet-5-6" } }
 ```
 
 - `"compromisos": false` apaga lo que se anota solo y sus avisos; la memoria queda.
