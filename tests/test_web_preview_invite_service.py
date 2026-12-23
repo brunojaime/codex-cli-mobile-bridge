@@ -490,6 +490,8 @@ def test_web_preview_invite_cloudflare_email_provider_sends_email(
             return b'{"id":"msg-123"}'
 
     def fake_urlopen(request: object, timeout: float) -> FakeResponse:
+        if getattr(request, "full_url", "") != "https://api.cloudflare.example/email/send":
+            raise OSError("otro hilo de la aplicación, no este envío")
         requests.append(request)
         assert timeout == 10.0
         return FakeResponse()
