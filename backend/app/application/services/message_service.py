@@ -2159,6 +2159,25 @@ class MessageService:
             )
         return run_overview.overview(cards)
 
+    def waiting_cards(self) -> list[dict]:
+        """Only live runs that are waiting for the user right now (same cards as the dashboard)."""
+        from datetime import datetime, timezone
+
+        from backend.app.application.services import run_overview
+
+        cards = []
+        for summary in self._repository.list_summary_jobs():
+            if summary.status.is_terminal:
+                continue
+            job = self.get_job(summary.id)
+            session = self._repository.get_session(job.session_id) if job else None
+            if session is None or job.status.is_terminal:
+                continue
+            card = run_overview.run_card(job, session_title=session.title, workspace_name=session.workspace_name, now=datetime.now(timezone.utc))
+            if card["pending"]:
+                cards.append(card | {"role": getattr(session, "origin_role", None)})
+        return cards
+
     def respond_interaction(self, job_id: str, request_id: str, decision: dict) -> bool:
         """Answer a permission/question/plan request of a running job."""
         job = self.get_job(job_id)

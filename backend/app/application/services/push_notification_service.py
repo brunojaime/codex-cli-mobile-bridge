@@ -17,6 +17,7 @@ import threading
 import time
 from uuid import uuid4
 
+from backend.app.application.services.permission_desk import ask_for_push
 from backend.app.application.services.voice_decision_options import strip_options
 from backend.app.application.services.voice_delegation_service import (
     is_quiet,
@@ -303,6 +304,8 @@ class PushNotificationService:
                 }
             if event["kind"] == "novelty":
                 return self._news_event(db, event)
+            if event["kind"] == "permission":
+                return self._permission_event(event)
             row = db.execute(
                 "SELECT m.*,s.title,s.workspace_name,s.workspace_path,"
                 # Bridges con la base todavía sin migrar no tienen origin_role.
@@ -405,6 +408,29 @@ class PushNotificationService:
                 "job_id": row["job_id"] or row["id"],
                 **extra,
             }
+
+    def _permission_event(self, event):
+        ask = ask_for_push(getattr(self.settings, "voice_mode_state_path", None), event["message_id"])
+        if ask is None:
+            raise PushError("Ese pedido ya no espera respuesta.", 410)
+        card = json.loads(ask["card"])
+        kind = card.get("kind") or "permission"
+        what = {"question": "te pregunta", "plan": "propone un plan"}.get(kind, "necesita permiso")
+        label = ROLE_LABELS.get(ask["role"], "")
+        text = spoken_excerpt(str((card.get("input") or {}).get("description") or "") or card.get("title") or "", 120)
+        extra = [m for m in json.loads(ask["marks"])] + ([f"en la {ask['label']}"] if ask["label"] else [])
+        return {
+            "event_id": event["id"],
+            "test": False,
+            "title": f"{label} · {ask['project']} {what}" if label else f"{ask['project']} {what}",
+            "body": " · ".join([text or "Tocá para verlo.", *extra]),
+            "summary": "Te necesita",
+            "session_id": event["session_id"],
+            "workspace_path": ask["project"],
+            "message_id": ask["key"],
+            "job_id": ask["key"],
+            "permission_id": ask["key"],
+        }
 
     def _news_event(self, db, event):
         notice = news_for_push(

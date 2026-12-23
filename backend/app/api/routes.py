@@ -356,7 +356,9 @@ from backend.app.application.services.voice_speech_guard import (
     drop_log_path,
     log_drop,
 )
-from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, push_event
+from backend.app.application.services.permission_desk import PermissionDesk
+from backend.app.application.services.voice_delegation_service import is_quiet
+from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, permission_push, permission_push_off, push_event
 from backend.app.novelties.inbox import BadNews
 from backend.app.api import claude_usage_routes
 from backend.app.budget.governor import Governor, restart_waiting
@@ -8241,6 +8243,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
         if delegation is not None:
             if NEWS_CONFIG.expanduser().exists():
                 _start_news(container, service, delegation)
+            _start_permissions(container, service, delegation)
             _start_voice_delegation_loop(service, delegation)
             team_sync.append(_start_team_source_loop(service, delegation))
     return service
@@ -8351,6 +8354,61 @@ def _start_budget(container: AppContainer, desk: NoveltyDesk, delegation: Delega
     Thread(target=loop, name="claude-budget", daemon=True).start()
     claude_usage_routes.budget_view = lambda: budget.view(short=True) if budget.active else None
     return budget
+
+
+def _start_permissions(container: AppContainer, service: VoiceModeService, delegation: DelegationService) -> None:
+    """Lo que un agente le pide a Bruno: avisa en el momento y se contesta desde Pendientes, también lo de las otras máquinas."""
+    messages, settings = container.message_service, container.settings
+
+    def about(session_id: str) -> dict:
+        d = next((d for d in delegation.board() if d["session_id"] == session_id and not d["origin_host"]), None)
+        return {"project": d["project_name"], "role_id": d["role"], "automatic": d["automatic"]} if d else {}
+
+    desk = PermissionDesk(
+        path=Path(settings.voice_mode_state_path).parent / "permisos.sqlite3", waiting=messages.waiting_cards, respond=messages.respond_interaction,
+        about=about, sources=team_sources, quiet=is_quiet,
+        notify=permission_push(settings.chat_store_path, service.any_role_session), forget=permission_push_off(settings.chat_store_path))
+    delegation.on_unanswered = desk.skipped
+    service.permissions = desk
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(5)
+            try:
+                desk.tick()
+            except Exception:
+                logging.getLogger(__name__).exception("permission desk tick failed")
+
+    if team_declaration()["home"]:  # Un solo Bridge avisa: el que tiene a Equipo.
+        Thread(target=loop, name="voice-permissions", daemon=True).start()
+
+
+def _permission_desk(container: AppContainer) -> PermissionDesk:
+    desk = getattr(_voice_mode_service(container), "permissions", None)
+    if desk is None:
+        raise HTTPException(status_code=404, detail="Los permisos no se juntan en esta máquina.")
+    return desk
+
+
+@router.get("/voice/permissions")
+async def list_permissions(container: AppContainer = Depends(get_container)) -> dict:
+    """What waits for Bruno (permissions, questions, plans) on every machine, and what went on without an answer."""
+    return await run_in_threadpool(_permission_desk(container).view)
+
+
+@router.post("/voice/permissions/{ask_id}")
+async def answer_permission(ask_id: str, payload: InteractionDecisionRequest, container: AppContainer = Depends(get_container)) -> dict:
+    """Bruno's tap, delivered to the machine where the agent runs."""
+    desk = _permission_desk(container)
+    try:
+        answered = await run_in_threadpool(desk.answer, ask_id, payload.model_dump(exclude_none=True))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Ese pedido no existe.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not answered:
+        raise HTTPException(status_code=409, detail="Ese pedido ya no estaba esperando respuesta.")
+    return {"id": ask_id, "answered": True}
 
 
 def _start_team_source_loop(
