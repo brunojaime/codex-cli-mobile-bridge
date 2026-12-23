@@ -172,3 +172,32 @@ test('normal messages reset; quoted text/media recover older sessions after rest
     const fresh=await load();assert.equal(fresh.session_id,null);assert.equal(fresh.channel,null);assert.equal(fresh.project,null)
   } finally {await rm(dir,{recursive:true,force:true})}
 })
+
+test('a message long after an unanswered poll gets its own visible poll; the old one still works', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'late-message-'))
+  try {
+    const root = path.join(dir, 'interactive'); await mkdir(root)
+    await writeFile(path.join(root, 'config.json'), JSON.stringify({enabled:true}))
+    await writeFile(path.join(root, 'catalog.json'), JSON.stringify({updated_at:Date.now()/1000,projects:[{slug:'demo'}]}))
+    const flow = new InteractiveIntake({dataDir:dir,recipient,settleMs:0})
+    const sent = [], secrets = new Map()
+    const socket = {user:{id:creator},sendMessage:async(jid,content)=>{
+      const id=`late-${sent.length}`;sent.push({content,id});const secret=randomBytes(32);secrets.set(id,secret)
+      return {key:{id},message:{messageContextInfo:{messageSecret:secret}}}
+    }}
+    const incoming = id => ({key:{id,remoteJid:recipient,fromMe:false},message:{conversation:id}})
+    const read = async file => JSON.parse(await readFile(file,'utf8'))
+    await flow.capture(socket,incoming('one'),path.join(dir,'one'),'one'); await flow.tick(socket)
+    await flow.capture(socket,incoming('two'),path.join(dir,'two'),'two'); await flow.tick(socket)
+    const old = await read(flow.file)
+    assert.equal(sent.length,1); assert.deepEqual(old.records,['one','two'])  // same burst, same poll
+    await flow.saveDialog({...old,last_received:Date.now()-3*60000})
+    await flow.capture(socket,incoming('late'),path.join(dir,'late'),'late'); await flow.tick(socket)
+    const fresh = await read(flow.file)
+    assert.notEqual(fresh.id,old.id); assert.deepEqual(fresh.records,['late'])
+    assert.equal(sent.length,2); assert.ok(sent[1].content.poll)
+    await flow.handleVote(socket,vote(sent[0].id,'demo',secrets.get(sent[0].id)))
+    assert.equal((await read(path.join(root,'dialogs',`${old.id}.json`))).project,'demo')
+    assert.equal((await read(flow.file)).project,null)
+  } finally { await rm(dir,{recursive:true,force:true}) }
+})

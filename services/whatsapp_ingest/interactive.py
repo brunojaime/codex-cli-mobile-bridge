@@ -7,6 +7,78 @@ import time
 from pathlib import Path
 
 
+LOGGER = logging.getLogger(__name__)
+
+# How long to look for a job whose acceptance was lost before telling the user.
+RECOVERY_WINDOW_SECONDS = 300
+# How long a request may keep failing before it is sent.
+QUEUED_FAILURE_WINDOW_SECONDS = 600
+NOT_SENT_REPLY = (
+    "No pude enviar tu pedido, así que no se ejecutó. "
+    "El material quedó guardado; mandámelo de nuevo cuando quieras."
+)
+UNCERTAIN_REPLY = (
+    "Mandé tu pedido pero no pude confirmar si se ejecutó. Fijate en Codex Bridge "
+    "antes de repetirlo, para no hacerlo dos veces."
+)
+
+
+def _finish_with_failure(state, reply):
+    state.update(
+        status="finished", result_status="failed", finished_at=time.time(), reply=reply
+    )
+
+
+def _recover_submission(worker, client, state):
+    """Settle a request that was being sent when the connection or worker failed.
+
+    The message is never sent again: either its job is found or the user is told.
+    """
+    from services.whatsapp_ingest.worker import SUBMISSION_FILENAME, read_json
+
+    folders = []
+    for relative in state["records"]:
+        name = Path(relative).name
+        folders += (worker.settings.data_dir / "inbox" / str(state["project"])).glob(
+            f"*/{name}"
+        )
+    session_id = job_id = None
+    for folder in folders:
+        submission = read_json(folder / SUBMISSION_FILENAME)
+        if isinstance(submission, dict) and submission.get("job_id"):
+            session_id, job_id = submission["session_id"], submission["job_id"]
+            break
+        session = read_json(folder / "channel-session.json")
+        if isinstance(session, dict):
+            session_id = session.get("session_id") or session_id
+    if not session_id:
+        # The chat is always saved before sending, so nothing was sent.
+        _finish_with_failure(state, NOT_SENT_REPLY)
+        return
+    if not job_id:
+        try:
+            job_id = client.find_submitted_job(
+                session_id=str(session_id),
+                prompt=str(state.get("submit_text") or ""),
+                not_before=state["submit_started_at"],
+            )
+        except Exception as error:
+            state["last_error"] = type(error).__name__
+    if job_id:
+        LOGGER.info("Recovered WhatsApp request %s job=%s", state["id"], job_id)
+        state.pop("last_error", None)
+        state.update(
+            status="running",
+            session_id=session_id,
+            job_id=job_id,
+            submitted_at=time.time(),
+        )
+    elif time.time() - state["submit_started_at"] > RECOVERY_WINDOW_SECONDS:
+        LOGGER.warning("WhatsApp request %s could not be confirmed", state["id"])
+        state["session_id"] = session_id
+        _finish_with_failure(state, UNCERTAIN_REPLY)
+
+
 def tick(worker):
     from services.whatsapp_ingest.worker import (
         atomic_write_json,
@@ -14,6 +86,7 @@ def tick(worker):
         resolve_project_directive,
         discover_projects,
         SUBMISSION_FILENAME,
+        build_direct_cli_message,
     )
 
     root = worker.settings.data_dir / "interactive"
@@ -67,13 +140,21 @@ def tick(worker):
     requests.mkdir(exist_ok=True)
     for file in sorted(requests.glob("*.json")):
         state = read_json(file)
-        if not isinstance(state, dict) or state.get("status") not in {
-            "queued",
-            "running",
-        }:
+        if not isinstance(state, dict):
+            continue
+        # Without submit_started_at it predates recovery: leave old requests alone.
+        interrupted = state.get("status") == "submitting" and state.get(
+            "submit_started_at"
+        )
+        if state.get("status") not in {"queued", "running"} and not interrupted:
             continue
         try:
             client = worker.direct_cli_bridge if state.get("cli") else worker.bridge
+            if interrupted:
+                _recover_submission(worker, client, state)
+                atomic_write_json(file, state)
+                if state["status"] != "running":
+                    continue
             if state["status"] == "queued":
                 project = str(state["project"])
                 resolution = resolve_project_directive(
@@ -146,6 +227,8 @@ def tick(worker):
                 else:
                     # Reserve before HTTP send: an uncertain job is never silently duplicated.
                     state["status"] = "submitting"
+                    state["submit_started_at"] = time.time()
+                    state["submit_text"] = build_direct_cli_message(records)
                     atomic_write_json(file, state)
                     worker._process_channel_batch(records)
                     submission = read_json(records[0].path / SUBMISSION_FILENAME)
@@ -174,6 +257,19 @@ def tick(worker):
                 atomic_write_json(file, state)
         except Exception as error:
             state["last_error"] = type(error).__name__
+            LOGGER.warning(
+                "WhatsApp request %s failed while %s: %s",
+                state.get("id"),
+                state.get("status"),
+                state["last_error"],
+            )
+            if state.get("status") == "queued":
+                state.setdefault("first_error_at", time.time())
+                if (
+                    time.time() - state["first_error_at"]
+                    > QUEUED_FAILURE_WINDOW_SECONDS
+                ):
+                    _finish_with_failure(state, NOT_SENT_REPLY)
             atomic_write_json(file, state)
 
 

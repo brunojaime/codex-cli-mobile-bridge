@@ -64,9 +64,10 @@ def test_bridge_message_at_limit_uses_json(tmp_path, monkeypatch):
     bridge = BridgeClient("http://bridge.invalid")
     prompt = "x" * BRIDGE_MESSAGE_MAX_CHARS
 
-    def request(pathname, *, method, payload):
+    def request(pathname, *, method, payload, timeout_seconds):
         assert pathname == "/message"
         assert payload["message"] == prompt
+        assert timeout_seconds >= 120  # the Bridge may take long to accept it
         return {"job_id": "job-1"}
 
     monkeypatch.setattr(bridge, "_request", request)

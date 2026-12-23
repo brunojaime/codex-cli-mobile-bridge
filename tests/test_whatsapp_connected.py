@@ -64,6 +64,13 @@ def test_interactive_request_to_real_api_reply_and_restart(
         assert state["status"] in {"running", "finished"}
         job = wait_for_job(client, state["job_id"])
         assert job["status"] == "completed"
+        # The acceptance got lost: the real API must let us find the same job.
+        found = bridge.find_submitted_job(
+            session_id=state["session_id"],
+            prompt=state["submit_text"],
+            not_before=state["submit_started_at"],
+        )
+        assert found == state["job_id"]
         tick(worker)
         state = json.loads(request.read_text())
         assert state["status"] == "finished" and state["reply"]
