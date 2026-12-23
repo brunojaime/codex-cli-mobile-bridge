@@ -31,8 +31,6 @@ from backend.app.novelties.dates import ART
 from backend.app.novelties.model import NORMAL, URGENT, clean, is_suspicious, iso, plain, uid
 
 log = logging.getLogger(__name__)
-FRONTS = ("modelos y agentes", "voz", "imagen, video y 3D", "infraestructura", "web y móvil", "pruebas", "seguridad", "pagos y comercio", "canales",
-          "datos y documentos", "ia en el dispositivo", "productividad", "otros")
 KINDS = ("rss", "atom", "github", "npm", "pypi", "html")
 NEW, SEEN = "nueva", "vista"                                              # De un ítem leído.
 TRY, WATCH, NO = "probar", "observar", "descartar"                        # El veredicto de una ficha.
@@ -63,7 +61,7 @@ GUIDE = (
     "- Pasada abierta: partí de necesidades de comercios y del estudio, no de marcas, para encontrar proveedores, proyectos y técnicas que nadie nombró. Al "
     "menos un tercio de las búsquedas es exploración libre (temas que no estén en el pedido, la cola ni búsquedas anteriores) y al menos la mitad de lo "
     "evaluado no lo nombró nadie. Es un mínimo de exploración, no de propuestas: si no apareció nada bueno, decilo y no rellenes. Cambiá las búsquedas de "
-    "semanas anteriores y sumá fuentes que valgan la pena.\n"
+    "semanas anteriores y sumá fuentes que valgan la pena, de cualquier tema: negocios y productos también, no sólo tecnología.\n"
     "- Entregá con POST {url}/voice/radar/fichas: {{\"pasada\", \"abierta\": true|false, \"busquedas\", \"fichas\", \"fuentes\", \"vistas\": [ids]}}. El Bridge rechaza lo "
     "que no cumple y dice por qué.\n"
     "- Una prueba se construye en dev y se mide contra lo actual. Al terminar: POST {url}/voice/radar/fichas/<id> {{\"estado\": \"adoptada|descartada\", "
@@ -226,6 +224,7 @@ class Radar:
                  state: Callable[[str], str | None] = lambda _id: IN_QUEUE[0],
                  notify: Callable[[dict], None] = lambda _p: None, get: Callable[[str], bytes] = fetch, url: str = "http://127.0.0.1:8000") -> None:
         self._config, self._now, self._queue, self._state, self._notify, self._get, self._url = config, now, queue, state, notify, get, url
+        self.explored: Callable[[], bool] = lambda: False  # Si la búsqueda propia ya sale a explorar, la pasada abierta de acá sobra.
         self._lock, self._reading = threading.RLock(), threading.Lock()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path, timeout=10, check_same_thread=False, isolation_level=None)
@@ -272,7 +271,7 @@ class Radar:
 
     # -- fuentes -------------------------------------------------------------------
     def add_source(self, *, name: str, kind: str, url: str, front: str = "otros", why: str = "", origin: str = "radar", id: str | None = None) -> dict:
-        name, url, front = clean(name, 80), (url or "").strip(), front if front in FRONTS else "otros"
+        name, url, front = clean(name, 80), (url or "").strip(), clean(front, 40) or "otros"  # El frente es una etiqueta libre: no limita qué se lee.
         if kind not in KINDS or not name:
             raise BadCard("La fuente necesita nombre y un tipo conocido.")
         target = address(kind, url)
@@ -375,7 +374,8 @@ class Radar:
             return
         rule, now = self._rule(), self._now().astimezone(ART)
         today, week = now.date().isoformat(), "{}-{:02d}".format(*now.isocalendar()[:2])
-        if now.hour < int(rule["hora"]) or self._meta("leido") == today and self._meta("abierta") == week:
+        wide = self._meta("abierta") != week and not self.explored()
+        if now.hour < int(rule["hora"]) or self._meta("leido") == today and not wide:
             return
         if self._meta("leido") != today:
             self.read()
@@ -390,7 +390,7 @@ class Radar:
                 self._meta("evaluacion", f"radar-{today}")
                 self._meta("evaluado", newest)
             self._meta("leido", today)  # Al final: un corte en el medio se retoma.
-        if self._meta("abierta") != week and now.weekday() >= int(rule["dia_abierta"]):
+        if wide and now.weekday() >= int(rule["dia_abierta"]):
             self._work(f"abierta-{week}", f"Radar: pasada abierta de la semana {week}", "Buscar lo que nadie nombró: necesidades de comercios y del estudio, no marcas.", "docs/radar.md, pasada abierta", "medio",
                        "La pasada quedó entregada al Bridge y aceptada, con sus búsquedas, el origen de cada ficha y un resumen corto.")
             self._meta("abierta", week)
@@ -561,6 +561,11 @@ class Radar:
     def titles(self) -> list[str]:
         with self._lock:
             return [r["title"] for r in self._db.execute("SELECT title FROM cards")]
+
+    def queries(self) -> list[str]:
+        """Lo que ya se buscó acá, para que la búsqueda propia no lo repita."""
+        with self._lock:
+            return [r["query"] for r in self._db.execute("SELECT query FROM searches ORDER BY at DESC LIMIT 400")]
 
     # -- mostrar -------------------------------------------------------------------
     def view(self, *, everything: bool = False) -> dict:
