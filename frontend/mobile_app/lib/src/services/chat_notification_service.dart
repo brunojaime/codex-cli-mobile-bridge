@@ -97,7 +97,8 @@ class ChatNotificationTarget {
       required this.workspacePath,
       this.messageId,
       this.delegated = false,
-      this.roleId});
+      this.roleId,
+      this.permissionId});
   final String server;
   final String sessionId;
   final String jobId;
@@ -107,6 +108,9 @@ class ChatNotificationTarget {
   /// A job a voice role delegated: the notice offers «Escuchar» and «Leer».
   final bool delegated;
   final String? roleId;
+
+  /// An agent waits for Bruno: the tap opens that request in Pendientes.
+  final String? permissionId;
   String get payload => jsonEncode({
         'type': 'chat_completion',
         'server': server,
@@ -116,8 +120,10 @@ class ChatNotificationTarget {
         'message_id': messageId,
         if (delegated) 'delegated': true,
         if (delegated && roleId != null) 'role_id': roleId,
+        if (permissionId != null) 'permission_id': permissionId,
       });
-  int get notificationId => stableNotificationId('$server:$sessionId');
+  int get notificationId => stableNotificationId(
+      permissionId == null ? '$server:$sessionId' : '$server:p:$permissionId');
   static ChatNotificationTarget? parse(String? payload) {
     try {
       final value = jsonDecode(payload ?? '') as Map<String, dynamic>;
@@ -140,7 +146,10 @@ class ChatNotificationTarget {
           workspacePath: value['workspace_path'] as String,
           messageId: value['message_id'] as String?,
           delegated: value['delegated'] == true,
-          roleId: value['role_id'] is String ? value['role_id'] as String : null);
+          roleId: value['role_id'] is String ? value['role_id'] as String : null,
+          permissionId: value['permission_id'] is String
+              ? value['permission_id'] as String
+              : null);
     } catch (_) {
       return null;
     }

@@ -15,6 +15,7 @@ import '../services/delegated_notice_preference.dart';
 import '../services/voice_audio_output.dart';
 import '../services/voice_mode_controller.dart';
 import '../ui/app_theme.dart';
+import '../widgets/pending_permissions.dart';
 import '../widgets/chat_composer.dart';
 import '../widgets/team_conversation.dart';
 
@@ -120,6 +121,10 @@ class VoiceModeScreen extends StatefulWidget {
     this.header,
   });
 
+  /// Permission to show, set by whoever handles the tap on its notice.
+  static final ValueNotifier<String?> askedPermission =
+      ValueNotifier<String?>(null);
+
   final VoiceModeController Function() controllerFactory;
   final bool keepScreenOn;
 
@@ -196,6 +201,8 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
           AndroidAudioFocusController.setKeepScreenOn(true).catchError((_) {}));
     }
     unawaited(_open());
+    VoiceModeScreen.askedPermission.addListener(_openAsked);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _openAsked());
   }
 
   Future<void> _open() async {
@@ -283,6 +290,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
 
   @override
   void dispose() {
+    VoiceModeScreen.askedPermission.removeListener(_openAsked);
     _bluetoothTimer?.cancel();
     unawaited(widget.audioRouter.release());
     if (widget.keepScreenOn) {
@@ -338,13 +346,27 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
       final mine = c.resultsFor(c.currentRoleId).length;
       final others = c.results.length - mine;
       // De este rol; entre paréntesis, los de los otros roles.
+      final waiting = c.permissions.waiting.length;
+      if (waiting > 0) {
+        parts.add(waiting == 1 ? '1 te necesita' : '$waiting te necesitan');
+      }
       final label = mine == 1 ? '1 pendiente' : '$mine pendientes';
       parts.add(others > 0 ? '$label (+$others)' : label);
     }
     return parts.join(' · ');
   }
 
-  Future<void> _showPending() async {
+  /// A permission notice was tapped: its card, whole.
+  void _openAsked() {
+    final id = VoiceModeScreen.askedPermission.value;
+    if (id == null || !mounted) return;
+    VoiceModeScreen.askedPermission.value = null;
+    unawaited(_controller
+        .refreshPermissions()
+        .then((_) => mounted ? _showPending(permissionId: id) : null));
+  }
+
+  Future<void> _showPending({String? permissionId}) async {
     unawaited(_controller.refreshResults());
     await showModalBottomSheet<void>(
       context: context,
@@ -353,7 +375,9 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
       builder: (context) => PendingResultsSheet(
-          controller: _controller, initialRoleId: _controller.currentRoleId),
+          controller: _controller,
+          initialRoleId: _controller.currentRoleId,
+          permissionId: permissionId),
     );
   }
 
@@ -459,7 +483,8 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
         if (c.resultsSupported)
           _NoticeBar(
             mode: c.noticeMode,
-            pending: c.resultsFor(c.currentRoleId).length,
+            pending: c.resultsFor(c.currentRoleId).length +
+                c.permissions.waiting.length,
             onMode: (m) => unawaited(c.setNoticeMode(m)),
             onPending: () => unawaited(_showPending()),
           ),
@@ -845,9 +870,15 @@ class _NoticeBar extends StatelessWidget {
 /// Pending results of executions: tap one to see it and tell its role what to do.
 class PendingResultsSheet extends StatefulWidget {
   const PendingResultsSheet(
-      {super.key, required this.controller, this.initialRoleId});
+      {super.key,
+      required this.controller,
+      this.initialRoleId,
+      this.permissionId});
 
   final VoiceModeController controller;
+
+  /// Opened from the notice of this permission.
+  final String? permissionId;
 
   /// The role whose pending results show first (the one on screen).
   final String? initialRoleId;
@@ -950,6 +981,13 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                       ],
                     ),
                   ),
+                if (_hasPermissions(c))
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: height * 0.6),
+                    child: SingleChildScrollView(
+                        child: PendingPermissions(
+                            controller: c, openId: widget.permissionId)),
+                  ),
                 Expanded(
                   child: items.isEmpty
                       ? Center(
@@ -975,6 +1013,12 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
       },
     );
   }
+
+  bool _hasPermissions(VoiceModeController c) =>
+      widget.permissionId != null ||
+      c.permissionsNote != null ||
+      c.permissions.waiting.isNotEmpty ||
+      c.permissions.informed.isNotEmpty;
 
   Widget _resultTile(
       BuildContext context, VoiceModeController c, VoiceResult r) {

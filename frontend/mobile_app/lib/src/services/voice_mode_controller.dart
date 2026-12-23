@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:cross_file/cross_file.dart';
 import 'package:flutter/foundation.dart';
 
+import '../models/pending_permission.dart';
+import '../models/run_overview.dart';
 import '../models/chat_message.dart';
 import '../models/voice_mode.dart';
 import 'reply_speech_player.dart' show sanitizeTextForSpeech;
@@ -239,6 +241,11 @@ abstract class VoiceBackend {
 
   /// Pending results (unseen first). Empty on Bridges without executions.
   Future<List<VoiceResult>> results() async => const <VoiceResult>[];
+
+  /// What an agent asked and waits for Bruno, on every machine.
+  Future<PermissionBoard> permissions() async => const PermissionBoard();
+  Future<bool> answerPermission(String id, InteractionDecision decision) async =>
+      false;
 
   /// How results reach Bruno (kept by the Bridge). Null: not supported.
   Future<VoiceNoticeMode?> noticeMode() async => null;
@@ -512,6 +519,46 @@ class VoiceModeController extends ChangeNotifier {
   VoiceRole? get currentRole =>
       roles.where((r) => r.id == currentRoleId).firstOrNull ?? activeRole;
 
+  /// Permissions, questions and plans that wait for Bruno (oldest first).
+  PermissionBoard permissions = const PermissionBoard();
+  String? permissionsNote;
+  final Set<String> _answeringPermissions = <String>{};
+  bool isAnsweringPermission(String id) => _answeringPermissions.contains(id);
+
+  Future<void> refreshPermissions() async {
+    try {
+      final fresh = await _backend.permissions();
+      if (_disposed) return;
+      permissions = fresh;
+      if (fresh.waiting.isNotEmpty) resultsSupported = true;
+      _notify();
+    } catch (_) {
+      // Keep what is on screen: not knowing is not «nothing waits».
+    }
+  }
+
+  /// Bruno's answer. The Bridge delivers it to the machine where it runs.
+  Future<bool> answerPermission(
+      PendingPermission item, InteractionDecision decision) async {
+    if (_disposed || !_answeringPermissions.add(item.id)) return false;
+    permissionsNote = null;
+    _notify();
+    var answered = false;
+    try {
+      answered = await _backend.answerPermission(item.id, decision);
+      permissions = PermissionBoard(
+          waiting: permissions.waiting.where((p) => p.id != item.id).toList(),
+          informed: permissions.informed);
+      if (!answered) permissionsNote = 'Ese pedido ya no esperaba respuesta.';
+    } catch (_) {
+      permissionsNote = 'No pude mandar la respuesta. Probá de nuevo.';
+    } finally {
+      _answeringPermissions.remove(item.id);
+      _notify();
+    }
+    return answered;
+  }
+
   /// Pending results of one role only (each role sees and opens its own).
   List<VoiceResult> resultsFor(String? roleId) => roleId == null
       ? results
@@ -620,6 +667,7 @@ class VoiceModeController extends ChangeNotifier {
       _awaiting.contains(roleId);
 
   Future<void> start() async {
+    unawaited(refreshPermissions()); // Also without microphone.
     try {
       roles = await _backend.roles();
       activeRole = roles.firstWhere((r) => r.isDefault, orElse: () => roles.first);
@@ -924,6 +972,7 @@ class VoiceModeController extends ChangeNotifier {
 
   /// Reload the pending list now (also every few seconds while open).
   Future<void> refreshResults() async {
+    unawaited(refreshPermissions());
     if (_checkingResults || _disposed) return;
     _checkingResults = true;
     _lastResultsCheck = DateTime.now();

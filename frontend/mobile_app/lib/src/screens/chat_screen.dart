@@ -638,6 +638,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (!_notificationsReady || !mounted) return;
     final target = _delegatedNavigation?.takePendingVoice();
     if (target == null) return;
+    if (target.permissionId != null) {
+      VoiceModeScreen.askedPermission.value = target.permissionId;
+      if (!_voiceModeOpen) await _openVoiceMode();
+      return;
+    }
     if (_voiceModeOpen) return; // The open voice mode says pending notices.
     // Whatever machine it came from, Equipo has it: the server stays as it is.
     await _openVoiceMode(announceNotices: true);
