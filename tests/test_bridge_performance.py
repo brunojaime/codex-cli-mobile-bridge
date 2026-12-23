@@ -31,6 +31,9 @@ from backend.app.infrastructure.persistence.in_memory_chat_repository import (
 
 
 
+REPORT: Path  # la pone report_dir
+
+
 @pytest.fixture(autouse=True)
 def report_dir(tmp_path_factory, monkeypatch):
     # Las métricas de cada corrida no se escriben en el repo.
