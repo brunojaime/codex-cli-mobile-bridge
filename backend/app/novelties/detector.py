@@ -25,12 +25,13 @@ from typing import Callable, Iterable
 from backend.app.application.services.role_connectors import BadQuery, ConnectorError, parse_at
 from backend.app.novelties.adapters import ADAPTERS, Adapter
 from backend.app.novelties.interpreter import Model, Usage, interpret
-from backend.app.novelties.model import FACTS, LOG, Item, Poll, iso, plain, uid
+from backend.app.novelties.model import FACTS, LOG, NORMAL, Item, Poll, iso, plain, uid
 
 log = logging.getLogger("novedades")
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 
 SEEN_DAYS = 120
+RETRIES = 12  # Cuántas pasadas se espera a poder leer una reunión antes de entregarla sin leer.
 MAX_WAIT = 6 * 3600
 DOWN_AFTER, DOWN_FAILS = timedelta(minutes=20), 3
 # Fallas que no se arreglan solas: se avisan enseguida.
@@ -213,20 +214,31 @@ class Detector:
                 f"SELECT uid FROM seen WHERE uid IN ({','.join('?' * len(chunk))})", chunk)}
         first = not state["based"]
         fresh = [i for u, i in ids.items() if u not in known and (i.timed or not first)]
-        rows = self._prepare(id, fresh)
+        # Una reunión que no se pudo leer (sin cupo o falló el modelo) no se entrega ni se da por vista: se reintenta.
+        tries, held, rows = json.loads(state["memo"]).get("reintentos") or {}, {}, []
+        for line in self._prepare(id, fresh):
+            key = uid(id, line.key, line.state)
+            if line.long and line.unread and int(tries.get(key) or 0) < RETRIES:
+                held[key] = int(tries.get(key) or 0) + 1
+                continue
+            if line.long and line.unread:
+                line.level, line.detail = NORMAL, "No pude leer este resumen para sacar los compromisos. Contame en qué quedaron y los anoto."
+            rows.append(self._row(id, line))
+        waiting = set(held)
         if state["told"]:
             name = getattr(self._connectors[id], "name", id)
             rows.append(self._row(id, Item(f"volvio:{state['failing_since']}", f"Volvió {name}", "ingeniera", level=LOG, topic=f"fuente:{id}")))
         opened = [{"key": uid(id, o.key, ""), "title": o.title, "role": o.role, "kind": o.kind, "due": o.due} for o in poll.open]
         # Con una lectura a medias no se sabe qué dejó de faltar: se conserva lo anterior.
-        self._send(id, rows, None if poll.partial and not opened else opened)
-        memo = {**json.loads(state["memo"]), **poll.memo, "read_at": now.isoformat()}
+        # El aviso de un acceso por vencer no cuenta como lectura completa.
+        self._send(id, rows, None if poll.partial and not [o for o in poll.open if o.key != "acceso"] else opened)
+        memo = {**json.loads(state["memo"]), **poll.memo, "read_at": now.isoformat(), "reintentos": held}
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 # Lo que sigue apareciendo se renueva, así la limpieza no lo hace pasar por nuevo.
                 self._db.executemany("INSERT INTO seen VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET at=excluded.at",
-                                     [(u, id, iso(now)) for u in ids])
+                                     [(u, id, iso(now)) for u in ids if u not in waiting])
                 self._db.execute("DELETE FROM seen WHERE source=? AND at<?", (id, iso(now - timedelta(days=SEEN_DAYS))))
                 self._db.execute("DELETE FROM drafts WHERE at<? OR uid IN (SELECT uid FROM seen)", (iso(now - timedelta(days=2)),))
                 self._db.execute(
@@ -239,7 +251,7 @@ class Detector:
                 raise
         return {"fuente": id, "nuevas": len(rows), "miradas": len(ids), "base": first}
 
-    def _prepare(self, id: str, fresh: list[Item]) -> list[dict]:
+    def _prepare(self, id: str, fresh: list[Item]) -> list[Item]:
         """Resume lo escrito por personas. Si la entrega falla, el resumen ya pagado se reutiliza."""
         if not fresh:
             return []
@@ -254,13 +266,18 @@ class Detector:
                     opened = list(self._pending())
                 except Exception:  # noqa: BLE001 - sin la lista sólo se pierde el cierre automático.
                     opened = []
-            # Lo que se debe con esa persona o en ese grupo: por el nombre, o por de dónde salió el compromiso.
-            who = _names(f"{line.person} {line.title}")
-            return [c for c in opened if who & (_names(str(c.get("person") or "")) | _names(str(c.get("origin") or "")))]
+            # Lo que se debe con esa misma persona o en ese mismo grupo o hilo. Tiene que ser la misma, no una que se llame parecido:
+            # si no, cualquiera podría dar por cumplido lo de otro. Un número sin nombre no es nadie.
+            from backend.app.novelties.memory import anonymous, person_key  # Acá, porque la memoria importa de este módulo.
+
+            if anonymous(line.person):
+                return []
+            key, origin = person_key(line.person), plain(line.origin)
+            return [c for c in opened if c.get("person") == key or (origin and plain(str(c.get("origin") or "")) == origin)]
 
         lines = interpret([i for i in fresh], lambda i: uid(id, i.key, i.state), self._drafted, self._allowed, self._spent,
                           pending, self._now().astimezone(ART).date().isoformat())
-        return [self._row(id, line) for line in lines]
+        return lines
 
     def _drafted(self, system: str, prompt: str):
         if self._model is None:

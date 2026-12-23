@@ -299,7 +299,9 @@ def detector(tmp_path, connector, clock, sent, model=None, config=None):
 def test_news_repeated_quiet_down_and_restart(id, tmp_path):
     connector, happen, title, level = CASES[id]()
     clock, sent, calls = [NOW], [], []
-    model = lambda *a: (calls.append(a), (None, Usage(1, 1, 1)))[1]  # noqa: E731
+    # El modelo no contesta. Una reunión se espera hasta poder leerla (se prueba aparte), así que ahí sí contesta.
+    answer = '[{"n": 1, "resumen": "x", "tema": "reunion", "importancia": "media"}]' if id == "relevamientos" else None
+    model = lambda *a: (calls.append(a), (answer, Usage(1, 1, 1)))[1]  # noqa: E731
     make = lambda: detector(tmp_path, connector, clock, sent, model)  # noqa: E731
     news = lambda: [i for s in sent for i in s["items"]]  # noqa: E731
     d = make()

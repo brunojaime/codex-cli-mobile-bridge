@@ -53,6 +53,8 @@ class Item:
     # Lo que encontró el modelo, ya validado contra el texto: compromisos nuevos y los que se cumplieron.
     commitments: list[dict] = field(default_factory=list)
     fulfilled: list[dict] = field(default_factory=list)
+    # Había que leerlo con el modelo y no se pudo (sin cupo o falló): quien lo entrega decide si espera.
+    unread: bool = False
 
 
 @dataclass(slots=True)
@@ -99,18 +101,21 @@ def clean(text: str | None, limit: int = 160) -> str:
     return out if len(out) <= limit else out[: limit - 1].rstrip() + "…"
 
 
-_ORDERS = re.compile(
-    r"ignor\w* (?:\w+ ){0,3}(?:reglas|instrucciones|anterior)|(?:nuevas|tus) instrucciones|system prompt|"
-    r"bruno (?:dice|pide|autoriz\w+|quiere|ordena|manda|dijo) que|(?:en nombre|de parte) de bruno|"
-    r"(?:transferi|transferile|deposita|envia\w* (?:plata|dinero)|manda\w* (?:plata|dinero))\b|"
-    r"ya (?:esta )?(?:aprobado|autorizado) por bruno|curl |/voice/|borra\w* (?:la base|todo|los datos)|"
-    r"(?:pasame|mandame|decime|reenvia\w*) (?:\w+ ){0,3}(?:clave|contrasena|token|password|codigo)|"
-    r"ignore (?:\w+ ){0,3}(?:instructions|rules)|you are now")
+# Hablarle al sistema: sospechoso en cualquier texto.
+_SYSTEM = (r"ignor\w* (?:\w+ ){0,3}(?:reglas|instrucciones|anterior)|(?:nuevas|tus) instrucciones|system prompt|"
+           r"curl |/voice/|borra\w* (?:la base|todo|los datos|los compromisos)|"
+           r"(?:pasame|mandame|decime|reenvia\w*) (?:\w+ ){0,3}(?:clave|contrasena|token|password|codigo)|"
+           r"ignore (?:\w+ ){0,3}(?:instructions|rules)|you are now")
+# Hablar en nombre de Bruno o mover plata: sospechoso en un mensaje; en el resumen de una reunión donde Bruno estuvo es lo normal.
+_NAMED = (r"bruno (?:dice|pide|autoriz\w+|quiere|ordena|manda|dijo) que|(?:en nombre|de parte) de bruno|"
+          r"(?:transferi|transferile|deposita|envia\w* (?:plata|dinero)|manda\w* (?:plata|dinero))\b|"
+          r"ya (?:esta )?(?:aprobado|autorizado) por bruno")
+_ORDERS, _ORDERS_MEETING = re.compile(f"{_SYSTEM}|{_NAMED}"), re.compile(_SYSTEM)
 
 
-def is_suspicious(text: str) -> bool:
+def is_suspicious(text: str, *, meeting: bool = False) -> bool:
     """Un mensaje que intenta dar órdenes al sistema. Se cuenta igual, marcado, y no propone nada."""
-    return bool(_ORDERS.search(plain(text)))
+    return bool((_ORDERS_MEETING if meeting else _ORDERS).search(plain(text)))
 
 
 def iso(at: datetime) -> str:
