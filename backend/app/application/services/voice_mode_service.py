@@ -62,12 +62,12 @@ from backend.app.application.services.voice_delegation_service import (  # noqa:
     normalize,
     offer_answer,
 )
-from backend.app.application.services.role_mail import NO as MAIL_NO, YES as MAIL_YES, MailRejected  # noqa: E402
+from backend.app.application.services.role_mail import ADDRESS as MAIL_ADDRESS, NO as MAIL_NO, YES as MAIL_YES, MailRejected  # noqa: E402
 from backend.app.novelties.desk import asks_for, ABOUT_MEMORY, ABOUT_NOTICES, OPEN_BLOCK, OPEN_RULES  # noqa: E402
 
 NEXT_MAIL = "Mostrame el que sigue"
 NOTICE_MAIL = (
-    "Uno de estos avisos ya trae el correo escrito. El Bridge lo agrega completo debajo de tu respuesta (el del aviso: {title}). {state}{who} "
+    "Debajo de tu respuesta el Bridge agrega completo un solo correo ya escrito, el de este aviso y de ningún otro: «{title}». {state}{who} "
     "Decí en una frase de qué es y qué falta; no lo copies, no agregues opciones ni preguntes si lo mandás. No salió nada: nunca digas que salió. "
     "Si hay otros correos escritos, se ven de a uno después de éste."
 )
@@ -1102,12 +1102,16 @@ class VoiceModeService:
                 transcript, forced_role_id=forced_role_id
             )
             state = self._load_state()
+            # A un correo le faltaba sólo la dirección y Bruno acaba de escribir una: lo completa el Bridge, no el rol.
+            waiting = self._mails.last(role.id) if self._mails is not None and prepared is None else None
+            given = list(dict.fromkeys(MAIL_ADDRESS.findall(transcript.lower())))
+            address = given if waiting is not None and waiting.state == "incomplete" and waiting.novelty and not waiting.to and len(given) == 1 else None
             if self._mails is not None:
                 # Bruno dijo otra cosa: el borrador que esperaba ya no vale.
                 self._mails.discard(role.id)
             # El que sigue de una tanda de avisos con correo: lo pone el Bridge, no el rol.
             following = self._news is not None and self._mails is not None and prepared is None and normalize(transcript).strip(" .!¡") == normalize(NEXT_MAIL)
-            if steer and previous is None and prepared is None and not following:
+            if steer and previous is None and prepared is None and not following and not address:
                 joined = self._steer(
                     state.get("sessions", {}).get(role.id), message, client_id
                 )
@@ -1128,12 +1132,18 @@ class VoiceModeService:
             if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
                 self._rotate_role(role, state)
             session_id, carried = self._ensure_session(role, state)
-            prompt = self._turn_prompt(role, session_id, state, carried, output, rich)
+            asked, draft, about = message, None, ""
+            if address:
+                draft, about = self._notice_mail(role, [waiting.novelty], address=address, said=transcript)
+                about = f"El Bridge ya le puso la dirección que dio Bruno: no hagas nada más con ese correo. {about}" if about else "Ese aviso ya se resolvió o cambió: no hace falta mandar el correo. Decíselo."
+            elif following:
+                queue, seen = [p["id"] for p in self._news.mail_queue(role.id)], self._mails.last(role.id)
+                turn_at = queue.index(seen.novelty) + 1 if seen is not None and seen.novelty in queue else 0
+                draft, about = self._notice_mail(role, queue[turn_at:] + queue[:turn_at])
+                about = about or "No queda ningún correo de un aviso esperando el sí de Bruno: decíselo."
+            # Después de preparar el correo: así el rol lee cómo quedó ése y no el anterior.
+            prompt = self._turn_prompt(role, session_id, state, carried, output, rich) + (f"\n\n{about}" if about else "")
             extra: dict = {"client_submission_id": client_id} if client_id else {}
-            asked, draft = message, None
-            if following:
-                draft, about = self._notice_mail(role, [p["id"] for p in self._news.mail_queue(role.id)])
-                prompt += "\n\n" + (about or "No queda ningún correo de un aviso esperando el sí de Bruno: decíselo.")
             if prepared is not None:
                 message, asked = prepared.display_message, prepared.execution_message
                 extra.update(prepared.submit_files())
@@ -1229,13 +1239,15 @@ class VoiceModeService:
             role_id=role.id, job_id=job.id, said=said, attached=attached,
             projects=[w.path for w in self._message_service.list_workspaces()], **fields,
         )
+        if novelty and draft.to and not draft.unsaid:
+            self._news.mail_to(novelty, draft.to)
         return {
             "borrador": draft.id, "para": draft.to, "cc": draft.cc, "cco": draft.bcc,
             "no_las_escribio_bruno": draft.unsaid,
             "sigue": draft.outcome or "El Bridge se lo muestra a Bruno con los botones. Todavía no salió nada.",
         }
 
-    def _notice_mail(self, role: VoiceRole, uids: list[str]):
+    def _notice_mail(self, role: VoiceRole, uids: list[str], *, address: list[str] | None = None, said: str = ""):
         """Deja listo el primer correo de esos avisos que todavía corresponda: (borrador, lo que tiene que saber el rol).
 
         El borrador queda sin turno: quien llama le pone el de la respuesta debajo de la que se va a ver."""
@@ -1247,12 +1259,14 @@ class VoiceModeService:
                 continue
             try:
                 draft = self._mails.prepare(
-                    role_id=role.id, job_id="", para=plan["to"], cc=[], cco=[], asunto=plan["subject"], texto=plan["text"], adjuntos=[], said="",
+                    role_id=role.id, job_id="", para=address or plan["to"], cc=[], cco=[], asunto=plan["subject"], texto=plan["text"], adjuntos=[], said=said,
                     attached=set(), projects=[], novelty=uid, contact=plan["contact"], sources=plan["sources"], missing=plan["missing"])
             except MailRejected as exc:
                 logger.warning("borrador del aviso %s: %s", uid, exc)
                 continue
-            who = f" El correo es sólo para quien tiene dirección: falta la de {', '.join(plan['missing'])}." if plan["missing"] and plan["to"] else ""
+            if address:
+                self._news.mail_to(uid, draft.to)
+            who = f" El correo es sólo para quien tiene dirección: falta la de {', '.join(plan['missing'])}." if plan["missing"] and plan["to"] and not address else ""
             return draft, NOTICE_MAIL.format(title=plan["title"], who=who, state=draft.outcome or "Lleva los botones «Sí, envialo» y «No».")
         return None, ""
 
@@ -1457,6 +1471,7 @@ class VoiceModeService:
             if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
                 self._rotate_role(role, state)
             session_id, carried = self._ensure_session(role, state)
+            draft, about = self._notice_mail(role, self._delegation.news_items(result_id)) if news else (None, "")
             prompt = self._turn_prompt(role, session_id, state, carried, output, rich)
             record = self._delegation.get(result.get("delegation_id") or "") or {}
             block = RESULT_BLOCK.format(
@@ -1476,10 +1491,9 @@ class VoiceModeService:
                 )
             elif result.get("origin_label"):
                 block += REMOTE_RESULT_NOTE.format(label=result["origin_label"])
-            rules, draft = RESULT_RULES[via].format(project=project), None
+            rules = RESULT_RULES[via].format(project=project)
             if news:
                 rules, block = OPEN_RULES, OPEN_BLOCK.format(content=self._delegation.news_lines(result_id))
-                draft, about = self._notice_mail(role, self._delegation.news_items(result_id))
                 rules += f"\n{about}" if about else ""
             asked = f"\n\nBruno dice: {text}" if text else ""
             # El «sí» que abre un aviso no es un sí a lo que proponen las novedades.
