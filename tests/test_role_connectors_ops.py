@@ -487,3 +487,15 @@ def test_drive_reads_word_and_says_when_it_cannot(tmp_path) -> None:
     assert read(word, box.getvalue())["datos"]["texto"] == "Uno & dos\nTres"
     assert read(word, b"roto")["codigo"] == "respuesta"
     assert "sólo nombre" in read("image/png", b"")["avisos"][0]
+
+
+def test_a_google_pause_does_not_stop_apple(tmp_path) -> None:
+    quota = (403, {"error": {"status": "PERMISSION_DENIED", "message": "Listing releases quota exceeded."}})
+    http = store_routes()
+    http.routes = {k: v for k, v in http.routes.items() if "/tracks/" not in k} | {"/tracks/": quota}
+    h = hub(tmp_path, stores(tmp_path, http))
+    assert h.read("tiendas", {"tienda": "google"})["codigo"] == "rate_limited"
+    tracks = len([u for _, u, *_ in http.calls if "/tracks/" in u])
+    assert h.read("tiendas", {"tienda": "apple"})["ok"]
+    assert h.read("tiendas", {"tienda": "google"})["codigo"] == "rate_limited"
+    assert len([u for _, u, *_ in http.calls if "/tracks/" in u]) == tracks  # Google sigue en espera: no se insiste
