@@ -441,7 +441,7 @@ def main() -> int:
                             },
                         }
                     )
-                time.sleep(0.05)
+                time.sleep(float(os.environ.get("FAKE_CODEX_CHUNK_SECONDS", "0.05")))
 
             _print(
                 {
