@@ -2,7 +2,8 @@
 
 El Bridge no pide clave: confía en que sólo le llega gente de esta máquina o de la red privada. Pero un navegador de esas máquinas
 también le puede pedir cosas en nombre de cualquier sitio que esté abierto. El navegador dice de qué sitio viene (``Origin``): los de
-afuera sólo llegan al contrato de Feedback, que es lo que usan las apps de dev; el resto se rechaza.
+afuera no entran. Las webs de Nienfos sólo llegan al contrato de Feedback, que es lo que usan las apps de dev y que lanza un agente.
+Otra dirección se suma en ``CORS_ORIGINS`` sin sacar el ``*``: ``["*", "https://otra.example"]``.
 Las apps instaladas, los scripts y los agentes no mandan ``Origin`` y siguen igual.
 """
 from __future__ import annotations
@@ -16,6 +17,7 @@ from starlette.responses import JSONResponse
 _FEEDBACK = re.compile(
     r"(/api/v1)?/(health|feedback-contract|feedback-workflow-presets|feedback-batches/start-session|feedback-submissions/[^/]+)"
 )
+_NIENFOS = (".nienfos.workers.dev", ".nienfos.com")
 _TAILNET = ipaddress.ip_network("100.64.0.0/10")
 
 
@@ -26,8 +28,11 @@ def _host(value: str) -> str:
         return ""
 
 
-def _private(host: str) -> bool:
+def _private(host: str, web: bool) -> bool:
     if host == "localhost" or host.endswith(".localhost"):
+        return True
+    # Nombre corto de la red privada (http://batata-default-string:8118) o de la casa (mac.local): no existen en internet.
+    if web and host and ("." not in host or host.endswith(".local")):
         return True
     try:
         address = ipaddress.ip_address(host)
@@ -46,9 +51,9 @@ class OriginGuardMiddleware:
         host = _host(origin)
         return bool(
             origin.rstrip("/").lower() in self._trusted
-            or _private(host)
+            or _private(host, origin.lower().startswith(("http://", "https://")))
             or (self._tailnet and host.endswith(f".{self._tailnet}"))
-            or _FEEDBACK.fullmatch(path)
+            or (origin.lower().startswith("https://") and host.endswith(_NIENFOS) and _FEEDBACK.fullmatch(path))
         )
 
     async def __call__(self, scope, receive, send) -> None:
