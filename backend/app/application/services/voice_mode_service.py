@@ -1877,9 +1877,9 @@ class VoiceModeService:
                 filename=filename,
                 content_type=content_type,
                 language=self._language,
-            ).strip()
-            # «Gracias.» y compañía inventados por Whisper con ruido: no van al rol.
-            check_transcript(transcript, report=report, route="turn")
+            )
+            # Lo que Whisper inventa con ruido no va al rol.
+            transcript = check_transcript(transcript, report=report, route="turn")
             typed = (text or "").strip()
             return self._submit_turn(
                 f"{typed}\n\n{transcript}" if typed else transcript,
