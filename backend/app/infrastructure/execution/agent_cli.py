@@ -9,6 +9,7 @@ import signal
 import subprocess
 from dataclasses import dataclass
 
+from backend.app.bridge_work import track
 from backend.app.domain.ai_runtime import AiRuntimePolicy
 
 
@@ -54,7 +55,8 @@ def run_process(*, argv, cwd, env, timeout_seconds):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                start_new_session=True)
     try:
-        stdout, stderr = process.communicate(timeout=timeout_seconds if timeout_seconds > 0 else None)
+        with track("fábrica o validación"):
+            stdout, stderr = process.communicate(timeout=timeout_seconds if timeout_seconds > 0 else None)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(process.pid, signal.SIGKILL)

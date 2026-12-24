@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -14,12 +15,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Literal
-from uuid import uuid4
+from uuid import NAMESPACE_OID, uuid4, uuid5
 
 from backend.app.domain.entities.codex_options import CodexRunOptions
 from backend.app.domain.engine import is_claude_model, session_matches_model
 from backend.app.domain.ai_runtime import AiRuntimePolicy
 from backend.app.domain.entities.job import JobStatus
+from backend.app.infrastructure.execution import activity as activity_log
 from backend.app.infrastructure.execution.activity import activity_item, entry as activity_entry
 from backend.app.domain.video_handoff import VIDEO_HANDOFF_HINT, with_video_handoff
 from backend.app.infrastructure.codex_tooling import sync_repo_skills
@@ -27,7 +29,18 @@ from backend.app.infrastructure.execution.base import (
     ExecutionProvider,
     ExecutionSnapshot,
 )
+from backend.app.infrastructure.execution.detached import (
+    ORPHAN_ERROR,
+    DetachedProcess,
+    LaunchError,
+    Spool,
+    pack,
+    unpack_options,
+    write_line,
+)
 
+log = logging.getLogger("ejecutor")
+SAVE_SECONDS = 60.0
 
 _MOBILE_FILE_CONTEXT = (
     "Mobile client context: The user reads this chat in a remote mobile app and cannot "
@@ -151,7 +164,20 @@ class LocalExecutionProvider(ExecutionProvider):
         default_reasoning_effort: str | None = None,
         workdir: str | None = None,
         timeout_seconds: int | None = None,
+        spool: Spool | None = None,
     ) -> None:
+        # Agents that outlive this process; None keeps every agent as a child.
+        self._spool = spool
+        # Durable jobs whose turn is not stored yet: they must not start.
+        self._unsaved: dict[str, threading.Event] = {}
+        self._durable: set[str] = set()
+        self._released: set[str] = set()
+        self._running: set[str] = set()
+        self._adopted: dict[str, DetachedProcess] = {}
+        # job_id -> last stored snapshot, shown while its journal is re-read.
+        self._replaying: dict[str, ExecutionSnapshot] = {}
+        self._replayed_steers: dict[str, list[dict]] = {}
+        self._pending_replayed_steers: dict[str, dict] = {}
         self._command = command
         self._claude_command = claude_command
         self._claude_permission_mode = claude_permission_mode
@@ -202,6 +228,7 @@ class LocalExecutionProvider(ExecutionProvider):
         serial_key: str | None = None,
         submission_token: str | None = None,
         workdir: str | None = None,
+        durable: bool = False,
     ) -> str:
         model = self.resolve_model(model)
         job_id = str(uuid4())
@@ -216,6 +243,20 @@ class LocalExecutionProvider(ExecutionProvider):
             workdir=workdir,
             serial_key=serial_key,
         )
+        if durable and self._spool is not None and self._spool.ready:
+            try:
+                self._spool.create(job_id, {**pack(execution), "submission_token": submission_token})
+                self._durable.add(job_id)
+                self._unsaved[job_id] = threading.Event()
+            except OSError as exc:
+                log.warning("trabajo %s sin ejecutor aparte: %s", job_id, exc)
+        if not self._enqueue(execution, submission_token):
+            self._start_execution(job_id)
+        return job_id
+
+    def _enqueue(self, execution: _QueuedExecution, submission_token: str | None) -> bool:
+        """Register the job; True when it waits for the previous turn of its chat."""
+        job_id, serial_key = execution.job_id, execution.serial_key
         should_queue = False
 
         with self._lock:
@@ -250,40 +291,207 @@ class LocalExecutionProvider(ExecutionProvider):
                 else "Prompt accepted by the backend."
             ),
         )
-        if not should_queue:
-            self._start_execution(job_id)
-        return job_id
+        return should_queue
+
+    # -- agents that outlive the Bridge (docs/ejecutor.md) ---------------------------
+    def supports_durable_jobs(self) -> bool:
+        return self._spool is not None and self._spool.owner
+
+    def executor_note(self) -> str:
+        if self._spool is None:
+            return "apagado"
+        return self._spool.note or ("encendido" if self._spool.ready else "apagado")
+
+    def recover(self, stored: dict[str, ExecutionSnapshot]) -> set[str]:
+        if self._spool is None or not self._spool.owner:
+            return set()
+        found: set[str] = set()
+        for job_id, request in self._spool.entries():
+            token = request.get("submission_token")
+            seed = stored.get(job_id)
+            if not request or (seed is None and not token):
+                # Finished and stored, or never stored: nobody is waiting for it.
+                self._discard(job_id)
+                continue
+            try:
+                execution = _QueuedExecution(
+                    **{
+                        **{k: request.get(k) for k in _QueuedExecution.__slots__},
+                        "codex_options": unpack_options(request.get("codex_options"), CodexRunOptions),
+                    }
+                )
+                self._durable.add(job_id)
+                launched = self._spool.launched(job_id)
+                if seed is None:
+                    if launched:   # Cannot happen by design: it only starts once stored.
+                        self._discard(job_id)
+                        continue
+                    self._unsaved[job_id] = threading.Event()
+                waits = self._enqueue(execution, token)
+                if launched:
+                    self._replaying[job_id] = seed
+                    self._adopted[job_id] = self._spool.attach(job_id)
+                    waits = False
+                found.add(job_id)
+                if not waits:
+                    self._start_execution(job_id)
+            except Exception:
+                log.exception("no pude retomar %s", job_id)
+                self._durable.discard(job_id)
+                self._states.pop(job_id, None)
+                found.discard(job_id)
+                self._discard(job_id)
+        return found
+
+    def _discard(self, job_id: str) -> None:
+        self._durable.discard(job_id)
+        try:
+            if self._spool.launched(job_id):
+                process = self._spool.attach(job_id)
+                if process.poll() is None:
+                    process.stop(why="descartado")
+                process.exited.wait(5)
+        except OSError:
+            pass
+        self._spool.forget(job_id)
+
+    def job_saved(self, job_id: str) -> None:
+        waiter = self._unsaved.pop(job_id, None)
+        if waiter is not None:
+            waiter.set()
+
+    def release_job(self, job_id: str) -> None:
+        with self._lock:
+            state = self._states.get(job_id)
+            if job_id not in self._durable or (state is not None and not state.status.is_terminal):
+                return
+            self._released.add(job_id)
+            if job_id in self._running:
+                return
+        self._forget(job_id)
+
+    def _forget(self, job_id: str) -> None:
+        with self._lock:
+            self._durable.discard(job_id)
+            self._released.discard(job_id)
+            self._replayed_steers.pop(job_id, None)
+        self._spool.forget(job_id)
+
+    def survives_restart(self, job_id: str) -> bool:
+        with self._lock:
+            if job_id not in self._durable or job_id in self._unsaved:
+                return False
+            process = self._processes.get(job_id)
+        # Without a process it is queued or about to start: its request is on disk.
+        return process is None or isinstance(process, DetachedProcess)
+
+    def auxiliary_job_count(self) -> int:
+        with self._lock:
+            return sum(
+                1 for job_id in self._processes
+                if job_id not in self._durable and not self._states[job_id].status.is_terminal
+            )
+
+    def adopted_process(self, job_id: str) -> DetachedProcess | None:
+        with self._lock:
+            return self._adopted.pop(job_id, None)
+
+    def spawn(
+        self, job_id: str, argv: list[str], *, cwd: str | None, stdin: bool = True
+    ) -> subprocess.Popen[str] | DetachedProcess | None:
+        """Start the agent, apart from the Bridge when possible; None if it was cancelled."""
+        process: subprocess.Popen[str] | DetachedProcess | None = None
+        if job_id in self._durable:
+            try:
+                process = self._spool.launch(job_id, argv, cwd=cwd, stdin=stdin, timeout=self._timeout_seconds)
+            except LaunchError as exc:
+                log.warning("trabajo %s sin ejecutor aparte: %s", job_id, exc)
+                self._forget(job_id)
+        with self._lock:
+            if not self._is_cancelled(job_id):
+                self._processes[job_id] = process or subprocess.Popen(
+                    argv,
+                    cwd=cwd,
+                    stdin=subprocess.PIPE if stdin else None,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+                return self._processes[job_id]
+        if process is not None:
+            process.stop(why="cancel")
+        return None
+
+    def replay_done(self, job_id: str) -> None:
+        """The journal was re-read up to where it was: from here on, everything is live."""
+        with self._lock:
+            if self._replaying.pop(job_id, None) is None:
+                return
+            current = self._states.get(job_id)
+        if current is not None:
+            self._set_state(job_id, status=current.status)
+
+    def live_snapshot(self, job_id: str) -> ExecutionSnapshot:
+        with self._lock:
+            return self._snapshot_from_state(job_id, self._states.get(job_id))
+
+    def mark_cancelled(self, job_id: str) -> None:
+        self._set_state(
+            job_id,
+            status=JobStatus.CANCELLED,
+            error="Cancelled by user.",
+            phase="Cancelled",
+            latest_activity="Execution was cancelled by the user.",
+        )
+
+    def record_steer(self, job_id: str, steer_id: str, meta: dict) -> None:
+        """An instruction delivered by a previous Bridge, back in its place."""
+        with self._lock:
+            self._replayed_steers.setdefault(job_id, []).append({**meta, "at": activity_log.record_time.at})
+        self._record_steer_activity(job_id, steer_id, str(meta.get("display") or meta["text"]))
+
+    def replayed_steers(self, job_id: str) -> list[dict]:
+        with self._lock:
+            return list(self._replayed_steers.get(job_id, ()))
+
+    def _record_steer_activity(self, job_id: str, steer_id: str, text: str) -> None:
+        self._record_activity(
+            job_id,
+            activity_entry(f"steer-{steer_id}", "steer", text.strip(), "", "completed"),
+        )
 
     def get_status(self, job_id: str) -> JobStatus:
-        state = self._get_state(job_id)
+        state = self._shown_state(job_id)
         return state.status if state else JobStatus.FAILED
 
     def get_result(self, job_id: str) -> str | None:
-        state = self._get_state(job_id)
+        state = self._shown_state(job_id)
         return state.response if state else None
 
     def get_error(self, job_id: str) -> str | None:
-        state = self._get_state(job_id)
+        state = self._shown_state(job_id)
         return state.error if state else "Unknown job id."
 
     def has_job(self, job_id: str) -> bool:
         return self._get_state(job_id) is not None
 
     def get_provider_session_id(self, job_id: str) -> str | None:
-        state = self._get_state(job_id)
+        state = self._shown_state(job_id)
         return state.provider_session_id if state else None
 
     def get_phase(self, job_id: str) -> str | None:
-        state = self._get_state(job_id)
+        state = self._shown_state(job_id)
         return state.phase if state else None
 
     def get_latest_activity(self, job_id: str) -> str | None:
-        state = self._get_state(job_id)
+        state = self._shown_state(job_id)
         return state.latest_activity if state else None
 
     def get_snapshot(self, job_id: str) -> ExecutionSnapshot:
         with self._lock:
-            return self._snapshot_from_state(job_id, self._states.get(job_id))
+            return self._snapshot_from_state(job_id, self._shown_state(job_id))
 
     def watch_job(
         self,
@@ -292,7 +500,7 @@ class LocalExecutionProvider(ExecutionProvider):
     ) -> Callable[[], None] | None:
         with self._lock:
             self._subscribers.setdefault(job_id, []).append(on_change)
-            snapshot = self._snapshot_from_state(job_id, self._states.get(job_id))
+            snapshot = self._snapshot_from_state(job_id, self._shown_state(job_id))
 
         if snapshot is not None:
             on_change(snapshot)
@@ -352,7 +560,12 @@ class LocalExecutionProvider(ExecutionProvider):
         return True
 
     def steer_job(
-        self, job_id: str, message: str, *, display_text: str | None = None
+        self,
+        job_id: str,
+        message: str,
+        *,
+        display_text: str | None = None,
+        message_id: str | None = None,
     ) -> bool:
         """Add a user instruction to the running turn without stopping it.
 
@@ -367,6 +580,10 @@ class LocalExecutionProvider(ExecutionProvider):
             process = self._processes.get(job_id)
             target = self._steer_targets.get(job_id)
             claude_steerer = self._claude_steerers.get(job_id)
+        # The same message always gets the same id: a retry after a restart is
+        # recognized instead of being delivered twice.
+        steer_id = str(uuid5(NAMESPACE_OID, message_id) if message_id else uuid4())
+        display = (display_text or text).strip()
         if (
             current is None
             or current.status.is_terminal
@@ -376,25 +593,18 @@ class LocalExecutionProvider(ExecutionProvider):
             return False
         if claude_steerer is not None:
             try:
-                accepted = bool(claude_steerer(text))
+                accepted = bool(claude_steerer(text, steer_id, display, message_id))
             except (OSError, ValueError):
                 accepted = False
         elif target is not None:
-            accepted = self._steer_app_server_turn(job_id, process, target, text)
+            accepted = self._steer_app_server_turn(
+                job_id, process, target, text, steer_id=steer_id, display=display, message_id=message_id
+            )
         else:
             return False
         if not accepted:
             return False
-        self._record_activity(
-            job_id,
-            activity_entry(
-                f"steer-{uuid4().hex[:12]}",
-                "steer",
-                (display_text or text).strip(),
-                "",
-                "completed",
-            ),
-        )
+        self._record_steer_activity(job_id, steer_id, display)
         return True
 
     def _steer_app_server_turn(
@@ -404,10 +614,15 @@ class LocalExecutionProvider(ExecutionProvider):
         target: tuple[str, str],
         text: str,
         *,
+        steer_id: str | None = None,
+        display: str | None = None,
+        message_id: str | None = None,
         timeout_seconds: float = 10.0,
     ) -> bool:
         thread_id, turn_id = target
-        request_id = f"steer-{uuid4().hex[:12]}"
+        request_id = f"steer-{steer_id or uuid4()}"
+        if isinstance(process, DetachedProcess) and request_id in process.inputs:
+            return True  # A previous Bridge already delivered it.
         waiter: list = [threading.Event(), None]
         with self._lock:
             self._pending_steer_requests[request_id] = waiter
@@ -423,6 +638,7 @@ class LocalExecutionProvider(ExecutionProvider):
                         "input": [{"type": "text", "text": text}],
                     },
                 },
+                meta={"kind": "steer", "text": text, "display": display or text, "message_id": message_id},
             )
         except (OSError, ValueError, _AppServerRequestError):
             with self._lock:
@@ -441,8 +657,11 @@ class LocalExecutionProvider(ExecutionProvider):
             return False
         with self._lock:
             waiter = self._pending_steer_requests.get(request_id)
+            replayed = self._pending_replayed_steers.pop(request_id, None)
+        if replayed is not None and payload.get("error") is None:
+            self.record_steer(replayed["job_id"], request_id.removeprefix("steer-"), replayed["meta"])
         if waiter is None:
-            return False
+            return replayed is not None
         error = payload.get("error")
         if error is not None:
             message = error.get("message") if isinstance(error, dict) else None
@@ -495,13 +714,9 @@ class LocalExecutionProvider(ExecutionProvider):
         if current is None or current.status.is_terminal:
             return False
 
-        self._set_state(
-            job_id,
-            status=JobStatus.CANCELLED,
-            error="Cancelled by user.",
-            phase="Cancelled",
-            latest_activity="Execution was cancelled by the user.",
-        )
+        if isinstance(process, DetachedProcess):
+            process.stop(why="cancel")  # On disk first: it holds even if the Bridge dies now.
+        self.mark_cancelled(job_id)
 
         if process is not None:
             self._terminate_process_tree(process)
@@ -534,8 +749,10 @@ class LocalExecutionProvider(ExecutionProvider):
             if provider_session_id_override is not None
             else execution.provider_session_id
         )
+        with self._lock:
+            self._running.add(job_id)
         worker = threading.Thread(
-            target=self._run_job,
+            target=self._run_saved_job,
             args=(
                 job_id,
                 execution.message,
@@ -549,6 +766,32 @@ class LocalExecutionProvider(ExecutionProvider):
             daemon=True,
         )
         worker.start()
+
+    def _run_saved_job(self, job_id: str, *args) -> None:
+        try:
+            waiter = self._unsaved.get(job_id)
+            if waiter is not None and not waiter.wait(SAVE_SECONDS):
+                self._unsaved.pop(job_id, None)
+                self._set_state(
+                    job_id,
+                    status=JobStatus.FAILED,
+                    error="El pedido no quedó guardado en el chat y no se ejecutó.",
+                    phase="Failed",
+                )
+                with self._lock:
+                    self._released.add(job_id)
+                return
+            self._run_job(job_id, *args)
+        finally:
+            with self._lock:
+                self._running.discard(job_id)
+                self._replaying.pop(job_id, None)
+                unused = self._adopted.pop(job_id, None)
+                forget = job_id in self._released
+            if unused is not None:  # Cancelled before anyone read it.
+                unused.stop(why="cancel")
+            if forget:
+                self._forget(job_id)
 
     def _run_job(
         self,
@@ -623,35 +866,43 @@ class LocalExecutionProvider(ExecutionProvider):
         output_path: str | None = None
         resolved_workdir = workdir or self._workdir
         try:
-            if resolved_workdir:
-                sync_repo_skills(
-                    Path.home(),
-                    repo_root=Path(resolved_workdir).resolve(),
+            process = self.adopted_process(job_id)
+            stdin_prompt: str | None = None
+            command_parts: list[str] = []
+            adopted_request = self._spool.request(job_id) if process is not None else {}
+            if process is not None:
+                output_path = adopted_request.get("output_path")
+            else:
+                if resolved_workdir:
+                    sync_repo_skills(
+                        Path.home(),
+                        repo_root=Path(resolved_workdir).resolve(),
+                    )
+                command_parts, output_path, stdin_prompt = self._build_command(
+                    _message_with_skill_mentions(message, codex_options),
+                    image_paths=image_paths,
+                    provider_session_id=provider_session_id,
+                    model=model,
+                    codex_options=codex_options,
                 )
-            command_parts, output_path, stdin_prompt = self._build_command(
-                _message_with_skill_mentions(message, codex_options),
-                image_paths=image_paths,
-                provider_session_id=provider_session_id,
-                model=model,
-                codex_options=codex_options,
-            )
+                if job_id in self._durable:
+                    self._spool.update(job_id, output_path=output_path, stdin_prompt=stdin_prompt)
 
             if self._is_cancelled(job_id):
                 return
 
             try:
-                process = subprocess.Popen(
-                    command_parts,
-                    cwd=resolved_workdir,
-                    stdin=subprocess.PIPE if stdin_prompt is not None else None,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                    start_new_session=True,
-                )
-                with self._lock:
-                    self._processes[job_id] = process
+                if process is None:
+                    process = self.spawn(
+                        job_id, command_parts, cwd=resolved_workdir, stdin=stdin_prompt is not None
+                    )
+                    if process is None:
+                        return
+                else:
+                    with self._lock:
+                        self._processes[job_id] = process
+                    if "request" not in process.inputs:
+                        stdin_prompt = adopted_request.get("stdin_prompt")
             except FileNotFoundError as exc:
                 if self._is_cancelled(job_id):
                     return
@@ -675,6 +926,7 @@ class LocalExecutionProvider(ExecutionProvider):
                 )
                 return
 
+            self._read_replay(job_id, process)
             stdout_lines: list[str] = []
             stderr_lines: list[str] = []
             stdout_thread = threading.Thread(
@@ -691,14 +943,18 @@ class LocalExecutionProvider(ExecutionProvider):
             stderr_thread.start()
             if stdin_prompt is not None and process.stdin is not None:
                 try:
-                    process.stdin.write(stdin_prompt)
+                    write_line(process, stdin_prompt, id="request")
                     process.stdin.close()
                 except OSError:
                     if self._is_cancelled(job_id):
                         return
 
             try:
-                if self._timeout_seconds is None or self._timeout_seconds <= 0:
+                if isinstance(process, DetachedProcess):
+                    return_code = process.wait()
+                    if process.timed_out:
+                        raise subprocess.TimeoutExpired("codex", self._timeout_seconds or 0)
+                elif self._timeout_seconds is None or self._timeout_seconds <= 0:
                     return_code = process.wait()
                 else:
                     return_code = process.wait(timeout=self._timeout_seconds)
@@ -799,25 +1055,26 @@ class LocalExecutionProvider(ExecutionProvider):
             turn_completed = True
 
         try:
-            if resolved_workdir:
-                sync_repo_skills(
-                    Path.home(),
-                    repo_root=Path(resolved_workdir).resolve(),
+            # Reconnected: the exchange below is repeated against the journal, and
+            # what was already sent (same id) is not sent again.
+            process = self.adopted_process(job_id)
+            if process is not None:
+                with self._lock:
+                    self._processes[job_id] = process
+            else:
+                if resolved_workdir:
+                    sync_repo_skills(
+                        Path.home(),
+                        repo_root=Path(resolved_workdir).resolve(),
+                    )
+                process = self.spawn(
+                    job_id,
+                    self._build_app_server_command(codex_options=codex_options),
+                    cwd=resolved_workdir,
                 )
-
-            command_parts = self._build_app_server_command(codex_options=codex_options)
-            process = subprocess.Popen(
-                command_parts,
-                cwd=resolved_workdir,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                start_new_session=True,
-            )
-            with self._lock:
-                self._processes[job_id] = process
+                if process is None:
+                    return
+            self._read_replay(job_id, process)
 
             stderr_thread = threading.Thread(
                 target=self._consume_stream,
@@ -989,7 +1246,11 @@ class LocalExecutionProvider(ExecutionProvider):
                 non_final_agent_message_item_ids=non_final_agent_message_item_ids,
             )
 
-            if self._timeout_seconds is None or self._timeout_seconds <= 0:
+            if (
+                self._timeout_seconds is None
+                or self._timeout_seconds <= 0
+                or isinstance(process, DetachedProcess)  # It carries its own deadline.
+            ):
                 self._stream_app_server_notifications(
                     process,
                     job_id=job_id,
@@ -1094,12 +1355,32 @@ class LocalExecutionProvider(ExecutionProvider):
                 self._terminate_process_tree(process)
             self._cleanup_paths(cleanup_paths)
 
+    def _read_replay(self, job_id: str, process: subprocess.Popen[str] | DetachedProcess) -> None:
+        """What a previous Bridge sent to this Codex, at its exact place in the conversation."""
+        if not isinstance(process, DetachedProcess):
+            return
+
+        def on_input(item: dict, delivered: bool) -> None:
+            meta = item.get("meta") or {}
+            if item.get("op") == "stop" and item.get("why") == "cancel":
+                self.mark_cancelled(job_id)
+            elif delivered and meta.get("kind") == "steer":
+                # It counts once Codex acknowledges it.
+                with self._lock:
+                    self._pending_replayed_steers[item["id"]] = {"job_id": job_id, "meta": meta}
+
+        process.on_input = on_input
+        process.on_live = lambda: self.replay_done(job_id)
+
     def _terminate_process_tree(
         self,
-        process: subprocess.Popen[str],
+        process: subprocess.Popen[str] | DetachedProcess,
         *,
         kill: bool = False,
     ) -> None:
+        if isinstance(process, DetachedProcess):
+            process.stop(kill=kill)
+            return
         if process.poll() is not None:
             return
         signal_to_send = signal.SIGKILL if kill else signal.SIGTERM
@@ -1368,12 +1649,15 @@ class LocalExecutionProvider(ExecutionProvider):
         self,
         process: subprocess.Popen[str],
         payload: dict[str, object],
+        *,
+        meta: dict | None = None,
     ) -> None:
         if process.stdin is None:
             raise _AppServerRequestError("Codex app-server stdin is not available.")
+        request_id = str(payload.get("id") or payload.get("method"))
         with self._stdin_lock:
-            process.stdin.write(json.dumps(payload) + "\n")
-            process.stdin.flush()
+            if not write_line(process, json.dumps(payload) + "\n", id=request_id, meta=meta):
+                raise _AppServerRequestError("Codex app-server is not running.")
 
     def _await_thread_response(
         self,
@@ -1527,6 +1811,11 @@ class LocalExecutionProvider(ExecutionProvider):
                 raise _AppServerRequestError(str(error["value"]))
             line = result["line"] or ""
 
+        if not line and isinstance(process, DetachedProcess):
+            if process.timed_out:
+                raise subprocess.TimeoutExpired("codex app-server", self._timeout_seconds or 0)
+            if process.why == "huerfano":
+                raise _AppServerRequestError(ORPHAN_ERROR)
         if not line:
             if process.poll() is not None:
                 raise _AppServerRequestError(
@@ -1611,7 +1900,7 @@ class LocalExecutionProvider(ExecutionProvider):
             item_id = params.get("itemId")
             if isinstance(item_id, str):
                 if item_id in non_final_agent_message_item_ids:
-                    snapshot = self.get_snapshot(job_id)
+                    snapshot = self.live_snapshot(job_id)
                     previous = next((item for item in snapshot.activities if item["id"] == item_id), None)
                     text = (previous["title"] if previous else "") + delta
                     self._record_activity(job_id, activity_entry(item_id, "commentary", text, "", "running"))
@@ -2107,6 +2396,8 @@ class LocalExecutionProvider(ExecutionProvider):
         should_start_successor = False
         provider_session_id_to_pass: str | None = None
         with self._lock:
+            if status.is_terminal:
+                self._replaying.pop(job_id, None)
             current = self._states.get(job_id)
             if (
                 current is not None
@@ -2149,6 +2440,16 @@ class LocalExecutionProvider(ExecutionProvider):
                     and job_id not in self._serial_predecessors
                 )
                 provider_session_id_to_pass = self._states[job_id].provider_session_id
+                successor = self._serial_successors.get(job_id) if should_start_successor else None
+                if successor in self._durable and provider_session_id_to_pass:
+                    # Before anyone stores this result: if the Bridge stops here,
+                    # the next turn still continues the same conversation.
+                    try:
+                        self._spool.update(successor, provider_session_id=provider_session_id_to_pass)
+                    except (OSError, ValueError) as exc:
+                        log.warning("no pude anotar la sesión de %s: %s", successor, exc)
+            if job_id in self._replaying:
+                return
 
         for listener in listeners:
             try:
@@ -2166,6 +2467,11 @@ class LocalExecutionProvider(ExecutionProvider):
         with self._lock:
             return self._states.get(job_id)
 
+    def _shown_state(self, job_id: str) -> _ExecutionState | ExecutionSnapshot | None:
+        """What the chat sees: the stored progress until the journal catches up with it."""
+        with self._lock:
+            return self._replaying.get(job_id) or self._states.get(job_id)
+
     def _is_cancelled(self, job_id: str) -> bool:
         state = self._get_state(job_id)
         return state is not None and state.status == JobStatus.CANCELLED
@@ -2173,7 +2479,7 @@ class LocalExecutionProvider(ExecutionProvider):
     def _snapshot_from_state(
         self,
         job_id: str,
-        state: _ExecutionState | None,
+        state: _ExecutionState | ExecutionSnapshot | None,
     ) -> ExecutionSnapshot:
         if state is None:
             return ExecutionSnapshot(job_id=job_id, status=JobStatus.FAILED)

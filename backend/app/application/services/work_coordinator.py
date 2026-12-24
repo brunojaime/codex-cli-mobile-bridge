@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from backend.app.bridge_work import track
 from backend.app.domain.entities.agent_configuration import (
     AgentConfiguration,
     AgentId,
@@ -761,7 +762,8 @@ class WorkCoordinator:
                 text=True, errors="replace", start_new_session=True,
             )
             try:
-                stdout, stderr = process.communicate(timeout=timeout)
+                with track("trabajo de una etapa DEV"):
+                    stdout, stderr = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
