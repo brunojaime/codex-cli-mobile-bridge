@@ -18,40 +18,47 @@ class BridgePushClient {
   static const _storage = FlutterSecureStorage();
   static const _key = 'codex_bridge_push_bindings_v1';
   Map<String, dynamic> _bindings = {};
-  bool _initialized = false;
+  Future<void>? _loading;
+  bool _listening = false;
   bool _firebaseReady = false;
 
   Future<void> initialize({BackgroundMessageHandler? backgroundHandler}) async {
-    if (_initialized) return;
-    _initialized = true;
+    await (_loading ??= _load());
+    // A tapped notice may load the bindings before the app starts listening.
+    if (backgroundHandler == null || !_firebaseReady || _listening) return;
+    _listening = true;
+    try {
+      FirebaseMessaging.onBackgroundMessage(backgroundHandler);
+      FirebaseMessaging.onMessage
+          .listen((message) => unawaited(receive(message.data)));
+      FirebaseMessaging.onMessageOpenedApp
+          .listen((message) => unawaited(receive(message.data, open: true)));
+      final initial = await FirebaseMessaging.instance.getInitialMessage();
+      if (initial != null) unawaited(receive(initial.data, open: true));
+      FirebaseMessaging.instance.onTokenRefresh.listen((token) {
+        for (final server in _bindings.keys.toList()) {
+          if (enabledFor(server)) {
+            unawaited(_register(server, token).catchError((_) {}));
+          }
+        }
+      });
+      for (final server in _bindings.keys.toList()) {
+        if (enabledFor(server)) unawaited(refresh(server).catchError((_) {}));
+      }
+    } catch (_) {
+      // Missing Google services must not block the chat.
+    }
+  }
+
+  Future<void> _load() async {
     try {
       _bindings = jsonDecode(await _storage.read(key: _key) ?? '{}')
           as Map<String, dynamic>;
       await Firebase.initializeApp();
       _firebaseReady = true;
-      if (backgroundHandler != null) {
-        FirebaseMessaging.onBackgroundMessage(backgroundHandler);
-        FirebaseMessaging.onMessage
-            .listen((message) => unawaited(receive(message.data)));
-        FirebaseMessaging.onMessageOpenedApp
-            .listen((message) => unawaited(receive(message.data, open: true)));
-        final initial = await FirebaseMessaging.instance.getInitialMessage();
-        if (initial != null) unawaited(receive(initial.data, open: true));
-        FirebaseMessaging.instance.onTokenRefresh.listen((token) {
-          for (final server in _bindings.keys.toList()) {
-            if (enabledFor(server)) {
-              unawaited(_register(server, token).catchError((_) {}));
-            }
-          }
-        });
-        for (final server in _bindings.keys.toList()) {
-          if (enabledFor(server)) unawaited(refresh(server).catchError((_) {}));
-        }
-      }
     } catch (_) {
       // Missing Google services or secure storage must not block the chat.
     }
-    _initialized = true;
   }
 
   bool enabledFor(String server) =>

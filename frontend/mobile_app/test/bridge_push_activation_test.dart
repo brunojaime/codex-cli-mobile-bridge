@@ -3,10 +3,14 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:firebase_core_platform_interface/test.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:codex_mobile_frontend/src/services/bridge_push_client.dart';
+
+@pragma('vm:entry-point')
+Future<void> _background(RemoteMessage message) async {}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -75,6 +79,64 @@ void main() {
       'POST /notifications/devices',
       'POST /notifications/devices/me/test',
     ]);
+  });
+
+  test('un aviso tocado con la app cerrada no la deja sin escuchar los siguientes',
+      () async {
+    final previousHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = previousHttpOverrides);
+    setupFirebaseCoreMocks();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final address = 'http://127.0.0.1:${server.port}';
+    server.listen((request) async {
+      await utf8.decoder.bind(request).join();
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode(request.uri.path.contains('/events/')
+          ? {
+              'session_id': 's', 'job_id': 'j', 'workspace_path': '/p',
+              'title': 'Terminó', 'body': 'Listo',
+            }
+          : {'ok': true}));
+      await request.response.close();
+    });
+    FlutterSecureStorage.setMockInitialValues({
+      'codex_bridge_push_bindings_v1': jsonEncode({
+        address: {
+          'installation': 'i', 'credential': 'c', 'bridge_id': 'b', 'enabled': true,
+        }
+      })
+    });
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = MethodChannel('plugins.flutter.io/firebase_messaging');
+    messenger.setMockMethodCallHandler(channel, (call) async =>
+        call.method == 'Messaging#getToken'
+            ? {'token': 'synthetic-test-token'}
+            : call.method == 'Messaging#getInitialMessage'
+                ? null
+                : <String, dynamic>{});
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final shown = <String>[], opened = <String>[];
+    final client = BridgePushClient(
+        display: (n) async => shown.add(n.title), openPayload: opened.add);
+
+    // The notice that launched the app is handled before it starts listening.
+    await client.receive({'eventId': 'a' * 32, 'bridgeId': 'b'}, open: true);
+    expect(opened, hasLength(1));
+    await client.initialize(backgroundHandler: _background);
+
+    await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall('Messaging#onMessage', {
+          'data': {'eventId': 'b' * 32, 'bridgeId': 'b'}
+        })),
+        (_) {});
+    for (var i = 0; i < 100 && shown.isEmpty; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(shown, ['Terminó']);
   });
 
   test(
