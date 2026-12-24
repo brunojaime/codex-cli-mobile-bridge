@@ -137,6 +137,19 @@ def test_restart_in_the_middle(bridge, moment):
     bridge.until(lambda: not left_over(bridge), what="limpieza")
 
 
+def test_the_bridge_died_before_ringing(bridge):
+    """El mensaje quedó escrito pero nadie le avisó al agente: el Bridge que vuelve lo hace, sin esperar al cierre."""
+    bridge.start()
+    job = waiting(bridge, 12)
+    bridge.stop()
+    data = {"type": "user", "uuid": "sin-timbre", "message": {"role": "user", "content": [{"type": "text", "text": "no me oyó"}]}}
+    with (bridge.folder / "datos/agentes" / job["job_id"] / "entrada").open("a") as entrada:
+        entrada.write(json.dumps({"id": "sin-timbre", "op": "write", "data": json.dumps(data) + "\n", "meta": {"kind": "steer", "text": "no me oyó", "display": "no me oyó"}}) + "\n")
+    bridge.start()
+    bridge.until(lambda: "extra: no me oyó" in (bridge.job(job["job_id"])["response"] or ""), 5, "la respuesta")
+    assert "FONDO TERMINADO" not in heard(bridge)
+
+
 def test_answered_while_the_bridge_was_down(bridge):
     bridge.start()
     job = waiting(bridge, 3)
