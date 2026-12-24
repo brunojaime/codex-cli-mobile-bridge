@@ -412,11 +412,15 @@ def _agent_cli(settings: Settings) -> AgentCli:
     return AgentCli(_ai_policy(settings), settings.codex_command, settings.claude_command, settings.claude_permission_mode)
 
 
+def agents_folder(settings: Settings) -> Path:
+    return Path(settings.agent_executor_dir or Path(settings.chat_store_path).parent / "agentes").expanduser().resolve()
+
+
 def _build_spool(settings: Settings) -> Spool | None:
     """Las carpetas de los agentes que corren aparte; también con la opción apagada si quedó alguno."""
     if settings.effective_backend_mode == "lambda" or settings.chat_store_backend != "sqlite":
         return None
-    root = Path(settings.agent_executor_dir or Path(settings.chat_store_path).parent / "agentes").expanduser().resolve()
+    root = agents_folder(settings)
     if not settings.agent_executor and not root.exists():
         return None
     return Spool(root, launching=settings.agent_executor, orphan_seconds=settings.agent_executor_orphan_minutes * 60)
