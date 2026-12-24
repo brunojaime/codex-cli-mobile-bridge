@@ -601,6 +601,13 @@ class LocalExecutionProvider(ExecutionProvider):
             pending = self._interactions.get(job_id, {})
             return pending.pop(request_id, None) is not None
 
+    def deny_interactions(self, job_id: str) -> None:
+        """What a stopped answer was asking for no longer needs a reply from the user."""
+        with self._lock:
+            pending = list(self._interactions.get(job_id, ()))
+        for request_id in pending:
+            self.respond_interaction(job_id, request_id, {"action": "deny", "message": "El usuario detuvo este pedido."})
+
     def clear_interactions(self, job_id: str) -> None:
         with self._lock:
             self._interactions.pop(job_id, None)

@@ -5,6 +5,7 @@ un mensaje agregado), PERMISSION (pide permiso y espera), BG=<s> (deja una tarea
 contestar), AMBIENTE (una tarea del propio Claude, que no termina nunca), HUERFANA (el chat se retoma con una tarea vieja: Claude la cierra con un resultado vacío antes de empezar), CALL=<archivo> (pide lo que dice ahí, {url, body}, desde un comando). Al final responde y espera que le cierren la entrada.
 Como el Claude real (medido con la 2.1.355): con la entrada cerrada sigue hasta que terminan sus tareas de fondo, y al
 terminar una abre un turno para contarlo. Un mensaje agregado con DEMORA=<s> tarda eso en contestarse y se puede interrumpir;
+con SUBAGENTE lo de fondo es un subagente y una interrupción también lo corta (medido con el real);
 con TOMA=<s> tarda eso en tomarlo, y con PIDE pide permiso antes de contestar.
 """
 
@@ -46,9 +47,12 @@ def echo(payload):
     emit({"type": "user", "isReplay": True, "uuid": payload.get("uuid"), "message": payload["message"]})
 
 
+kind = "local_agent" if "SUBAGENTE" in text else "local_bash"
+
+
 def tasks(*ids):
     emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
-        {"task_id": i, "task_type": "local_bash", **({"ambient": True} if i == "propia" else {})} for i in ids]})
+        {"task_id": i, "task_type": kind, **({"ambient": True} if i == "propia" else {})} for i in ids]})
 
 
 background = None
@@ -109,9 +113,16 @@ while not closed or ends is not None:
         time.sleep(float((re.search(r"TOMA=([\d.]+)", said) or [0, 0])[1]))
         images = sum(block["type"] == "image" for block in extra["message"]["content"])
         echo(extra)
+        if "detuvo este pedido" in said:
+            said = "Detenido"
         if "PIDE" in said:
             emit({"type": "control_request", "request_id": "req-2", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm x"}, "description": "Borrar"}})
-            got = lines.get()
+            got, others = lines.get(), []
+            while got and got["type"] != "control_response":
+                others.append(got)
+                got = lines.get()
+            for other in others:
+                lines.put(other)
             said = "permiso " + got["response"]["response"]["behavior"] if got else "sin respuesta"
         until = time.monotonic() + float((re.search(r"DEMORA=([\d.]+)", said) or [0, 0])[1])
         stopped, later = False, []
@@ -119,6 +130,14 @@ while not closed or ends is not None:
             try:
                 got = lines.get(timeout=0.05)
                 stopped = (got or {}).get("request", {}).get("subtype") == "interrupt"
+                if stopped and kind == "local_agent":
+                    ends = None
+                    log.write("FONDO CORTADO\n")
+                    tasks()
+                if (got or {}).get("type") == "user" and "detuvo este pedido" in got["message"]["content"][0]["text"]:
+                    echo(got)
+                    said = "Detenido"
+                    break
                 if not stopped:
                     later.append(got)
             except queue.Empty:
