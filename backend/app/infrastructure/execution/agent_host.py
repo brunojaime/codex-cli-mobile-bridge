@@ -42,6 +42,7 @@ class Host:
         self.partial = {"o": bytearray(), "e": bytearray()}
         self.last = b""                          # Último renglón del agente: dice si el turno terminó.
         self.last_at = time.monotonic()
+        self.waiting = False                     # Contestó, pero le quedan tareas de fondo: no está terminado.
         self.away_since: float | None = None
         self.why: str | None = None
         self.kill_at: float | None = None
@@ -130,7 +131,21 @@ class Host:
         for line in lines:
             self.note(kind, line)
         if kind == "o":
-            self.last, self.last_at = lines[-1], time.monotonic()
+            self.last_at = time.monotonic()
+            for line in lines:
+                if b'"background_tasks_changed"' not in line or not self.take_tasks(line):
+                    self.last = line
+        return True
+
+    def take_tasks(self, line: bytes) -> bool:
+        """El aviso de qué tareas de fondo siguen vivas; no cambia si el turno terminó."""
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(event, dict) or event.get("subtype") != "background_tasks_changed":
+            return False
+        self.waiting = bool(event.get("tasks"))
         return True
 
     # -- entrada ----------------------------------------------------------------------
@@ -209,7 +224,7 @@ class Host:
             os.close(fd)
 
     def turn_over(self) -> bool:
-        if len(self.last) > 4_000_000:
+        if self.waiting or len(self.last) > 4_000_000:
             return False
         try:
             event = json.loads(self.last)
