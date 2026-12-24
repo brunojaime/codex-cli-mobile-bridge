@@ -767,7 +767,7 @@ def test_something_bigger_than_a_whole_day_starts_with_the_day_free_and_leaves_r
     d.hunt.deliver(delivery(d.search(), canned()))
     item = d.item(d.hunt._rows("SELECT id FROM ideas")[0]["id"])
     d.governor._budget = replace(d.governor._budget, auto_today=4.3, released=0, auto_left=3.6)
-    assert d.governor.estimate(item) == 5 and d.governor._fits(item, 3.6) and not d.governor._fits(item, 3.0)
+    assert d.governor.estimate(item) == 5 and d.governor._fits(item, 3.1) and not d.governor._fits(item, 2.0)
     d.finish(d.hunt._rows("SELECT id FROM runs")[0]["id"])
     d.governor._budget = replace(d.governor._budget, auto_today=4.3, released=0, auto_left=3.6)
     assert d.governor.spare()[1] == pytest.approx(3.6 - 2.15)
