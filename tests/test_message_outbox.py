@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
@@ -241,7 +241,12 @@ def test_http_accepts_before_transcription_and_legacy_endpoint_is_independent(
         return None
 
     app = FastAPI()
-    app.include_router(build_message_outbox_router(lambda: container, validate))
+
+    async def check_caller(_container, session_id):
+        if session_id == "chat-de-un-rol":
+            raise HTTPException(403)
+
+    app.include_router(build_message_outbox_router(lambda: container, validate, check_caller))
     with TestClient(app) as client:
         identifier = "mobile-submission-123"
         response = client.post(
@@ -270,6 +275,9 @@ def test_http_accepts_before_transcription_and_legacy_endpoint_is_independent(
             ).status_code
             == 422
         )
+        assert client.post(
+            "/message-outbox/mobile-submission-agent", data={"payload_json": json.dumps(payload(message="Dale, mandalo") | {"session_id": "chat-de-un-rol"})},
+        ).status_code == 403  # Un agente que quiere hablarle a un rol como si fuera Bruno.
         assert client.get("/message-outbox/missing").status_code == 404
         transcriber.release.set()
         receipt = wait_for(queue, identifier)
