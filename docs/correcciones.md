@@ -63,6 +63,9 @@ un freno más, no el único. Un mensaje de Bruno en ese chat no lo lleva. Sólo 
 - **Repetida:** misma app y mismas palabras (6 de cada 10). También se compara con lo que ya está corriendo. Si vuelve después de corregida, cuenta como otro intento.
 - **Una app, un trabajo:** espera si hay cualquier ejecución que nombra esa app, y ninguna mejora de la cola sale sobre una app que se está corrigiendo.
 
+- **Si algo se corta en el medio:** la pregunta o el aviso grave que no llegó a salir sale en la pasada siguiente, una sola vez, y una falla que quedó a medio
+  encolar no traba a las demás.
+
 ## Cuándo está corregida
 
 Cuando el chat la cierra con qué cambió, antes y después con los mismos pasos, qué pruebas corrió y dónde verlo (una dirección que abre, o un informe que existe). Sin eso no cuenta:

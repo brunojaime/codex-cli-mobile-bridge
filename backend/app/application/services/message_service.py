@@ -9,6 +9,7 @@ import json
 import mimetypes
 from pathlib import Path, PurePosixPath
 import re
+import sqlite3
 import shutil
 import tempfile
 import threading
@@ -2074,7 +2075,13 @@ class MessageService:
         )
 
     def cancel_job(self, job_id: str) -> Job:
-        job = self.get_job(job_id)
+        try:
+            job = self.get_job(job_id)
+        except (sqlite3.OperationalError, OSError):
+            # Sin disco no se puede leer ni anotar, pero frenar sí: queda anotado cuando vuelve a haber lugar.
+            if not self._execution_provider.cancel_job(job_id):
+                raise
+            raise RuntimeError("Lo frené, pero ahora no lo puedo anotar: la base no responde o no queda lugar en el disco.") from None
         if job is None:
             raise ValueError(f"Job {job_id} was not found.")
 
