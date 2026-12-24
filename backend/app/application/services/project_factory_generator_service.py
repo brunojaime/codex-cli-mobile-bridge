@@ -3598,6 +3598,12 @@ def _validation_script(frontend_strategy: str = "flutter") -> str:
     return r'''#!/usr/bin/env bash
 set -euo pipefail
 
+# Carpeta propia de esta corrida: con nombres fijos en /tmp, dos trabajos a la vez se leían los archivos del otro.
+# Sin trap a propósito: en el bash de macOS (3.2) uno al salir convierte un error de variable faltante en éxito.
+PROJECT_FACTORY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/project-factory.XXXXXX")"
+export PROJECT_FACTORY_TMP
+find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name 'project-factory.*' -mtime +1 -exec rm -rf {} + 2>/dev/null || true
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
 MOBILE_DIR="$ROOT_DIR/apps/mobile"
@@ -3739,8 +3745,8 @@ PY
 
 cd "$ROOT_DIR"
 if [[ "$FRONTEND_STRATEGY" == "flutter" ]]; then
-  if grep -RIn "withOpacity(" "$MOBILE_DIR/lib" >/tmp/project-factory-deprecated-flutter-api.txt 2>/dev/null; then
-    cat /tmp/project-factory-deprecated-flutter-api.txt >&2
+  if grep -RIn "withOpacity(" "$MOBILE_DIR/lib" >"$PROJECT_FACTORY_TMP/deprecated-flutter-api.txt" 2>/dev/null; then
+    cat "$PROJECT_FACTORY_TMP/deprecated-flutter-api.txt" >&2
     echo "Flutter source uses deprecated Color.withOpacity; replace it with withValues(alpha: ...)" >&2
     exit 1
   fi
@@ -3868,6 +3874,12 @@ echo "published: https://github.com/$REPO"
 def _register_installable_app_script(slug: str, name: str) -> str:
     return f'''#!/usr/bin/env bash
 set -euo pipefail
+
+# Carpeta propia de esta corrida: con nombres fijos en /tmp, dos trabajos a la vez se leían los archivos del otro.
+# Sin trap a propósito: en el bash de macOS (3.2) uno al salir convierte un error de variable faltante en éxito.
+PROJECT_FACTORY_TMP="$(mktemp -d "${{TMPDIR:-/tmp}}/project-factory.XXXXXX")"
+export PROJECT_FACTORY_TMP
+find "${{TMPDIR:-/tmp}}" -maxdepth 1 -type d -name 'project-factory.*' -mtime +1 -exec rm -rf {{}} + 2>/dev/null || true
 
 ROOT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -4077,7 +4089,7 @@ curl -fsS \\
   -X POST "$BRIDGE_URL/installable-apps" \\
   -H "Authorization: Bearer $BRIDGE_REGISTRATION_TOKEN" \\
   -H 'Content-Type: application/json' \\
-  -d "$payload" >/tmp/project-factory-register-installable-app.json
+  -d "$payload" >"$PROJECT_FACTORY_TMP/register-installable-app.json"
 
 bridge_detail_headers=()
 if [[ "$BRIDGE_PUBLIC_URL" != "$BRIDGE_URL" ]]; then
@@ -4104,7 +4116,7 @@ PY
 fi
 
 curl -fsS "${{bridge_detail_headers[@]}}" "$BRIDGE_URL/installable-apps/$SOURCE_APP" \\
-  >/tmp/project-factory-installable-app-detail.json
+  >"$PROJECT_FACTORY_TMP/installable-app-detail.json"
 
 python3 - <<'PY'
 from __future__ import annotations
@@ -4114,8 +4126,8 @@ import os
 import re
 from pathlib import Path
 
-registered = json.loads(Path("/tmp/project-factory-register-installable-app.json").read_text())
-detail = json.loads(Path("/tmp/project-factory-installable-app-detail.json").read_text())
+registered = json.loads(Path(os.environ["PROJECT_FACTORY_TMP"], "register-installable-app.json").read_text())
+detail = json.loads(Path(os.environ["PROJECT_FACTORY_TMP"], "installable-app-detail.json").read_text())
 print(f"registered installable app: {{registered['sourceApp']}} -> {{registered['displayName']}}")
 print(f"install status: {{detail.get('installStatusHint')}}")
 print(f"apk url: {{detail.get('apkUrl')}}")
@@ -4147,9 +4159,10 @@ apk_url="$(python3 - <<'PY'
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
-detail = json.loads(Path("/tmp/project-factory-installable-app-detail.json").read_text())
+detail = json.loads(Path(os.environ["PROJECT_FACTORY_TMP"], "installable-app-detail.json").read_text())
 print(detail.get("apkUrl") or "")
 PY
 )"
@@ -4310,27 +4323,27 @@ github_repo_accessible() {
   [[ "$repo" == */* ]] || return 2
   command -v gh >/dev/null 2>&1 || return 3
   command -v git >/dev/null 2>&1 || return 4
-  gh repo view "$repo" >/tmp/project-factory-gh-repo-view.out 2>/tmp/project-factory-gh-repo-view.err || return 5
-  git ls-remote "https://github.com/$repo.git" HEAD >/tmp/project-factory-git-ls-remote.out 2>/tmp/project-factory-git-ls-remote.err || return 6
+  GITHUB_REPO_ACCESS_ERROR="$(gh repo view "$repo" 2>&1 >/dev/null)" || return 5
+  GITHUB_REPO_ACCESS_ERROR="$(git ls-remote "https://github.com/$repo.git" HEAD 2>&1 >/dev/null)" || return 6
 }
 
 github_require_repo_access() {
   local repo="$1"
-  if github_repo_accessible "$repo"; then
-    return 0
-  fi
-  local status=$?
+  # El código se guarda acá: después de un `if` sin `else` siempre vale 0 y el fallo pasaba de largo.
+  local status=0
+  github_repo_accessible "$repo" || status=$?
+  [[ "$status" -ne 0 ]] || return 0
   case "$status" in
     2) printf 'GitHub repo reference must be OWNER/REPO: %s\n' "$repo" >&2 ;;
     3) printf 'gh is required to inspect private GitHub repository access.\n' >&2 ;;
     4) printf 'git is required to verify private GitHub repository HEAD.\n' >&2 ;;
     5)
       printf 'Authenticated GitHub repo view failed for %s. Do not trust unauthenticated 404/missing results.\n' "$repo" >&2
-      [[ -s /tmp/project-factory-gh-repo-view.err ]] && cat /tmp/project-factory-gh-repo-view.err >&2
+      [[ -z "$GITHUB_REPO_ACCESS_ERROR" ]] || printf '%s\n' "$GITHUB_REPO_ACCESS_ERROR" >&2
       ;;
     6)
       printf 'git ls-remote HEAD failed for https://github.com/%s.git. Repository may be private, missing, or inaccessible with current credentials.\n' "$repo" >&2
-      [[ -s /tmp/project-factory-git-ls-remote.err ]] && cat /tmp/project-factory-git-ls-remote.err >&2
+      [[ -z "$GITHUB_REPO_ACCESS_ERROR" ]] || printf '%s\n' "$GITHUB_REPO_ACCESS_ERROR" >&2
       ;;
     *) printf 'GitHub repository access check failed for %s.\n' "$repo" >&2 ;;
   esac
@@ -4342,6 +4355,12 @@ github_require_repo_access() {
 def _final_readiness_audit_script() -> str:
     return r'''#!/usr/bin/env bash
 set -euo pipefail
+
+# Carpeta propia de esta corrida: con nombres fijos en /tmp, dos trabajos a la vez se leían los archivos del otro.
+# Sin trap a propósito: en el bash de macOS (3.2) uno al salir convierte un error de variable faltante en éxito.
+PROJECT_FACTORY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/project-factory.XXXXXX")"
+export PROJECT_FACTORY_TMP
+find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name 'project-factory.*' -mtime +1 -exec rm -rf {} + 2>/dev/null || true
 
 fail() {
   printf 'final readiness audit failed: %s\n' "$*" >&2
@@ -4369,9 +4388,9 @@ done < <(find architecture -type f \( -name '*.md' -o -name '*.mmd' -o -name '*.
 
 (( ${#files[@]} > 0 )) || fail "no readiness audit files found"
 
-if grep -InE 'TODO|TBD|FIXME' "${files[@]}" >/tmp/project-factory-readiness-todos.txt; then
+if grep -InE 'TODO|TBD|FIXME' "${files[@]}" >"$PROJECT_FACTORY_TMP/readiness-todos.txt"; then
   if ! grep -InE 'TODO\(justified\)|TODO: justified|justified TODO' "${files[@]}" >/dev/null; then
-    cat /tmp/project-factory-readiness-todos.txt >&2
+    cat "$PROJECT_FACTORY_TMP/readiness-todos.txt" >&2
     fail "unjustified TODO/TBD/FIXME markers remain"
   fi
 fi
@@ -4405,14 +4424,14 @@ forbidden_patterns=(
 )
 
 for pattern in "${forbidden_patterns[@]}"; do
-  if grep -Ini "$pattern" "${files[@]}" >/tmp/project-factory-readiness-match.txt; then
-    cat /tmp/project-factory-readiness-match.txt >&2
+  if grep -Ini "$pattern" "${files[@]}" >"$PROJECT_FACTORY_TMP/readiness-match.txt"; then
+    cat "$PROJECT_FACTORY_TMP/readiness-match.txt" >&2
     fail "stale or forbidden readiness text found: $pattern"
   fi
 done
 
-if grep -InE '\b[0-9a-f]{7,39}\b' "${files[@]}" >/tmp/project-factory-ambiguous-commits.txt; then
-  cat /tmp/project-factory-ambiguous-commits.txt >&2
+if grep -InE '\b[0-9a-f]{7,39}\b' "${files[@]}" >"$PROJECT_FACTORY_TMP/ambiguous-commits.txt"; then
+  cat "$PROJECT_FACTORY_TMP/ambiguous-commits.txt" >&2
   fail "ambiguous short commit hashes found; use full 40-character fields"
 fi
 
@@ -4426,6 +4445,12 @@ printf 'final readiness audit passed\n'
 def _apply_cloudflare_preview_script(slug: str) -> str:
     return f'''#!/usr/bin/env bash
 set -euo pipefail
+
+# Carpeta propia de esta corrida: con nombres fijos en /tmp, dos trabajos a la vez se leían los archivos del otro.
+# Sin trap a propósito: en el bash de macOS (3.2) uno al salir convierte un error de variable faltante en éxito.
+PROJECT_FACTORY_TMP="$(mktemp -d "${{TMPDIR:-/tmp}}/project-factory.XXXXXX")"
+export PROJECT_FACTORY_TMP
+find "${{TMPDIR:-/tmp}}" -maxdepth 1 -type d -name 'project-factory.*' -mtime +1 -exec rm -rf {{}} + 2>/dev/null || true
 
 fail() {{
   printf 'cloudflare preview apply blocked: %s\\n' "$*" >&2
@@ -4459,14 +4484,15 @@ scripts/validate_cloudflare_cost_posture.sh
 scripts/apply_preview_d1_migrations.sh
 
 plan_json="$(BRIDGE_URL="$BRIDGE_URL" SOURCE_APP="$SOURCE_APP" PROJECT_PATH="$PROJECT_PATH" scripts/deploy_web_preview.sh --plan)"
-printf '%s\\n' "$plan_json" > /tmp/project-factory-cloudflare-preview-plan.json
+printf '%s\\n' "$plan_json" > "$PROJECT_FACTORY_TMP/cloudflare-preview-plan.json"
 EXPECTED_PLAN_HASH="${{EXPECTED_PLAN_HASH:-$(python3 - <<'PY'
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
-payload = json.loads(Path("/tmp/project-factory-cloudflare-preview-plan.json").read_text())
+payload = json.loads(Path(os.environ["PROJECT_FACTORY_TMP"], "cloudflare-preview-plan.json").read_text())
 print(payload.get("planHash") or payload.get("plan_hash") or payload.get("hash") or "")
 PY
 )}}"
@@ -4477,15 +4503,16 @@ EXPECTED_PLAN_HASH="$EXPECTED_PLAN_HASH" \\
 BRIDGE_URL="$BRIDGE_URL" \\
 SOURCE_APP="$SOURCE_APP" \\
 PROJECT_PATH="$PROJECT_PATH" \\
-scripts/deploy_web_preview.sh --apply > /tmp/project-factory-cloudflare-preview-apply.json
+scripts/deploy_web_preview.sh --apply > "$PROJECT_FACTORY_TMP/cloudflare-preview-apply.json"
 
 python3 - <<'PY'
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
-payload = json.loads(Path("/tmp/project-factory-cloudflare-preview-apply.json").read_text())
+payload = json.loads(Path(os.environ["PROJECT_FACTORY_TMP"], "cloudflare-preview-apply.json").read_text())
 status = str(payload.get("status") or payload.get("state") or "").lower()
 if status and status not in {{"ready", "active", "applied", "deployed", "ok"}}:
     raise SystemExit(f"Cloudflare preview apply returned non-ready status: {{status}}")
@@ -4822,6 +4849,12 @@ def _publish_android_preview_release_script(slug: str) -> str:
     return f'''#!/usr/bin/env bash
 set -euo pipefail
 
+# Carpeta propia de esta corrida: con nombres fijos en /tmp, dos trabajos a la vez se leían los archivos del otro.
+# Sin trap a propósito: en el bash de macOS (3.2) uno al salir convierte un error de variable faltante en éxito.
+PROJECT_FACTORY_TMP="$(mktemp -d "${{TMPDIR:-/tmp}}/project-factory.XXXXXX")"
+export PROJECT_FACTORY_TMP
+find "${{TMPDIR:-/tmp}}" -maxdepth 1 -type d -name 'project-factory.*' -mtime +1 -exec rm -rf {{}} + 2>/dev/null || true
+
 ROOT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")/.." && pwd)"
 cd "$ROOT_DIR"
 # shellcheck disable=SC1091
@@ -4834,7 +4867,7 @@ fail_blocked() {{
 }}
 
 reject_deprecated_flutter_apis() {{
-  local report="/tmp/project-factory-deprecated-flutter-api.txt"
+  local report="$PROJECT_FACTORY_TMP/deprecated-flutter-api.txt"
   if grep -RIn "withOpacity(" apps/mobile/lib >"$report" 2>/dev/null; then
     cat "$report" >&2
     fail_blocked "Flutter source uses deprecated Color.withOpacity; replace it with withValues(alpha: ...) before publishing"
@@ -5385,6 +5418,12 @@ def _initial_preview_release_validation_script(
     return f'''#!/usr/bin/env bash
 set -euo pipefail
 
+# Carpeta propia de esta corrida: con nombres fijos en /tmp, dos trabajos a la vez se leían los archivos del otro.
+# Sin trap a propósito: en el bash de macOS (3.2) uno al salir convierte un error de variable faltante en éxito.
+PROJECT_FACTORY_TMP="$(mktemp -d "${{TMPDIR:-/tmp}}/project-factory.XXXXXX")"
+export PROJECT_FACTORY_TMP
+find "${{TMPDIR:-/tmp}}" -maxdepth 1 -type d -name 'project-factory.*' -mtime +1 -exec rm -rf {{}} + 2>/dev/null || true
+
 fail() {{
   printf 'initial preview release validation failed: %s\\n' "$*" >&2
   if [[ -n "${{CHECK_REPORT:-}}" && -f "${{CHECK_REPORT:-}}" ]]; then
@@ -5393,7 +5432,7 @@ fail() {{
   exit 1
 }}
 
-CHECK_REPORT="${{CHECK_REPORT:-/tmp/project-factory-initial-preview-checks.tsv}}"
+CHECK_REPORT="${{CHECK_REPORT:-$PROJECT_FACTORY_TMP/initial-preview-checks.tsv}}"
 CHECK_REPORT_JSON="${{CHECK_REPORT_JSON:-release/initial-preview-validation-report.json}}"
 : > "$CHECK_REPORT"
 if [[ -z "${{CHECK_TIMESTAMP:-}}" ]]; then
@@ -5631,13 +5670,13 @@ run_apksigner_verify() {{
     printf 'apksigner is required\\n' >&2
     return 2
   }}
-  "$apksigner_bin" verify --verbose --print-certs "$apk" | tee /tmp/project-factory-apksigner.txt
-  grep -q "Verified using" /tmp/project-factory-apksigner.txt
-  if grep -Eqi 'CN=Android Debug|Android Debug' /tmp/project-factory-apksigner.txt; then
+  "$apksigner_bin" verify --verbose --print-certs "$apk" | tee "$PROJECT_FACTORY_TMP/apksigner.txt"
+  grep -q "Verified using" "$PROJECT_FACTORY_TMP/apksigner.txt"
+  if grep -Eqi 'CN=Android Debug|Android Debug' "$PROJECT_FACTORY_TMP/apksigner.txt"; then
     printf 'Preview APK must not be signed with Android debug certificate.\\n' >&2
     return 2
   fi
-  signer_sha256="$(awk -F': ' '/certificate SHA-256 digest/ {{ print $NF; exit }}' /tmp/project-factory-apksigner.txt | tr -d '[:space:]')"
+  signer_sha256="$(awk -F': ' '/certificate SHA-256 digest/ {{ print $NF; exit }}' "$PROJECT_FACTORY_TMP/apksigner.txt" | tr -d '[:space:]')"
   [[ "$signer_sha256" =~ ^[A-Fa-f0-9]{{64}}$ ]] || {{
     printf 'Could not parse signer certificate SHA256 from apksigner output.\\n' >&2
     return 2
@@ -5761,8 +5800,8 @@ fi
 
 if [[ "$FRONTEND_STRATEGY" == "flutter" ]]; then
   [[ -f "$ROOT_DIR/apps/mobile/lib/src/screens.dart" ]] || fail "Flutter screens.dart missing"
-  ! grep -RIn "withOpacity(" "$ROOT_DIR/apps/mobile/lib" >/tmp/project-factory-deprecated-flutter-api.txt 2>/dev/null || {{
-    cat /tmp/project-factory-deprecated-flutter-api.txt >&2
+  ! grep -RIn "withOpacity(" "$ROOT_DIR/apps/mobile/lib" >"$PROJECT_FACTORY_TMP/deprecated-flutter-api.txt" 2>/dev/null || {{
+    cat "$PROJECT_FACTORY_TMP/deprecated-flutter-api.txt" >&2
     fail "Flutter source uses deprecated Color.withOpacity; replace it with withValues(alpha: ...)"
   }}
   ! grep -q "label: 'Workbench'" "$ROOT_DIR/apps/mobile/lib/src/screens.dart" || fail "generated product app must not expose a Workbench navigation tab"
@@ -5904,11 +5943,12 @@ run_bridge_registration_validation() {{
     printf 'Bridge registration lookup failed\\n' >&2
     return 2
   }}
-  printf '%s\\n' "$detail" > /tmp/project-factory-installable-app-detail.json
+  printf '%s\\n' "$detail" > "$PROJECT_FACTORY_TMP/installable-app-detail.json"
   python3 - "$SOURCE_APP" "$expected_tag" "$ROOT_DIR/release/preview-runtime.json" "$ROOT_DIR/deploy/web-preview/web-preview-manifest.yaml" <<'PY'
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -5918,7 +5958,7 @@ except ModuleNotFoundError as exc:
     raise SystemExit("PyYAML is required to validate web-preview-manifest.yaml") from exc
 
 source_app, expected_tag, runtime_path, manifest_path = sys.argv[1:5]
-detail = json.loads(Path("/tmp/project-factory-installable-app-detail.json").read_text())
+detail = json.loads(Path(os.environ["PROJECT_FACTORY_TMP"], "installable-app-detail.json").read_text())
 runtime = json.loads(Path(runtime_path).read_text(encoding="utf-8"))
 manifest = yaml.safe_load(Path(manifest_path).read_text(encoding="utf-8"))
 if detail.get("sourceApp") != source_app:
@@ -5981,7 +6021,7 @@ import os
 import re
 from pathlib import Path
 
-detail = json.loads(Path("/tmp/project-factory-installable-app-detail.json").read_text())
+detail = json.loads(Path(os.environ["PROJECT_FACTORY_TMP"], "installable-app-detail.json").read_text())
 detail_sha = str(detail.get("sha256") or "")
 if not re.fullmatch(r"[a-fA-F0-9]{{64}}", detail_sha):
     raise SystemExit("Bridge registration sha256 must be present and 64 hex characters")
@@ -5996,16 +6036,18 @@ PY
     local apk_url
     apk_url="$(python3 - <<'PY'
 import json
+import os
 from pathlib import Path
 
-detail = json.loads(Path("/tmp/project-factory-installable-app-detail.json").read_text())
+detail = json.loads(Path(os.environ["PROJECT_FACTORY_TMP"], "installable-app-detail.json").read_text())
 print(detail["apkUrl"])
 PY
 )"
     printf 'verifying preview APK bytes with EXPECTED_SHA256 via download: %s\\n' "$apk_url"
-    curl -fsSL "$apk_url" -o /tmp/project-factory-preview.apk
+    curl -fsSL "$apk_url" -o "$PROJECT_FACTORY_TMP/preview.apk"
     local actual_sha
-    actual_sha="$(sha256sum /tmp/project-factory-preview.apk | awk '{{ print $1 }}')"
+    actual_sha="$(sha256sum "$PROJECT_FACTORY_TMP/preview.apk" | awk '{{ print $1 }}')"
+    rm -f "$PROJECT_FACTORY_TMP/preview.apk"
     # tr y no ${{x,,}}: el bash de macOS es 3.2.
     [[ "$actual_sha" == "$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')" ]] || {{
       printf 'Preview APK checksum does not match EXPECTED_SHA256\\n' >&2
@@ -6058,7 +6100,7 @@ from pathlib import Path
     api_url,
     bridge_url,
 ) = sys.argv[1:10]
-detail = json.loads(Path("/tmp/project-factory-installable-app-detail.json").read_text())
+detail = json.loads(Path(os.environ["PROJECT_FACTORY_TMP"], "installable-app-detail.json").read_text())
 apk_url = str(detail.get("apkUrl") or "")
 apk_sha = str(detail.get("sha256") or os.environ.get("EXPECTED_SHA256") or "")
 preview_url = str(detail.get("previewUrl") or f"https://preview.nienfos.com/{{source_app}}")
@@ -6142,6 +6184,12 @@ def _release_profile_validation_script() -> str:
     return r'''#!/usr/bin/env bash
 set -euo pipefail
 
+# Carpeta propia de esta corrida: con nombres fijos en /tmp, dos trabajos a la vez se leían los archivos del otro.
+# Sin trap a propósito: en el bash de macOS (3.2) uno al salir convierte un error de variable faltante en éxito.
+PROJECT_FACTORY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/project-factory.XXXXXX")"
+export PROJECT_FACTORY_TMP
+find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name 'project-factory.*' -mtime +1 -exec rm -rf {} + 2>/dev/null || true
+
 fail() {
   printf 'release profile validation failed: %s\n' "$*" >&2
   exit 1
@@ -6199,12 +6247,12 @@ fi
 
 if [[ "$TAG" == android-preview-v* || "$TAG" == android-v* ]]; then
   if grep -RInE "defaultValue:\s*'mock'|runtimeProfile\s*=\s*'mock'|LOCAL_DATA_MODE\s*=\s*true|const bool.fromEnvironment\('LOCAL_DATA_MODE',\s*defaultValue:\s*true\)" \
-      "$ROOT_DIR/apps/mobile/lib" "$ROOT_DIR/backend/app" >/tmp/project-factory-release-profile-grep.txt 2>/dev/null; then
-    cat /tmp/project-factory-release-profile-grep.txt >&2
+      "$ROOT_DIR/apps/mobile/lib" "$ROOT_DIR/backend/app" >"$PROJECT_FACTORY_TMP/release-profile-grep.txt" 2>/dev/null; then
+    cat "$PROJECT_FACTORY_TMP/release-profile-grep.txt" >&2
     fail "productive source defaults to mock/local runtime"
   fi
-  if grep -RIn "withOpacity(" "$ROOT_DIR/apps/mobile/lib" >/tmp/project-factory-deprecated-flutter-api.txt 2>/dev/null; then
-    cat /tmp/project-factory-deprecated-flutter-api.txt >&2
+  if grep -RIn "withOpacity(" "$ROOT_DIR/apps/mobile/lib" >"$PROJECT_FACTORY_TMP/deprecated-flutter-api.txt" 2>/dev/null; then
+    cat "$PROJECT_FACTORY_TMP/deprecated-flutter-api.txt" >&2
     fail "Flutter source uses deprecated Color.withOpacity; replace it with withValues(alpha: ...)"
   fi
 fi
@@ -6399,19 +6447,19 @@ jobs:
             echo "apksigner is required in ANDROID_HOME/build-tools." >&2
             exit 2
           fi
-          "$apksigner" verify --verbose --print-certs "$apk" | tee /tmp/apksigner.txt
-          grep -q "Verified using" /tmp/apksigner.txt
-          if grep -Eqi 'CN=Android Debug|Android Debug' /tmp/apksigner.txt; then
+          "$apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apksigner.txt"
+          grep -q "Verified using" "$RUNNER_TEMP/apksigner.txt"
+          if grep -Eqi 'CN=Android Debug|Android Debug' "$RUNNER_TEMP/apksigner.txt"; then
             echo "Preview APK must not be signed with Android debug certificate." >&2
             exit 2
           fi
-          signer_sha256="$(awk -F': ' '/certificate SHA-256 digest/ {{ print $NF; exit }}' /tmp/apksigner.txt | tr -d '[:space:]')"
+          signer_sha256="$(awk -F': ' '/certificate SHA-256 digest/ {{ print $NF; exit }}' "$RUNNER_TEMP/apksigner.txt" | tr -d '[:space:]')"
           if [[ ! "$signer_sha256" =~ ^[A-Fa-f0-9]{{64}}$ ]]; then
             echo "Could not parse signer certificate SHA256 from apksigner output." >&2
             exit 2
           fi
           echo "ANDROID_PREVIEW_SIGNER_CERT_SHA256=$signer_sha256"
-          sha256sum "$apk" | tee /tmp/{slug}-apk.sha256
+          sha256sum "$apk" | tee "$RUNNER_TEMP/{slug}-apk.sha256"
 
       - name: Publish GitHub preview release
         uses: softprops/action-gh-release@v2
