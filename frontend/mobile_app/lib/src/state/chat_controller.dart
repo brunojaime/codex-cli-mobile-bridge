@@ -1633,8 +1633,8 @@ class ChatController extends ChangeNotifier {
           final failures = (_pollFailures[entry.key] ?? 0) + 1;
           _pollFailures[entry.key] = failures;
           final errorText = '$error';
-          if (errorText.contains('404') ||
-              errorText.contains('Job not found')) {
+          // Only the Bridge's own answer: a network error names the job address.
+          if (errorText.contains('Job not found')) {
             completedJobs.add(entry.key);
             continue;
           }
