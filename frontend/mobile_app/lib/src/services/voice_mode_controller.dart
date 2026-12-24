@@ -239,6 +239,9 @@ abstract class VoiceBackend {
   Future<VoiceNotice?> nextNotice();
   Future<void> ackNotice(String noticeId);
 
+  /// How far Bruno heard a reply that asked for it ([VoiceJobState.trackHeard]).
+  Future<void> reportHeard(String jobId, int letters, {bool done = false}) async {}
+
   /// Pending results (unseen first). Empty on Bridges without executions.
   Future<List<VoiceResult>> results() async => const <VoiceResult>[];
 
@@ -275,7 +278,12 @@ class VoiceJobState {
     this.spokenText,
     this.options = const <String>[],
     this.bubble,
+    this.trackHeard = false,
   });
+
+  /// The summary of the whole team: the Bridge needs to know how much of it was
+  /// heard, so what was cut stays pending.
+  final bool trackHeard;
 
   /// Live activity for the bubble (null on older Bridges).
   final VoiceBubble? bubble;
@@ -512,6 +520,9 @@ class VoiceModeController extends ChangeNotifier {
   /// Pending results of executions (unseen first): the «Pendientes» list.
   List<VoiceResult> results = const <VoiceResult>[];
 
+  /// What the summary already told lately (out of the count, still available).
+  List<VoiceResult> toldResults = const <VoiceResult>[];
+
   /// The role the screen is on: the one Bruno picked, else who spoke last.
   String? get currentRoleId => selectedRoleId ?? activeRole?.id;
 
@@ -576,6 +587,9 @@ class VoiceModeController extends ChangeNotifier {
   List<VoiceResult> resultsFor(String? roleId) => roleId == null
       ? results
       : results.where((r) => r.roleId == roleId).toList();
+
+  List<VoiceResult> toldFor(String? roleId) =>
+      toldResults.where((r) => roleId == null || r.roleId == roleId).toList();
 
   /// Pending results per role, every known role listed (zero included).
   Map<String, int> get pendingByRole {
@@ -960,12 +974,33 @@ class VoiceModeController extends ChangeNotifier {
         }
       }
       _queue.clear();
+      // The rest is on screen now: it counts as told.
+      for (final jobId in _heard.keys.toList()) {
+        _reportHeard(jobId, letters: _allHeard, done: true);
+      }
       if (_speaking) {
         _interrupted = true;
         await _speaker.stop();
       }
     }
     _notify();
+  }
+
+  /// Letters of each summary already said aloud (only replies that ask for it).
+  final Map<String, int> _heard = <String, int>{};
+  static const int _allHeard = 100000;
+
+  static int _lettersOf(String text) =>
+      RegExp(r'[\p{L}\p{N}]', unicode: true).allMatches(text).length;
+
+  void _reportHeard(String jobId, {required int letters, bool done = false}) {
+    if (done) {
+      _heard.remove(jobId);
+    } else {
+      _heard[jobId] = letters;
+    }
+    unawaited(
+        _backend.reportHeard(jobId, letters, done: done).catchError((_) {}));
   }
 
   /// Automático, semiautomático o manual (kept by the Bridge).
@@ -992,6 +1027,7 @@ class VoiceModeController extends ChangeNotifier {
     try {
       final fresh = await _backend.results();
       results = fresh.where((r) => !r.seen).toList();
+      toldResults = fresh.where((r) => r.seen && r.toldAt != null).toList();
       if (fresh.isNotEmpty) resultsSupported = true;
       _notify();
     } catch (_) {
@@ -1009,7 +1045,7 @@ class VoiceModeController extends ChangeNotifier {
     final from = selectedRoleId;
     final line = VoiceLine(
         speaker: 'Vos',
-        text: asked.isEmpty ? 'Ver lo de ${result.projectName}' : asked);
+        text: asked.isEmpty ? 'Ver: ${result.heading}' : asked);
     _addLine(line, result.roleId);
     phase = VoicePhase.sending;
     statusText = 'Mandando…';
@@ -2169,6 +2205,9 @@ class VoiceModeController extends ChangeNotifier {
       _clearOptions(role.id);
       line.options = List<String>.unmodifiable(state.options.take(4));
     }
+    if (state.trackHeard && state.status == 'completed' && !reading) {
+      _heard[jobId] = 0;
+    }
     if (state.spokenText != null && state.status == 'completed') {
       _streamSentences(pending, role, state.spokenText!, flush: true);
       if (pending.streamedSentences == 0) {
@@ -2231,6 +2270,14 @@ class VoiceModeController extends ChangeNotifier {
       if (noticeId != null) {
         // Heard (or skipped with a tap): the next notice comes after it.
         unawaited(_backend.ackNotice(noticeId).catchError((_) {}));
+      }
+      final jobId = next.jobId;
+      final heard = _heard[jobId];
+      if (jobId != null && heard != null) {
+        // A sentence cut in the middle was not heard.
+        _reportHeard(jobId,
+            letters: heard + (_interrupted ? 0 : _lettersOf(next.text)),
+            done: _interrupted || !_queue.any((u) => u.jobId == jobId));
       }
       if (_interrupted) {
         _queue.clear();

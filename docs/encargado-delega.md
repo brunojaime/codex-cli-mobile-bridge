@@ -65,22 +65,18 @@ las reglas en el servidor; el 409 de abajo no cambia. Ver [correcciones.md](corr
 Modo en `GET/PUT /voice/settings` (`notice_mode`: `auto`, `semi`, `manual`;
 por defecto `semi`), elegible en la pantalla Equipo.
 
-- **Automático:** `GET /voice/notices/next` lo entrega con `mode: auto`; la app
-  lo abre enseguida (`POST /voice/results/{id}/open`, `via: auto`) y el rol que
-  lanzó la ejecución lo cuenta y analiza («Me llegó lo de PATSA…»), aunque
-  estuvieran hablando de otra cosa. Lo que Bruno diga después sigue con ese rol.
-- **Semiautomático:** el aviso es «Me llegó la respuesta de PATSA. ¿Querés que
-  la veamos?». Un «sí» dentro de 3 minutos, antes de hablar de otra cosa, lo
-  abre con el rol dueño; «no» responde «queda en pendientes» sin gastar un
-  turno; cualquier otra frase sigue la charla normal y el resultado queda
-  pendiente.
-- **Manual:** no se anuncia nada; sólo la lista.
+Desde el 24/12/2026 todos los roles se cuentan en **un solo aviso y un solo resumen**: ver [resumen.md](resumen.md).
+
+- **Automático:** la app abre el resumen enseguida, sin preguntar.
+- **Semiautomático:** «Tengo novedades de Nienfos. ¿Te cuento?». «Sí» lo cuenta; «no» lo deja en pendientes sin gastar un turno; cualquier
+  otra frase sigue la charla normal.
+- **Manual:** no se anuncia nada; está la lista, y «contame las novedades».
 - **Pendientes:** `GET /voice/results` (sin ver primero; `?all=true` incluye los
   vistos). En la app, botón «Pendientes» con contador: cada resultado se
   expande (qué se mandó, qué respondió), se le puede escribir qué hacer
   («revisalo, pensalo corto») y «Verlo con <rol>» lo abre en la sesión del rol
   dueño. «Archivar» → `POST /voice/results/{id}/seen`.
-- Un resultado queda pendiente hasta que se abre o archiva. Un resultado nuevo
+- Un resultado queda pendiente hasta que se cuenta, se abre o se archiva; una decisión, hasta que se resuelve. Un resultado nuevo
   de la misma ejecución reemplaza al anterior sin ver.
 
 ### Pendientes por rol (20/12/2026, app 1.0.0+207)
@@ -90,10 +86,8 @@ por defecto `semi`), elegible en la pantalla Equipo.
   los avisos se separan por rol: `GET /voice/results?role=ingeniera` devuelve
   sólo los de ese rol (sin `role`, todos, como antes; rol desconocido → 422).
   La respuesta trae siempre `pending_by_role` con el contador de cada rol.
-- `GET /voice/notices/next?role=…` (opcional) filtra igual. El aviso dice de
-  quién viene: «Te habla la Ingeniera. Me llegó la respuesta de…», con
-  `role_label`, `pending` (del rol) y `pending_all`. La notificación del
-  teléfono lleva el rol en el título («Ingeniera · Terminó lo de PATSA»).
+- `GET /voice/notices/next?role=…` (opcional) filtra igual. Trae
+  `role_label`, `pending` (del rol) y `pending_all`. El aviso es uno para todos los roles.
 - Abrir un resultado sigue la charla con su rol. Charlar o actuar desde otro
   rol no marca vistos los pendientes ajenos: si otro rol le manda algo a una
   ejecución (`/voice/executions/{id}/message` con `role`), el resultado sin ver

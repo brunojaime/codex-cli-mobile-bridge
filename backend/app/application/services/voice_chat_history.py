@@ -136,11 +136,11 @@ def mark_turn(state: dict, job_id: str, mark: str) -> None:
 
 
 def remember_local_turn(
-    state: dict, role_id: str, *, job_id: str, said: str, reply: str, at: str
+    state: dict, role_id: str, *, job_id: str, said: str, reply: str, at: str, options: list[str] | None = None
 ) -> None:
     """Un turno que respondió el Bridge solo (no queda en ninguna sesión)."""
     turns = state.setdefault("history_local", {}).setdefault(role_id, [])
-    turns.append({"job_id": job_id, "said": said, "reply": reply, "at": at})
+    turns.append({"job_id": job_id, "said": said, "reply": reply, "at": at, **({"options": options} if options else {})})
     del turns[:-LOCAL_TURNS_KEPT]
 
 
@@ -279,8 +279,9 @@ def role_history(
         )
     for turn in (state.get("history_local") or {}).get(role_id, []):
         base = {"job_id": turn["job_id"]}
-        items.append(_item(role_id, bruno=True, text=turn["said"], at=turn["at"], **base))
-        items.append(_item(role_id, bruno=False, text=turn["reply"], at=turn["at"], **base))
+        if turn["said"]:  # En automático lo cuenta el Bridge solo: Bruno no dijo nada.
+            items.append(_item(role_id, bruno=True, text=turn["said"], at=turn["at"], **base))
+        items.append(_item(role_id, bruno=False, text=turn["reply"], at=turn["at"], options=list(turn.get("options") or []), **base))
     # Orden estable: Bruno y la respuesta de un mismo turno quedan juntos.
     items.sort(key=lambda item: _moment(item["at"]))
     items = items[-limit:]

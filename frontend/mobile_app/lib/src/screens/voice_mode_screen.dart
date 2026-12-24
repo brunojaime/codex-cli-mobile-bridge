@@ -779,11 +779,12 @@ class _ModeToggles extends StatelessWidget {
 }
 
 const Map<VoiceNoticeMode, String> _noticeModeHelp = <VoiceNoticeMode, String>{
-  VoiceNoticeMode.auto: 'Cuando termina una ejecución te la cuentan enseguida.',
+  VoiceNoticeMode.auto:
+      'Cuando abrís Equipo te cuentan todas las novedades en un solo resumen.',
   VoiceNoticeMode.semi:
-      'Te preguntan si querés verla; si decís que no, queda pendiente.',
+      'Te preguntan si querés el resumen de novedades; si decís que no, queda pendiente.',
   VoiceNoticeMode.manual:
-      'Sólo aparece en Pendientes; la abrís cuando quieras.',
+      'No avisan nada: las novedades quedan en Pendientes.',
 };
 
 /// «Avisos: Auto / Semi / Manual» and the «Pendientes» button.
@@ -923,6 +924,7 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
       builder: (context, _) {
         final c = widget.controller;
         final items = c.resultsFor(_roleId);
+        final told = c.toldFor(_roleId);
         final counts = c.pendingByRole;
         final roleName =
             c.roles.where((r) => r.id == _roleId).firstOrNull?.name ?? '';
@@ -989,7 +991,7 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                             controller: c, openId: widget.permissionId)),
                   ),
                 Expanded(
-                  child: items.isEmpty
+                  child: items.isEmpty && told.isEmpty
                       ? Center(
                           child: Text(
                               roleName.isEmpty
@@ -1001,9 +1003,20 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                           key: const ValueKey('voice-pending-list'),
                           padding: const EdgeInsets.symmetric(
                               horizontal: 12, vertical: 6),
-                          itemCount: items.length,
-                          itemBuilder: (context, i) =>
-                              _resultTile(context, c, items[i]),
+                          itemCount: items.length +
+                              (told.isEmpty ? 0 : told.length + 1),
+                          itemBuilder: (context, i) => i < items.length
+                              ? _resultTile(context, c, items[i])
+                              : i == items.length
+                                  ? const Padding(
+                                      key: ValueKey('voice-told-title'),
+                                      padding: EdgeInsets.fromLTRB(4, 14, 4, 4),
+                                      child: Text('Ya te lo conté',
+                                          style: TextStyle(
+                                              color: Colors.white54,
+                                              fontSize: 13)))
+                                  : _resultTile(
+                                      context, c, told[i - items.length - 1]),
                         ),
                 ),
               ],
@@ -1053,16 +1066,17 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                 Expanded(
                   child: Text(
                       r.originLabel == null
-                          ? r.projectName
-                          : '${r.projectName} · ${r.originLabel}',
+                          ? r.heading
+                          : '${r.heading} · ${r.originLabel}',
                       style: const TextStyle(
                           color: Colors.white,
                           fontSize: 16,
                           fontWeight: FontWeight.w600)),
                 ),
-                Text('${role?.name ?? ''} · ${r.statusLabel}',
-                    style: TextStyle(color: accent, fontSize: 12)),
               ]),
+              const SizedBox(height: 2),
+              Text('${role?.name ?? ''} · ${r.statusLabel}',
+                  style: TextStyle(color: accent, fontSize: 12)),
               if (r.summary.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 6),
                 Text(r.summary,
@@ -1122,7 +1136,7 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: <Widget>[
-                    TextButton(
+                    if (!r.seen) TextButton(
                       key: const ValueKey('voice-result-archive'),
                       onPressed: () => unawaited(c.archiveResult(r)),
                       child: const Text('Archivar',

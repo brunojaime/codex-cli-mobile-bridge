@@ -39,7 +39,7 @@ Reglas que no dependen del modelo:
 
 ## Lo que ya está hecho
 
-Una pasada por día (`closing.py`, sin modelo, antes del resumen de las 8) cruza cada compromiso abierto y cada decisión que espera a
+Una pasada por día (`closing.py`, sin modelo, a la mañana) cruza cada compromiso abierto y cada decisión que espera a
 Bruno con hechos comprobables, y muestra la prueba. **Nace apagada.**
 
 | Prueba | Qué mira | Cierra sola |
@@ -85,7 +85,7 @@ Lo que Bruno acepta o descarta se guarda con el motivo, y el motor no insiste co
 
 ## Robustez
 
-- **Tope de avisos comunes por día** (12): lo que pasa del tope espera al resumen de la mañana. Lo urgente no tiene tope.
+- **Tope de avisos comunes por día** (12): lo que pasa del tope espera al [resumen](resumen.md). Lo urgente no tiene tope.
 - **Accesos por vencer**: se avisa 14 y 3 días antes, por fuente.
 - **Autocontrol diario**: la mesa se manda un mensaje con una orden escondida. Si algo lo dejara pasar, apaga las acciones y lo
   que se anota solo, y avisa urgente. Vuelve sola cuando el control pasa.

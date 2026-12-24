@@ -543,17 +543,15 @@ def test_what_is_finished_is_told_together_once_and_never_again(tmp_path):
     assert [i["como_verlo"] for i in d.hunt.view()["para_ver"]] == ["https://demo.dev/x"] * 2
 
 
-def test_at_night_the_summary_waits_for_eight(tmp_path):
+def test_at_night_the_summary_waits_without_ringing(tmp_path):
     d = Night(tmp_path, used=60, now=datetime(2026, 12, 22, 23, 0, tzinfo=ART), started=60)
     d.first = Reading(datetime(2026, 12, 21, 23, 58, tzinfo=ART), 60, RESET)
     built(d, "Recordatorio de turno montable")
     d.hunt._notify = d.box.inbox.receive
     d.hunt.tick()
     d.clock[0] += timedelta(hours=3)
-    assert d.box.inbox.tick() == []
-    d.clock[0] = datetime(2026, 12, 23, 8, 5, tzinfo=ART)
     (notice,) = d.box.inbox.tick()
-    assert notice["digest"] and "Listo para ver" in notice["content"]
+    assert not notice["rings"] and "Listo para ver" in notice["content"]  # Espera en Pendientes sin sonar.
 
 
 def test_something_that_cannot_be_seen_is_not_finished(tmp_path):
@@ -898,7 +896,7 @@ def test_search_and_build_finish_without_a_notice_but_a_decision_still_reaches_b
     d.hunt._meta("freno", "")
     second = d.search()
     d.finish(second, "DECISIÓN: ¿Sigo?")
-    assert d.delegation.next_notice(mode="auto")["kind"] == "decision"
+    assert d.delegation.next_notice(mode="auto")["speech"] == "Tengo novedades de Nienfos, y una decisión para tomar."
 
 
 def test_through_the_api(tmp_path, monkeypatch):

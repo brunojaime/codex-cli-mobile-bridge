@@ -2622,7 +2622,8 @@ class ApiClient {
 
   /// Pending execution results (unseen first); empty on older Bridges.
   Future<List<VoiceResult>> listVoiceResults() async {
-    final response = await _client.get(Uri.parse('$baseUrl/voice/results'));
+    final response =
+        await _client.get(Uri.parse('$baseUrl/voice/results?told=true'));
     if (response.statusCode == 404) return const <VoiceResult>[];
     if (response.statusCode != 200) {
       throw Exception('Failed to fetch voice results: ${response.statusCode}');
@@ -2697,6 +2698,15 @@ class ApiClient {
   Future<void> markVoiceResultSeen(String resultId) async {
     await _client.post(Uri.parse(
         '$baseUrl/voice/results/${Uri.encodeComponent(resultId)}/seen'));
+  }
+
+  /// How much of the summary Bruno heard: what was cut stays pending.
+  Future<void> reportVoiceHeard(String jobId, int letters, bool done) async {
+    await _client.post(
+      Uri.parse('$baseUrl/voice/jobs/${Uri.encodeComponent(jobId)}/heard'),
+      headers: const <String, String>{'Content-Type': 'application/json'},
+      body: jsonEncode(<String, Object>{'letters': letters, 'done': done}),
+    );
   }
 
   /// [knownActivities]: version already here, so they do not travel again.

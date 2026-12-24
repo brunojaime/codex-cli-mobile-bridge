@@ -168,6 +168,7 @@ class ApiVoiceBackend implements VoiceBackend {
           .map((item) => item.toString())
           .where((item) => item.trim().isNotEmpty)
           .toList(),
+      trackHeard: json['track_heard'] as bool? ?? false,
     );
   }
 
@@ -208,6 +209,10 @@ class ApiVoiceBackend implements VoiceBackend {
 
   @override
   Future<void> ackNotice(String noticeId) => _api.ackVoiceNotice(noticeId);
+
+  @override
+  Future<void> reportHeard(String jobId, int letters, {bool done = false}) =>
+      _api.reportVoiceHeard(jobId, letters, done);
 
   @override
   Future<List<VoiceResult>> results() => _api.listVoiceResults();

@@ -313,6 +313,36 @@ def test_delegated_event_names_the_pending_result_for_car_replies(tmp_path):
     assert event["result_id"] == "r2"
 
 
+ASKED = {"id": "r1", "session_id": "child", "kind": "finished", "title": "Botón de pago más grande", "created_at": "2026-12-24T10:20:00+00:00"}
+
+
+def test_what_he_asked_for_is_named_and_two_go_together(tmp_path):
+    one = lambda notices, **more: _delegated_event(  # noqa: E731
+        tmp_path / str(len(notices)), title="Encargo · x", content="PARA BRUNO: Quedó en prueba.\nEJECUCIÓN: TERMINADA", role="encargado", notices=notices, **more)
+    for n in (1, 2, 3):
+        (tmp_path / str(n)).mkdir()
+    event = one([ASKED])
+    assert event["title"] == "Encargado · Lo que pediste terminó" and event["body"] == "Botón de pago más grande. Quedó en prueba."
+    near = ASKED | {"id": "r0", "session_id": "otro", "title": "Fotos del menú", "created_at": "2026-12-24T10:12:00+00:00"}
+    event = one([near, ASKED])
+    assert event["title"] == "Tengo novedades de lo que me pediste" and event["result_id"] == "resumen"
+    assert event["body"] == "Botón de pago más grande; Fotos del menú."
+    # Lo automático, lo ya contado y lo de hace rato no se suman.
+    event = one([near | {"automatic": True}, near | {"id": "r9", "told_at": "x"}, ASKED])
+    assert event["result_id"] == "r1"
+
+
+def test_what_ran_alone_never_rings(tmp_path):
+    from backend.app.application.services import push_notification_service as push
+
+    original, push.delegation_meta_for_session = push.delegation_meta_for_session, lambda *_: {"role_id": "ingeniera", "automatic": True}
+    try:
+        with pytest.raises(PushError, match="se cuenta en el resumen"):
+            _delegated_event(tmp_path, title="Encargo · x", content="DECISIÓN: ¿Sigo?", role="ingeniera")
+    finally:
+        push.delegation_meta_for_session = original
+
+
 def test_reply_asked_from_the_car_comes_back_as_a_message_from_the_role(tmp_path):
     event = _delegated_event(
         tmp_path,
@@ -354,6 +384,11 @@ def test_novelty_event_opens_the_pending_news_and_expires_when_seen(service, tmp
     assert event["title"] == "Tesorero · Novedades" and event["body"] == "Entró un cobro"
     assert event["delegated"] and event["result_id"] == "n1" and event["session_id"] == "chat-a"
     assert all(event[k] for k in ("job_id", "message_id", "workspace_path"))  # La app los exige.
+    # Juntarse con otro aviso no lo cancela ni le cambia el texto; lo urgente lo dice.
+    state.write_text(json.dumps({"delegations": [], "notices": [notice | {
+        "id": "n2", "joined": ["n1"], "summary": "Otra cosa", "pushes": {"n1": {"summary": "Se cayó algo", "urgent": True, "drafts": 0}}}]}))
+    event = service.event(current, "e1")
+    assert (event["title"], event["body"], event["result_id"]) == ("Tesorero · Urgente", "Se cayó algo", "n2")
     state.write_text(json.dumps({"delegations": [], "notices": [notice | {"seen_at": "2026-12-22"}]}))
     with pytest.raises(PushError):
         service.event(current, "e1")

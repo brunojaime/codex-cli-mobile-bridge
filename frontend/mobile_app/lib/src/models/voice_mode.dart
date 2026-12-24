@@ -263,6 +263,8 @@ class VoiceResult {
     this.createdAt,
     this.seen = false,
     this.originLabel,
+    this.title = '',
+    this.toldAt,
   });
 
   factory VoiceResult.fromJson(Map<String, dynamic> json) {
@@ -279,10 +281,21 @@ class VoiceResult {
       createdAt: DateTime.tryParse(json['created_at'] as String? ?? '')?.toLocal(),
       seen: json['seen_at'] != null,
       originLabel: json['origin_label'] as String?,
+      title: json['title'] as String? ?? '',
+      toldAt: DateTime.tryParse(json['told_at'] as String? ?? '')?.toLocal(),
     );
   }
 
   final String id;
+
+  /// What it is about, in words (empty on older Bridges).
+  final String title;
+
+  /// When the summary of the whole team told it.
+  final DateTime? toldAt;
+
+  /// The topic; the folder alone says nothing to Bruno.
+  String get heading => title.isEmpty ? projectName : title;
 
   /// Machine it runs on when it is not the one of Equipo («Lenovo»).
   final String? originLabel;
