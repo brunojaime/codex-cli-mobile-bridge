@@ -17,9 +17,11 @@ import json
 import logging
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Callable
 
+from backend.app.application.services.voice_settled import Settled
 from backend.app.novelties.model import clean, is_suspicious, uid
 
 log = logging.getLogger(__name__)
@@ -31,6 +33,7 @@ ORDER = (URGENT, DECIDE, LOOK, DONE)
 GAP = timedelta(minutes=3)             # Sin noticias de la app por más que esto: la próxima vez, Bruno la abrió.
 TALKING = timedelta(seconds=90)        # Si está charlando, el resumen de esta apertura espera a que haga una pausa.
 AWAKE = timedelta(minutes=10)          # De noche sólo se cuenta si viene hablando con el equipo.
+REVIEW = timedelta(minutes=5)           # Un resumen preparado se vuelve a cruzar con lo que Bruno contestó mientras tanto.
 STALE = timedelta(hours=1)             # Un resumen preparado y no contado se rehace si cambió lo pendiente.
 QUIET_DONE = timedelta(hours=20)       # Lo que sólo «ya pasó» no hace aparecer el resumen hasta juntar un día.
 LOOK_KEPT = timedelta(days=3)          # Lo que había para mirar queda en Pendientes unos días más y se va solo.
@@ -64,7 +67,7 @@ SYSTEM = (
     "Cómo contarlo:\n"
     "- Castellano rioplatense, de vos, simple y corto: hasta 20 palabras en «decidir» y hasta 35 en «mirar»; menos si alcanza. Los detalles los ve después, si quiere. Que lo entienda alguien que no "
     "sabe de computación: decí para qué sirve o qué cambia, no cómo se hizo. Nada de siglas, versiones, nombres de programas, "
-    "archivos, ramas ni identificadores; no digas «dev», «QA» ni «producción»: decí «en pruebas» o «para que lo use la gente». Si hace falta nombrar un programa, decí en tres palabras qué es.\n"
+    "archivos, ramas ni identificadores; no digas «dev», «QA» ni «producción»: decí «en pruebas» o «publicado». Si hace falta nombrar un programa, decí en tres palabras qué es.\n"
     "- Arrancá nombrando el tema, nunca la carpeta («Nienfos Platform» no le dice nada). De dónde salió, sólo si hace falta para "
     "ubicarlo y en media frase.\n"
     "- Si «pedido_por_bruno» es verdadero y el tema solo no alcanza para ubicarse, recordale en media frase qué había pedido, sin repetir la misma "
@@ -177,6 +180,7 @@ class Briefing:
 
     def __init__(self, team, model: Callable[[str, str, float], str | None] | None = None) -> None:
         self._team, self._model = team, model
+        self.settled = Settled(team, lambda: self._model)  # Qué decisiones ya resolvió por otro lado.
         self.news = None  # La bandeja de novedades (novelties/desk.py), donde está configurada.
         self.last_said: Callable[[], str | None] = lambda: None  # Cuándo habló Bruno por última vez (modo voz).
         self.run: Callable[[Callable[[], None]], None] = lambda job: threading.Thread(target=job, name="resumen", daemon=True).start()
@@ -216,20 +220,24 @@ class Briefing:
                 out += self._news_items(n)
                 continue
             if n.get("kind") == "decision" and record:
+                decisions.add(uid("bridge", record["id"], ""))
                 if record.get("status") != "esperando_decision" or team.already_done(record):
                     continue
-                decisions.add(uid("bridge", record["id"], ""))
-            text = n.get("summary") or ""
+            text, question = n.get("summary") or "", team.question_of(n, record)
+            if question and self.settled.proof(data, question):
+                if question["whole"]:
+                    continue
+                text, question = record.get("summary") or "", None  # Se frenó y contó algo más: eso sí queda.
             asked = not n.get("automatic") and n.get("kind") not in ("traspaso", "question")
             kind = DONE
-            if n.get("kind") in ("decision", "question") or n.get("kind") == "stopped" and "?" in text:
+            if question:
                 kind = DECIDE
             elif n.get("kind") == "traspaso" or n.get("kind") in ("stopped", "failed") and asked and not record.get("waits_for") or _LOOKS.search(_plain(text)):
                 kind = LOOK
             out.append({
                 "ref": f"r:{n['id']}", "kind": kind, "fixed": n.get("kind") in ("decision", "question"), "role": team._role_of(n), "asked": asked, "told": bool(n.get("told_at")),
                 "title": team.topic_of(n, record), "text": text, "more": self._more(n), "state": n.get("kind"),
-                "at": n.get("created_at") or "", "interrupts": asked and n.get("kind") != "traspaso", "name": n.get("topic"),
+                "at": n.get("created_at") or "", "interrupts": asked and n.get("kind") != "traspaso", "name": n.get("topic"), "question": question,
             })
         # El recordatorio de una decisión que ya está en la lista es la misma cosa.
         out = [i for i in out if not (i.get("source") == "bridge" and i.get("about") in decisions)]
@@ -259,6 +267,11 @@ class Briefing:
             "state": "novedad", "at": r["created"], "interrupts": r["urgent"] or r["always"], "name": told.get(r["uid"]), "suspicious": r["suspicious"],
             "source": r["source"], "about": r["about"], "asks": r["asks"],
         } for r in rows]
+
+    def _doubtful(self, data: dict, items: list[dict]) -> list[dict]:
+        """Las decisiones de las que apareció algo después y falta mirar si ya están resueltas."""
+        asks = [i["question"] | {"ref": i["ref"], "title": i["title"]} for i in items if i.get("question")]
+        return self.settled.unsure(data, asks)
 
     # -- cuándo ---------------------------------------------------------------------------
     def _due(self, data: dict, items: list[dict]) -> bool:
@@ -311,8 +324,14 @@ class Briefing:
             return None
         b = self._ready(data, items)
         if b is None:
+            doubtful = {i["ref"] for i in self._doubtful(data, items)}
+            if doubtful and all(i["ref"] in doubtful for i in fresh):
+                # Todo lo que hay para decir puede estar resuelto: primero se mira, y recién ahí se avisa.
+                if not self._composing.locked():
+                    self._team._later.append(self.compose)
+                return None
             # El aviso sale enseguida, sin modelo: el resumen se termina de redactar mientras Bruno contesta.
-            b = data["briefing"] = self._draft(data, items)
+            b = data["briefing"] = self._draft(data, items) | {"doubt": bool(doubtful)}
             self._team._save(data)
             if self._model is None:
                 b["draft"] = False
@@ -348,6 +367,12 @@ class Briefing:
         b = data.get("briefing")
         if not b or b.get("opened_at") or not self._left(b) or b.get("draft") and not self._composing.locked():
             return None
+        now = self._team._now()
+        if not b.get("draft") and now - (_parse(b.get("reviewed") or b["made_at"]) or now) > REVIEW:
+            # Quedó preparado un rato: mientras tanto Bruno pudo resolver algo de esto en otra charla.
+            b["reviewed"] = now.isoformat()
+            if self._doubtful(data, items):
+                return None
         if b["mark"] == self._mark(items):
             return b
         covered = {r for s in b["segments"] for r in s["refs"]}
@@ -375,6 +400,8 @@ class Briefing:
         else:
             decide = sum(s["kind"] == DECIDE for s in left)
             what = "Tengo novedades de lo que me pediste" if all(s["asked"] for s in left) else "Tengo novedades de Nienfos"
+            # Si alguna puede estar resuelta, el número se dice recién en el resumen.
+            decide = 0 if b.get("doubt") else decide
             text = what + (f", y {_number(decide)} {'decisión' if decide == 1 else 'decisiones'} para tomar." if decide else ".")
         return text if mode == "auto" else f"{text} ¿Te cuento?"
 
@@ -424,14 +451,32 @@ class Briefing:
                     self._team._save(data)
                 items = self.items(data)
                 b = data.get("briefing") or {}
-                if not b.get("draft") and b.get("mark") == self._mark(items) and not b.get("opened_at") and self._left(b):
+                doubtful = self._doubtful(data, items)
+                if not doubtful and not b.get("draft") and b.get("mark") == self._mark(items) and not b.get("opened_at") and self._left(b):
                     return b
             fresh, known = self._chosen(items)
-            if not fresh:
-                return None
-            segments = self._write(fresh, known)
+            # Se redacta y se controla a la vez: lo que resulte resuelto se saca antes de contarlo. Si puede no quedar nada, primero se controla.
+            alone = {i["ref"] for i in fresh} <= {i["ref"] for i in doubtful}
+            solved = self.settled.check(doubtful) if alone else {}
+            if solved:
+                with self._team._lock:
+                    items = self.items(self._team._load())
+                fresh, known = self._chosen(items)
+            with ThreadPoolExecutor(1) as pool:
+                checking = pool.submit(self.settled.check, [] if alone else doubtful)
+                segments = self._write(fresh, known) if fresh else []
+                solved |= checking.result()
             with self._team._lock:
                 data = self._team._load()
+                if solved:
+                    segments = self._without(segments, {i["ref"] for i in doubtful if i["key"] in solved}, items := self.items(data))
+                    known = [i for i in self._chosen(items)[1]]
+                if not segments:
+                    if (data.get("briefing") or {}).get("draft"):
+                        data["briefing"] = None
+                        data.pop("offer", None)
+                        self._team._save(data)
+                    return None
                 new, before = self._new(data, items, segments, known, teller), data.get("briefing") or {}
                 if before.get("draft"):
                     # Es el que ya se avisó: conserva su nombre, lo que contestó Bruno y lo urgente que ya se dijo en el aviso.
@@ -442,6 +487,16 @@ class Briefing:
                 data["briefing"] = new
                 self._team._save(data)
                 return new
+
+    def _without(self, segments: list[dict], solved: set[str], items: list[dict]) -> list[dict]:
+        """El resumen sin las decisiones que resultaron resueltas. Lo demás de ese tema se cuenta con su propio texto."""
+        now, out = {i["ref"]: i for i in items}, []
+        for s in segments:
+            if not solved & set(s["refs"]):
+                out.append(s)
+                continue
+            out += [self._segment([now[r]], now[r]["kind"], self._short(now[r]), self._plain_text(now[r])) for r in s["refs"] if r in now and not now[r]["told"]]
+        return sorted(out, key=lambda s: (ORDER.index(s["kind"]), not s["asked"]))
 
     teller: Callable[[], str | None] = staticmethod(lambda: None)
 

@@ -8338,6 +8338,12 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
         push=push_event(settings.chat_store_path, service.any_role_session),
     )
     desk.budget = _start_budget(container, desk, delegation)
+    if delegation is not None:
+        # Con qué se comprueba si una decisión ya está resuelta (docs/resumen.md). «hechos»: comandos de sólo lectura de esta máquina.
+        budget, settled = desk.budget, delegation.briefing.settled
+        settled.facts.append(lambda: "" if not budget.active else "Lo automático (los trabajos que corren solos) está "
+                             + ("en pausa: no arranca ninguno." if budget.paused else "activo, sin pausa: los trabajos automáticos están arrancando solos."))
+        settled.outside = lambda: read_news_config(NEWS_CONFIG.expanduser()).get("hechos") or []
     desk.radar = _start_radar(container, desk)
     desk.hunt = _start_hunt(container, desk)
     desk.fixes = _start_fixes(container, desk, delegation)

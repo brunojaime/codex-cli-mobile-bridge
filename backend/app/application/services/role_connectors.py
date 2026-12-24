@@ -249,7 +249,8 @@ class BridgeConnector:
                 "hora": local(d["updated_at"]),
             }
 
-        waiting = [item(d) for d in board if d["status"] == "esperando_decision"]
+        # Lo que Bruno ya resolvió por otro lado no se lista como si lo esperara.
+        waiting = [item(d) for d in board if d["status"] == "esperando_decision" and not self._delegation.solved(d)]
         running = [item(d) for d in board if d["status"] == "trabajando"]
         # Frenadas sin cerrar: no hicieron una pregunta, pero suelen depender de Bruno.
         stopped = [item(d) for d in board if d["status"] in {"detenido", "fallo"}][:10]
