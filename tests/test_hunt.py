@@ -15,15 +15,21 @@ from backend.app.budget.plan import Reading
 from backend.app.infrastructure.config.settings import Settings
 from backend.app.main import create_app
 from backend.app.novelties import desk as desk_module
+from backend.app.novelties import hunt as hunt_module
 from backend.app.novelties.dates import ART
 from backend.app.novelties.desk import ABOUT_MEMORY, NoveltyDesk
-from backend.app.novelties.hunt import BUILT, CANNED, DIFFERENCE, EMPTY, HAS, IDEA, LACKS, NO, QUEUED, SEARCH, SILENT, UNKNOWN, BadHunt, Hunt, Projects, newest_branch, repeats
+from backend.app.novelties.hunt import BUILT, CANNED, DIFFERENCE, EMPTY, HAS, IDEA, LACKS, NO, QUEUED, SEARCH, SILENT, UNKNOWN, WAITS, BadHunt, Hunt, Projects, newest_branch, repeats
 from backend.app.novelties.factory import Factory
 from backend.app.novelties.model import plain
 from tests.test_budget import RESET, Desk
 
 FILES = {"polo": {"src/avisos.ts": "export async function recordarTurno(turno) {}\n", "package.json": '{"dependencies":{"@nienfos/agenda":"file:vendor/agenda-1.tgz"}}'},
          "leif": {"src/app.ts": "export const clases = 1\n", "docs/plan.md": "recordarTurno algún día\n"}, "sea": {"src/app.ts": "export const obras = 1\n"}}
+
+
+@pytest.fixture(autouse=True)
+def no_pauses(monkeypatch):
+    monkeypatch.setattr(hunt_module, "PAUSES", (0, 0))
 
 
 class Copies(Projects):
@@ -66,6 +72,8 @@ class Night(Desk):
 
     def get(self, url):
         found = self.web.get(url, b"<html>")
+        if isinstance(found, list):  # Una respuesta por pedido; la última se repite.
+            found = found.pop(0) if len(found) > 1 else found[0]
         if isinstance(found, Exception):
             raise found
         return found
@@ -399,6 +407,82 @@ def test_the_filter(tmp_path, raw, state, why):
     ((got, reason),) = states(d).values()
     assert got == state and why in (reason or "")
     assert len([i for i in d.governor._items(READY, RUNNING) if i["source"] == IDEA]) == (state == QUEUED)
+
+
+def http(code):
+    return urllib.error.HTTPError("u", code, "x", {}, None)
+
+
+REF = "https://ref1.com/"  # La única referencia de afuera: sin ella, la idea no tiene su estudio de UX.
+CUTS = [http(504), http(500), http(503), http(429), TimeoutError("timed out"), urllib.error.URLError(ConnectionResetError("cortó"))]
+
+
+@pytest.mark.parametrize("cut", CUTS)
+def test_a_page_that_comes_back_right_away_counts(tmp_path, cut):
+    d = Night(tmp_path)
+    d.web[REF] = [cut, cut, b"<html>"]
+    d.hunt.deliver(delivery(d.search(), idea()))
+    assert states(d)["Recordatorio de turno montable"][0] == QUEUED
+
+
+@pytest.mark.parametrize("cut", CUTS)
+def test_a_page_read_in_the_rehearsal_still_counts_if_it_is_cut_at_the_delivery(tmp_path, cut):
+    d = Night(tmp_path)
+    body = delivery(d.search(), idea())
+    assert d.hunt.deliver(body | {"ensayo": True})["ideas"][0]["estado"] == READY_IDEA
+    d.web[REF] = cut
+    assert d.hunt.deliver(body)["ideas"][0]["estado"] == QUEUED
+
+
+@pytest.mark.parametrize("answer", [http(404), http(410), b"", ValueError("no es una dirección pública")])
+def test_a_page_that_does_not_exist_never_counts_even_if_it_was_read_before(tmp_path, answer):
+    d = Night(tmp_path)
+    body = delivery(d.search(), idea())
+    d.hunt.deliver(body | {"ensayo": True})
+    d.web[REF] = answer
+    d.hunt.deliver(body | {"ensayo": True})
+    d.web[REF] = http(504)  # Y si después se corta, tampoco vale la primera lectura… se espera a que vuelva.
+    assert d.hunt.deliver(body | {"ensayo": True})["ideas"][0]["estado"] == WAITS
+    d.web[REF] = answer
+    out = d.hunt.deliver(body)["ideas"][0]
+    assert out["estado"] == NO and "faltan referencias" in out["motivo"]
+
+
+def test_an_idea_that_only_lacks_a_page_that_was_cut_waits_and_enters_when_it_returns(tmp_path):
+    d = Night(tmp_path)
+    d.web[REF] = http(504)
+    run = d.search()
+    out = d.hunt.deliver(delivery(run, idea()))["ideas"][0]
+    assert out["estado"] == WAITS and "ref1.com" in out["motivo"] and [i["estado"] for i in d.hunt.view()["esperando"]] == [WAITS]
+    d.finish(run)
+    d.hunt.tick()
+    d.web[REF] = b"<html>"
+    d.hunt.tick()
+    assert states(d)["Recordatorio de turno montable"][0] == WAITS  # Una vez por hora, no en cada vuelta.
+    d.clock[0] += timedelta(hours=1)
+    d.hunt.tick()
+    (row,) = d.hunt._rows("SELECT * FROM ideas")
+    assert row["state"] == QUEUED and "pendiente" not in json.loads(row["body"]) and len(json.loads(row["body"])["ux"]["referencias"]) == 2
+    assert d.governor.state(row["id"])
+
+
+@pytest.mark.parametrize("later,hours", [(http(404), 1), (http(504), 25)])
+def test_it_does_not_wait_forever_nor_for_a_page_that_is_gone(tmp_path, later, hours):
+    d = Night(tmp_path)
+    d.web[REF] = http(504)
+    d.hunt.deliver(delivery(d.search(), idea()))
+    d.web[REF] = later
+    d.clock[0] += timedelta(hours=hours)
+    d.hunt.tick()
+    state, reason = states(d)["Recordatorio de turno montable"]
+    assert state == NO and "faltan referencias" in reason
+
+
+def test_a_cut_does_not_save_an_idea_that_falls_for_something_else(tmp_path):
+    d = Night(tmp_path)
+    d.web[REF] = http(504)
+    d.hunt.deliver(delivery(d.search(), idea(puntaje=2)))
+    assert states(d)["Recordatorio de turno montable"][0] == NO
 
 
 def test_a_hidden_order_never_reaches_the_queue_the_matrix_or_the_view(tmp_path):
