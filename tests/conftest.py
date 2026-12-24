@@ -28,3 +28,11 @@ os.environ["PATH"] = script_environment()["PATH"]
 os.environ["VISUAL_UX_POLISH_SKILL_PATH"] = str(
     Path(__file__).parent / "fixtures/visual-ux-polish/SKILL.md"
 )
+
+# Ni la flota real: cada prueba que levanta la app dejaba un hilo pidiéndole
+# Equipo al Bridge de la Lenovo cada 10 s hasta el final de la suite, y la dejó
+# sin contestar (24/12/2026). La variable de menor prioridad, así las pruebas
+# que arman su propia flota siguen mandando.
+for _name in ("FLEET_REGISTRY", "FLEET_HOSTS_FILE", "FLEET_SELF_HOST", "FLEET_KEY"):
+    os.environ.pop(_name, None)
+os.environ["RELEVO_HOSTS_FILE"] = "/nonexistent/flota-de-pruebas.json"
