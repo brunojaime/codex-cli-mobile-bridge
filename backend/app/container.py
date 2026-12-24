@@ -458,6 +458,7 @@ def _build_execution_provider(settings: Settings) -> ExecutionProvider:
         command=settings.codex_command,
         claude_command=settings.claude_command,
         claude_effort=policy.effort,
+        claude_background_seconds=settings.claude_background_listen_hours * 3600,
         claude_permission_mode=settings.claude_permission_mode,
         claude_chrome=settings.claude_chrome,
         ai_policy=policy,

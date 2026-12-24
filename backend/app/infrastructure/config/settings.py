@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     agent_executor: bool = False
     agent_executor_dir: str | None = None
     agent_executor_orphan_minutes: float = Field(default=60, gt=0)
+    # Cuánto sigue escuchando un Claude que ya contestó y espera tareas de fondo, si no pasa nada más.
+    claude_background_listen_hours: float = Field(default=24, gt=0)
     feedback_queue_path: str = str(Path.cwd() / ".data" / "feedback_queue.json")
     feedback_image_dir: str = str(Path.cwd() / ".data" / "feedback_images")
     feedback_audio_dir: str = str(Path.cwd() / ".data" / "feedback_audio")
