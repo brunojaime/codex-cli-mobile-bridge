@@ -96,6 +96,35 @@ class ExecutionProvider(ABC):
         """Answer a pending permission/question/plan request; False when unknown."""
         return False
 
+    # -- agentes que sobreviven a un reinicio del Bridge (docs/ejecutor.md) ----------
+    def supports_durable_jobs(self) -> bool:
+        """Si ``execute(durable=True)`` y ``steer_job(message_id=...)`` están disponibles."""
+        return False
+
+    def recover(self, stored: dict[str, ExecutionSnapshot]) -> set[str]:
+        """Retoma los trabajos guardados; ``stored`` trae los activos y su último estado. Devuelve los retomados."""
+        return set()
+
+    def job_saved(self, job_id: str) -> None:
+        """El trabajo ya está en la base: recién ahora puede arrancar."""
+
+    def release_job(self, job_id: str) -> None:
+        """El resultado ya está en la base: no hace falta guardar nada más."""
+
+    def survives_restart(self, job_id: str) -> bool:
+        return False
+
+    def replayed_steers(self, job_id: str) -> list[dict]:
+        """Los mensajes agregados en marcha que un Bridge anterior entregó en este trabajo."""
+        return []
+
+    def auxiliary_job_count(self) -> int:
+        """Trabajos internos (títulos, resúmenes, borradores) que un reinicio cortaría."""
+        return 0
+
+    def executor_note(self) -> str:
+        return ""
+
     def supports_submission_lookup(self) -> bool:
         return False
 

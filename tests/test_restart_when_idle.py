@@ -12,9 +12,9 @@ SCRIPT = Path(__file__).parents[1] / "scripts/restart_when_idle.sh"
 
 
 class FakeBridge:
-    def __init__(self, tmp: Path, *, jobs=0, refuse=0, restarts="yes", after="new1234", fails=False, status_fails=False):
+    def __init__(self, tmp: Path, *, jobs=0, detached=0, refuse=0, restarts="yes", after="new1234", fails=False, status_fails=False):
         self.tmp, self.jobs, self.refuse, self.after, self.status_fails = tmp, jobs, refuse, after, status_fails
-        self.drain = False
+        self.detached, self.drain = detached, False
         self.asked: list[bool] = []
         (tmp / "bin").mkdir()
         (tmp / "pid").write_text("100")
@@ -60,12 +60,12 @@ echo "$@" >> {tmp}/calls; {change}
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def status(self):
-        return {"active_job_count": self.jobs, "requested": self.drain, "ready_to_restart": self.drain and not self.jobs and not self.status_fails}
+        return {"active_job_count": self.jobs, "detached_job_count": self.detached, "requested": self.drain, "ready_to_restart": self.drain and not self.jobs and not self.status_fails}
 
-    def run(self, wait="20"):
+    def run(self, wait="20", *more):
         env = {"HOME": str(self.tmp), "PATH": f"{self.tmp}/bin:{os.environ['PATH']}", "RESTART_STEP_SECONDS": "0.02"}
         done = subprocess.run([str(SCRIPT), "--url", f"http://127.0.0.1:{self.server.server_port}", "--launchd", "x", "--expect-commit", "new",
-                               "--poll", "0.1", "--max-wait", wait], env=env, capture_output=True, text=True, timeout=60, check=False)
+                               "--poll", "0.1", "--max-wait", wait, *more], env=env, capture_output=True, text=True, timeout=60, check=False)
         self.server.shutdown()
         self.server.server_close()
         return done.returncode, done.stdout
@@ -104,3 +104,11 @@ def test_a_full_disk_does_not_break_the_wait(tmp_path):
     bridge = FakeBridge(tmp_path, jobs=1)
     got, out = bridge.run(wait="1")
     assert (got, bridge.restarted) == (124, False), out
+
+
+def test_agents_outside_the_bridge_only_hold_the_restart_when_asked(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    assert FakeBridge(tmp_path / "a", detached=3).run()[0] == 0
+    held = FakeBridge(tmp_path / "b", detached=3)
+    assert (held.run("1", "--wait-detached")[0], held.restarted) == (124, False)
