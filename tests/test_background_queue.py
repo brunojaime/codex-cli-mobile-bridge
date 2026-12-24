@@ -285,3 +285,134 @@ def test_an_older_claude_that_does_not_report_tasks_closes_as_always(tmp_path):
     provider.steer_job(job, "sumá")
     assert wait_done(provider, job).response == "primera respuesta\n\ncontinuación: sumá"
     assert not provider._inviters and not provider._claude_steerers and not provider._aboard
+
+
+# -- segunda revisión --------------------------------------------------------------------------------------------------
+
+
+def test_a_task_of_claude_itself_does_not_keep_it_alive(bridge):
+    """Las tareas «ambient» son del propio Claude y no terminan: esperarlas dejaba un proceso vivo todo el día."""
+    bridge.start()
+    job = bridge.say(script(bridge, "AMBIENTE"))
+    done = bridge.finished(job["job_id"], 10)
+    assert done["status"] == "completed" and done["response"] == "con tarea propia"
+    bridge.until(lambda: "END" in heard(bridge) and not left_over(bridge), what="que cierre")
+
+
+def test_the_owner_ignores_tasks_of_claude_itself(tmp_path):
+    from backend.app.infrastructure.execution.agent_host import Host
+
+    host = Host.__new__(Host)
+    for task, waits in (({"task_id": "a", "ambient": True}, False), ({"task_id": "b"}, True)):
+        assert host.take_tasks(json.dumps({"subtype": "background_tasks_changed", "tasks": [task]}).encode())
+        assert host.waiting is waits
+
+
+def test_a_message_that_could_not_be_written_waits_and_the_agent_still_ends(bridge):
+    """Sin lugar en el disco no se podía entregar, y el Claude quedaba abierto para siempre con la cola detrás."""
+    bridge.start()
+    job = waiting(bridge, 3)
+    path = bridge.data / "agentes" / job["job_id"] / "entrada"
+    path.chmod(0o400)
+    guest = queue(bridge, job["session_id"], script(bridge, "STREAM=1"))
+    time.sleep(1)
+    path.chmod(0o600)
+    assert bridge.finished(job["job_id"], 12)["response"] == "herramienta lista\n\nterminó lo de fondo"
+    assert bridge.finished(guest)["response"] == "parte0"
+
+
+def test_one_stopped_before_claude_took_it_stops_even_across_a_restart(bridge):
+    bridge.start()
+    job = waiting(bridge, LONG)
+    guest = queue(bridge, job["session_id"], "no lo hagas TOMA=5 DEMORA=60")
+    bridge.until(lambda: "no lo hagas" in heard(bridge), what="la entrega")
+    assert bridge.post(f"/jobs/{guest}/cancel")["status"] == "cancelled"
+    bridge.stop()
+    bridge.start()
+    assert bridge.finished(queue(bridge, job["session_id"], "esto sí"), 12)["response"] == "extra: esto sí"
+    assert bridge.job(guest)["status"] == "cancelled"
+    started_once(bridge)
+
+
+class Direct:
+    """Sólo el proveedor, para acortar los plazos y mirar adentro."""
+
+    def __init__(self, tmp_path) -> None:
+        from backend.app.infrastructure.execution.local_provider import LocalExecutionProvider
+
+        self.log, self.cwd = tmp_path / "agente.log", str(tmp_path)
+        self.provider = LocalExecutionProvider(
+            command="x", claude_command=f"{shlex.quote(sys.executable)} {shlex.quote(str(ROOT / 'tests/fixtures/scripted_claude.py'))}")
+
+    def say(self, text) -> str:
+        job = self.provider.execute(text, serial_key="chat", model="claude:opus", workdir=self.cwd)
+        self.provider.job_saved(job)
+        return job
+
+    def until(self, check, seconds=8.0):
+        end = time.monotonic() + seconds
+        while not (value := check()):
+            assert time.monotonic() < end, self.log.read_text()
+            time.sleep(.02)
+        return value
+
+    def waiting(self, seconds=LONG) -> str:
+        job = self.say(f"LOG={self.log} TOOL=0.1 BG={seconds}")
+        self.until(lambda: "herramienta lista" in (self.provider.get_result(job) or ""))
+        return job
+
+    def running(self, job) -> str:
+        self.until(lambda: job in self.provider._aboard)
+        return job
+
+    def done(self, job, seconds=8.0):
+        self.until(lambda: self.provider.get_status(job).is_terminal, seconds)
+        return self.provider.get_snapshot(job)
+
+
+@pytest.fixture
+def direct(monkeypatch, tmp_path):
+    monkeypatch.setattr("backend.app.infrastructure.execution.local_provider._message_with_mobile_file_context", lambda message: message)
+    made = Direct(tmp_path)
+    yield made
+    for job in list(made.provider._states):
+        made.provider.cancel_job(job)
+
+
+def test_a_question_can_be_answered_hours_later(direct, monkeypatch):
+    """Un pedido de permiso deja a Claude callado: a la media hora se le cerraba la entrada y ya no se podía contestar."""
+    monkeypatch.setattr("backend.app.infrastructure.execution.claude_runner.SILENCE_SECONDS", .5)
+    direct.waiting()
+    guest = direct.running(direct.say("PIDE"))
+    direct.until(lambda: direct.provider._interactions.get(guest))
+    time.sleep(2)
+    assert direct.provider.respond_interaction(guest, "req-2", {"action": "allow"})
+    assert direct.done(guest).response == "extra: permiso allow"
+
+
+def test_a_late_stop_does_not_hit_the_next_message(direct):
+    direct.waiting()
+    first = direct.running(direct.say("uno DEMORA=0.5"))
+    stop = direct.provider._aboard[first][1]
+    assert direct.done(first).response == "extra: uno DEMORA=0.5"
+    second = direct.running(direct.say("dos DEMORA=1"))
+    stop()
+    assert direct.done(second).response == "extra: dos DEMORA=1"
+
+
+def test_what_was_added_to_a_stopped_message_is_answered(direct):
+    job = direct.waiting()
+    guest = direct.running(direct.say("uno DEMORA=30"))
+    assert direct.provider.steer_job(job, "mejor esto")
+    assert direct.provider.cancel_job(guest)
+    direct.until(lambda: "extra: mejor esto" in direct.provider.get_result(job))
+
+
+def test_an_answer_already_given_is_kept_if_claude_dies(direct):
+    job = direct.waiting()
+    guest = direct.running(direct.say("uno DEMORA=0.6"))
+    assert direct.provider.steer_job(guest, "dos DEMORA=30")
+    time.sleep(1.5)  # Ya contestó «uno» y está con «dos».
+    direct.provider._processes[job].kill()
+    done = direct.done(guest)
+    assert done.status.value == "completed" and done.response.startswith("extra: uno")
