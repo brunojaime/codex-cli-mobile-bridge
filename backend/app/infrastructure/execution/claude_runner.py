@@ -21,6 +21,7 @@ from backend.app.application.services import project_permissions
 
 ANSWER_SECONDS = 180.0  # Claude answers queued input right after a result: longer than this, stop waiting for it.
 NOTICE_SECONDS = 20.0   # The last background task ended: Claude normally opens a turn to tell what happened.
+RETRY_SECONDS = 30.0     # A queued message could not be written.
 SILENCE_SECONDS = 1800.0  # A later turn that says nothing at all for this long is not a turn: tools report every 30 s.
 
 
@@ -39,7 +40,7 @@ class _Guest(_Turn):
 
     def __init__(self, job_id: str, input_id: str, text: str) -> None:
         super().__init__(job_id)
-        self.input_id, self.text = input_id, text
+        self.queued, self.input_id, self.text = job_id, input_id, text
         self.seen = False        # Claude took it: from here to the next result it is answering this.
 
 
@@ -174,22 +175,25 @@ def run_claude(
                 known = detached and steer_id in process.inputs
                 if not known:
                     pending_steers[steer_id] = text
-                accepted = write(
-                    json.dumps(
-                        {
-                            "type": "user",
-                            "uuid": steer_id,
-                            "message": {
-                                "role": "user",
-                                "content": [{"type": "text", "text": text}],
-                            },
-                        }
+                try:
+                    accepted = write(
+                        json.dumps(
+                            {
+                                "type": "user",
+                                "uuid": steer_id,
+                                "message": {
+                                    "role": "user",
+                                    "content": [{"type": "text", "text": text}],
+                                },
+                            }
+                        )
+                        + "\n",
+                        id=steer_id,
+                        meta={"kind": "steer", "text": text, "display": display_text or text, "message_id": message_id},
+                        ack=True,
                     )
-                    + "\n",
-                    id=steer_id,
-                    meta={"kind": "steer", "text": text, "display": display_text or text, "message_id": message_id},
-                    ack=True,
-                )
+                except (OSError, ValueError):
+                    accepted = False  # It goes to the queue: nobody owes an answer to it here.
                 if not accepted:
                     pending_steers.pop(steer_id, None)
                 return accepted
@@ -224,16 +228,22 @@ def run_claude(
             queued = boarded.job_id
             if not provider.board(job_id, queued, steer=steer, interrupt=lambda: interrupt(queued)):
                 boarded.job_id = None
-                if provider._is_cancelled(queued) and not (detached and process.replaying):
-                    interrupt(queued)
+                stop_unheard()
                 return
             update(boarded, status=JobStatus.RUNNING, phase="Claude working", latest_activity="Claude took the message.")
+
+        def stop_unheard():
+            """Claude is answering a message that was stopped before it took it: nobody is going to read that."""
+            if guest is not None and guest.seen and guest.job_id is None and not (detached and process.replaying):
+                interrupt(guest.queued)
 
         def interrupt(queued):
             """Stop only the answer in progress: the process and its background tasks go on."""
             interrupt_id = f"interrupt-{queued}"
             try:
                 with stdin_lock:
+                    if guest is None or guest.queued != queued:
+                        return  # Already answered: what Claude is doing now is something else.
                     write(
                         json.dumps({"type": "control_request", "request_id": interrupt_id, "request": {"subtype": "interrupt"}}) + "\n",
                         id=interrupt_id,
@@ -257,8 +267,10 @@ def run_claude(
             if turn is main:
                 return
             with stdin_lock:
-                if any(steer_id not in ahead for steer_id in pending_steers):
-                    return
+                if any(steer_id not in ahead for steer_id in pending_steers) and not (
+                    turn.job_id is None or provider._is_cancelled(turn.job_id)
+                ):
+                    return  # One added on the way is still to be answered here; if this was stopped, in the main job.
                 guest = None
             finish_guest(turn)
 
@@ -287,6 +299,8 @@ def run_claude(
                     if input_state["timer"] is not timer:
                         return
                     left = SILENCE_SECONDS - (time.monotonic() - flow["heard"])
+                    if provider.waits_for_user(main.job_id, guest.job_id if guest is not None else None):
+                        left = max(left, SILENCE_SECONDS)  # It is silent because it asked something: the answer goes in here.
                     if flow["busy"] and left > 0:
                         arm(left)
                     else:
@@ -372,12 +386,19 @@ def run_claude(
                     ack=True,
                 )
             except (OSError, ValueError):
-                accepted = False
+                # Not written (no disk, for example): it keeps its place in the queue.
+                with stdin_lock:
+                    if guest is invited:
+                        guest = None
+                again = threading.Timer(RETRY_SECONDS, invite)
+                again.daemon = True
+                again.start()
+                return
             if not accepted:
                 with stdin_lock:
                     if guest is invited and not invited.seen:
                         guest = None
-                        input_state["closing"] = True  # Nobody reads that input any more.
+                        close_stdin_locked()  # Nobody reads that input any more.
 
         def handle_control_request(event):
             request_id = str(event.get("request_id") or "")
@@ -469,6 +490,7 @@ def run_claude(
             if speaker().live["held"]:
                 push_live(speaker(), force=True)  # Re-reading goes faster than the live pace.
             provider.replay_done(job_id)
+            stop_unheard()
             settle()
 
         if detached:
@@ -672,7 +694,8 @@ def run_claude(
                         )
                     elif kind == "system" and event.get("subtype") == "background_tasks_changed":
                         # The whole list of what is alive in the background, each time it changes.
-                        alive = len(event.get("tasks") or [])
+                        # Ambient ones are Claude's own housekeeping and never end.
+                        alive = sum(not task.get("ambient") for task in event.get("tasks") or [])
                         quiet(tasks=alive, notice=not alive and bool(flow["tasks"]) and not flow["busy"])
                         settle()
                     elif kind == "system":
@@ -755,7 +778,7 @@ def run_claude(
             # It was being answered here. One that Claude never took runs on its own, as the next turn.
             if provider._is_cancelled(job_id) and guest.job_id is not None:
                 provider.mark_cancelled(guest.job_id)
-            finish_guest(guest, "Claude stopped before finishing this answer. " + "\n".join(errors))
+            finish_guest(guest, None if guest.results else "Claude stopped before finishing this answer. " + "\n".join(errors))
         if process is not None:
             if process.poll() is None:
                 provider._terminate_process_tree(process, kill=True)

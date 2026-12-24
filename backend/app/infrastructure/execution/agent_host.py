@@ -145,7 +145,7 @@ class Host:
             return False
         if not isinstance(event, dict) or event.get("subtype") != "background_tasks_changed":
             return False
-        self.waiting = bool(event.get("tasks"))
+        self.waiting = any(not task.get("ambient") for task in event.get("tasks") or [])
         return True
 
     # -- entrada ----------------------------------------------------------------------

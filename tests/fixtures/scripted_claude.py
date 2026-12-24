@@ -2,9 +2,10 @@
 
 LOG=<archivo> obligatorio. Pasos: STREAM=<n> (n partes de 0,1 s), TOOL=<s> (herramienta que tarda), STEER (espera
 un mensaje agregado), PERMISSION (pide permiso y espera), BG=<s> (deja una tarea de fondo que termina <s> después de
-contestar), HUERFANA (el chat se retoma con una tarea vieja: Claude la cierra con un resultado vacío antes de empezar), CALL=<archivo> (pide lo que dice ahí, {url, body}, desde un comando). Al final responde y espera que le cierren la entrada.
+contestar), AMBIENTE (una tarea del propio Claude, que no termina nunca), HUERFANA (el chat se retoma con una tarea vieja: Claude la cierra con un resultado vacío antes de empezar), CALL=<archivo> (pide lo que dice ahí, {url, body}, desde un comando). Al final responde y espera que le cierren la entrada.
 Como el Claude real (medido con la 2.1.355): con la entrada cerrada sigue hasta que terminan sus tareas de fondo, y al
-terminar una abre un turno para contarlo. Un mensaje agregado con DEMORA=<s> tarda eso en contestarse y se puede interrumpir.
+terminar una abre un turno para contarlo. Un mensaje agregado con DEMORA=<s> tarda eso en contestarse y se puede interrumpir;
+con TOMA=<s> tarda eso en tomarlo, y con PIDE pide permiso antes de contestar.
 """
 
 import json
@@ -46,7 +47,8 @@ def echo(payload):
 
 
 def tasks(*ids):
-    emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": i, "task_type": "local_bash"} for i in ids]})
+    emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+        {"task_id": i, "task_type": "local_bash", **({"ambient": True} if i == "propia" else {})} for i in ids]})
 
 
 background = None
@@ -56,7 +58,7 @@ if "HUERFANA" in text:
     time.sleep(0.5)
     emit({"type": "system", "subtype": "init"})
 emit({"type": "user", "isReplay": True, "uuid": "pedido", "message": json.loads(first)["message"]})
-for step, value in re.findall(r"\b(STREAM|TOOL|STEER|PERMISSION|CALL|BG)(?:=([\d.]+(?!\S)|/\S+))?", text):
+for step, value in re.findall(r"\b(STREAM|TOOL|STEER|PERMISSION|CALL|BG|AMBIENTE)(?:=([\d.]+(?!\S)|/\S+))?", text):
     if step == "STREAM":
         emit({"type": "stream_event", "event": {"type": "message_start"}})
         answer.append(" ".join(f"parte{i}" for i in range(int(value))))
@@ -76,6 +78,9 @@ for step, value in re.findall(r"\b(STREAM|TOOL|STEER|PERMISSION|CALL|BG)(?:=([\d
     elif step == "BG":
         background = float(value)
         tasks("fondo")
+    elif step == "AMBIENTE":
+        tasks("propia")
+        answer.append("con tarea propia")
     elif step == "CALL":
         with open(value) as f:
             call = json.load(f)
@@ -101,15 +106,25 @@ while not closed or ends is not None:
         log.write("CERRADA\n")
     elif extra.get("type") == "user":
         said = extra["message"]["content"][0]["text"]
+        time.sleep(float((re.search(r"TOMA=([\d.]+)", said) or [0, 0])[1]))
         images = sum(block["type"] == "image" for block in extra["message"]["content"])
         echo(extra)
+        if "PIDE" in said:
+            emit({"type": "control_request", "request_id": "req-2", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm x"}, "description": "Borrar"}})
+            got = lines.get()
+            said = "permiso " + got["response"]["response"]["behavior"] if got else "sin respuesta"
         until = time.monotonic() + float((re.search(r"DEMORA=([\d.]+)", said) or [0, 0])[1])
-        stopped = False
+        stopped, later = False, []
         while time.monotonic() < until and not stopped:
             try:
-                stopped = (lines.get(timeout=0.05) or {}).get("request", {}).get("subtype") == "interrupt"
+                got = lines.get(timeout=0.05)
+                stopped = (got or {}).get("request", {}).get("subtype") == "interrupt"
+                if not stopped:
+                    later.append(got)
             except queue.Empty:
                 pass
+        for got in later:  # Lo que llegó mientras contestaba queda para después, también si lo interrumpen.
+            lines.put(got)
         emit({"type": "result", "is_error": stopped, "subtype": "error_during_execution" if stopped else "success", "num_turns": 1,
               "result": "" if stopped else "extra: " + said.split("User message:\n")[-1].split("\n\n")[0] + (f" (+{images} imagen)" if images else "")})
     if ends is not None and time.monotonic() >= ends:

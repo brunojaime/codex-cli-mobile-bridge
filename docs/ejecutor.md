@@ -52,8 +52,10 @@ Un Claude que ya contestó pero tiene comandos o subagentes en segundo plano sig
   mensaje recibe su propia respuesta. Sólo si correría igual: misma carpeta, modelo, permisos y freno de correcciones. Si algo
   difiere, o es un comando como `/compact`, espera su turno.
 - Detener uno de esos mensajes interrumpe sólo su respuesta. Detener el trabajo principal detiene todo, también lo de fondo.
-- Deja de escuchar `CLAUDE_BACKGROUND_LISTEN_HOURS` (24) después de lo último que pasó. No corta las tareas de fondo; desde ahí, lo
-  nuevo espera en la cola, como antes.
+- Deja de escuchar `CLAUDE_BACKGROUND_LISTEN_HOURS` (24) después de lo último que pasó; desde ahí, lo nuevo espera en la cola, como
+  antes. Los comandos de fondo siguen hasta terminar. A subagentes y vigilancias (Monitor) los corta Claude a los 10 minutos de cerrada
+  la entrada: mientras escucha no les corre ese tope. Las tareas propias de Claude (`ambient`) no cuentan.
+- Si quedó callado porque pidió un permiso o hizo una pregunta, se lo puede contestar aunque pasen horas.
 - Con el Bridge caído, un agente con tareas de fondo no se da por terminado: le corren los 60 minutos de siempre.
 
 Qué tareas siguen vivas lo dice Claude (`background_tasks_changed`). Una versión que no lo informe se cierra al contestar, como antes.
