@@ -4,7 +4,7 @@ from backend.app.application.services.work_coordinator import guarded_submission
 import base64
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import mimetypes
 from pathlib import Path, PurePosixPath
@@ -39,6 +39,7 @@ from backend.app.domain.entities.chat_message import (
     ChatMessageStatus,
     validate_manual_recovery_candidate,
 )
+from backend.app import bridge_work
 from backend.app.domain.engine import session_matches_model
 from backend.app.domain.entities.agent_configuration import (
     AgentConfiguration,
@@ -262,6 +263,8 @@ class BackendDrainStatus:
     domain_factory_job_ids: list[str] | None = None
     unknown_blockers: list[str] | None = None
     requested_at: datetime | None = None
+    detached_job_count: int = 0
+    executor: str = ""
 
     @property
     def active_job_count(self) -> int:
@@ -685,7 +688,31 @@ class MessageService:
                 domain_factory_job_ids,
                 unknown_blockers,
             ) = self._drain_blocking_work()
+        # Only what a restart would cut blocks it: agents running apart keep going.
+        detached = [job for job in active_jobs if self._execution_provider.survives_restart(job.id)]
+        if detached:
+            ids = {job.id for job in detached}
+            runs = {job.run_id for job in detached if job.run_id}
+            messages = {job.assistant_message_id for job in detached}
+            sessions = {job.session_id for job in detached}
+            active_jobs = [job for job in active_jobs if job.id not in ids]
+            held = {job.session_id for job in active_jobs}
+            active_session_ids = [id for id in active_session_ids if id not in sessions or id in held]
+            active_agent_run_ids = [id for id in active_agent_run_ids if id not in runs]
+            in_flight_message_ids = [id for id in in_flight_message_ids if id not in messages]
+            pending_follow_up_message_ids = [id for id in pending_follow_up_message_ids if id not in messages]
+            sdd_codex_job_ids = [id for id in sdd_codex_job_ids if id not in ids]
+            project_factory_job_ids = [id for id in project_factory_job_ids if id not in ids]
+            domain_factory_job_ids = [id for id in domain_factory_job_ids if id not in ids]
+        auxiliary = self._execution_provider.auxiliary_job_count()
+        unknown_blockers = [
+            *unknown_blockers,
+            *bridge_work.current(),
+            *([f"{auxiliary} trabajo(s) interno(s): títulos, resúmenes o borradores"] if auxiliary else []),
+        ]
         return BackendDrainStatus(
+            detached_job_count=len(detached),
+            executor=self._execution_provider.executor_note(),
             requested=requested,
             requested_at=requested_at,
             active_jobs=active_jobs,
@@ -2089,8 +2116,16 @@ class MessageService:
             )
             if intake:
                 steer_text += "\n\n" + intake
-        if not self._execution_provider.steer_job(job_id, steer_text, display_text=text):
+        durable = (
+            {"message_id": message_id} if self._execution_provider.supports_durable_jobs() else {}
+        )
+        if not self._execution_provider.steer_job(job_id, steer_text, display_text=text, **durable):
             return None
+        return self._save_steered_message(job, message_id, text)
+
+    def _save_steered_message(
+        self, job: Job, message_id: str, text: str, *, at: float | None = None
+    ) -> ChatMessage:
         steered = ChatMessage(
             id=message_id,
             session_id=job.session_id,
@@ -2103,12 +2138,32 @@ class MessageService:
             content=text,
             status=ChatMessageStatus.COMPLETED,
             reason_code=ChatMessageReasonCode.STEERED_INTO_RUNNING_TURN,
+            **({"created_at": datetime.fromtimestamp(at, timezone.utc)} if at else {}),
         )
         self._repository.save_message(steered)
+        session = self._repository.get_session(job.session_id)
         if session is not None:
             session.touch()
             self._repository.save_session(session)
         return steered
+
+    def resume_jobs(self) -> None:
+        """After a restart: watch the agents that kept running and close the turns that ended meanwhile."""
+        for job in self._repository.list_jobs(statuses=_ACTIVE_JOB_STATUSES):
+            if self._execution_provider.has_job(job.id):
+                self._register_background_job_watch(job.id, resumed=True)
+            else:
+                self.get_job(job.id)
+
+    def _restore_steered_messages(self, job_id: str, known: int) -> int:
+        """An instruction the agent got just before the Bridge died also belongs in the chat."""
+        steers = self._execution_provider.replayed_steers(job_id)[known:]
+        job = self._repository.get_job(job_id) if steers else None
+        for steer in steers if job else []:
+            message_id = steer.get("message_id")
+            if message_id and self._repository.get_message(message_id) is None:
+                self._save_steered_message(job, message_id, str(steer.get("display") or steer["text"]), at=steer.get("at"))
+        return known + len(steers)
 
     def runs_overview(self, *, recent_limit: int = 30, recent_hours: int = 48) -> dict:
         """Dashboard data: active runs first, then recently finished ones."""
@@ -2505,8 +2560,10 @@ class MessageService:
                     f"<bridge_history>\n{transcript}\n</bridge_history>\n\n"
                     f"Current request:\n{execution_message}"
                 )
+        durable = {"durable": True} if self._execution_provider.supports_durable_jobs() else {}
         job_id = self._execution_provider.execute(
             execution_message,
+            **durable,
             image_paths=retryable_image_paths or None,
             cleanup_paths=cleanup_paths,
             provider_session_id=provider_session_id,
@@ -2749,6 +2806,7 @@ class MessageService:
                         self._maybe_generate_turn_summary(session=session, job=job)
                     job.auto_chain_processed = True
                     self._repository.save_job(job)
+                self._execution_provider.release_job(job_id)
                 return self._repository.get_job(job_id) or job
         finally:
             self._release_terminal_job_lock(job_id, entry)
@@ -4339,13 +4397,20 @@ class MessageService:
             ),
         )
 
-    def _register_background_job_watch(self, job_id: str) -> None:
+    def _register_background_job_watch(self, job_id: str, *, resumed: bool = False) -> None:
+        # Every caller has just stored the job: from here on it may start.
+        self._execution_provider.job_saved(job_id)
         with self._job_monitor_lock:
             if job_id in self._job_monitor_unsubscribes:
                 return
             self._job_monitor_unsubscribes[job_id] = None
 
+        restored = 0
+
         def on_change(snapshot: ExecutionSnapshot) -> None:
+            nonlocal restored
+            if resumed:
+                restored = self._restore_steered_messages(job_id, restored)
             if not snapshot.status.is_terminal:
                 return
             try:

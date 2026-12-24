@@ -9,12 +9,14 @@
 # Usage: scripts/restart_when_idle.sh --url URL --service UNIT
 #          [--expect-commit PREFIX] [--max-wait SECONDS] [--poll SECONDS] [--system]
 #        scripts/restart_when_idle.sh --url URL --launchd LABEL ...   (macOS: launchctl kickstart)
+#        --wait-detached: also wait for agents that run outside the Bridge (docs/ejecutor.md).
+#                         Only needed to go back to a version that cannot reconnect to them.
 #
 # Exit: 0 a new process is healthy (and on --expect-commit); 124 never idle, nothing restarted;
 #       3 new process on another commit; 4 new process not healthy; 5 the restart did not happen; 2 bad usage.
 set -euo pipefail
 
-URL="" SERVICE="" LAUNCHD="" EXPECT="" MAX_WAIT=86400 POLL=10 SCOPE=user
+URL="" SERVICE="" LAUNCHD="" EXPECT="" MAX_WAIT=86400 POLL=10 SCOPE=user DETACHED=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --url) URL="$2"; shift 2 ;;
@@ -23,6 +25,7 @@ while [[ $# -gt 0 ]]; do
     --max-wait) MAX_WAIT="$2"; shift 2 ;;
     --poll) POLL="$2"; shift 2 ;;
     --system) SCOPE=system; shift ;;
+    --wait-detached) DETACHED=1; shift ;;
     --launchd) LAUNCHD="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -32,6 +35,10 @@ done
 log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"; }
 field() {
   python3 -c 'import json,sys; v=json.load(sys.stdin).get(sys.argv[1]); print(str(v).lower() if isinstance(v,bool) else v)' "$1"
+}
+# Trabajos que frenan el reinicio. Los que corren aparte siguen solos: se cuentan sólo si se pidió.
+busy() {
+  python3 -c 'import json,sys; s=json.load(sys.stdin); print(int(s["active_job_count"]) + (int(s.get("detached_job_count") or 0) if sys.argv[1] else 0))' "$DETACHED" 2>/dev/null
 }
 drain() {
   curl -fsS -m 30 -X POST -H 'Content-Type: application/json' \
@@ -60,7 +67,7 @@ pid() {
 deadline=$((SECONDS + MAX_WAIT))
 while :; do
   (( SECONDS < deadline )) || { log "timeout waiting for idle; nothing restarted"; exit 124; }
-  active="$(curl -fsS -m 30 "$URL/maintenance/drain" | field active_job_count || echo unknown)"
+  active="$(curl -fsS -m 30 "$URL/maintenance/drain" | busy || echo unknown)"
   if [[ "$active" != "0" ]]; then
     { mkdir -p "${FLAG%/*}" && echo "$active" > "$FLAG"; } || true   # Cuántos quedan: si sólo queda lo automático, el regulador lo pausa.
     sleep "$POLL"; continue
@@ -75,7 +82,7 @@ while :; do
   fi
   ready=false
   for _ in 1 2 3 4 5 6; do
-    [[ "$(field ready_to_restart <<<"$status")" == "true" ]] && { ready=true; break; }
+    [[ "$(field ready_to_restart <<<"$status")" == "true" && "$(busy <<<"$status")" == "0" ]] && { ready=true; break; }
     sleep "$STEP"
     status="$(curl -fsS -m 30 "$URL/maintenance/drain" || echo '{}')"
   done
