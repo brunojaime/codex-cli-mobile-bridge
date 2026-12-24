@@ -92,8 +92,9 @@ def test_phone_heard_clear_voice_so_it_is_transcribed(drop_log: Path) -> None:
     sid = service.open()
     text = service.finish(sid, b"\x01\x00" * 16000, client_voiced_ms=900)
     assert text == "Lo último que te pedí" and calls
-    entry = _entries(drop_log)[-1]
-    assert entry["reason"] == "audio_disagree_kept" and entry["dropped"] is False
+    entries = _entries(drop_log)
+    assert [e["reason"] for e in entries] == ["audio_disagree_kept", "brief_kept"]
+    assert not any(e["dropped"] for e in entries)
 
 
 def test_phone_heard_clear_voice_but_whisper_made_it_up(drop_log: Path) -> None:

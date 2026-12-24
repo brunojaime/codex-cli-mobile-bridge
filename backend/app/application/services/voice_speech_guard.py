@@ -12,7 +12,14 @@ Dos filtros, sólo para turnos hablados (lo escrito a mano pasa siempre):
    voz. Si no hay, no se transcribe ni se manda nada.
 2. Después de transcribir, si el texto es sólo una de esas frases, se descarta.
 
-En ambos casos se levanta :class:`NoSpeechError` (``ValueError`` con el texto
+3. Con ruido Whisper también inventa frases sueltas que no están en ninguna lista
+   («Y listo.», «Y 19», «��antically»). Se reconocen porque él mismo informa que
+   no está seguro (ver :func:`_unsure`): si el Bridge no
+   encontró voz tiene que estar seguro; si la encontró, sólo se descarta cuando
+   falló en todos los intentos. Los
+   umbrales salen de ruido y frases reales (docs/llamada-fin-de-habla.md).
+
+En todos los casos se levanta :class:`NoSpeechError` (``ValueError`` con el texto
 ``no_speech``): las rutas responden 422 ``{"detail": "no_speech"}`` y la app
 muestra «No escuché nada» y sigue escuchando, sin turno para el rol.
 
@@ -25,7 +32,7 @@ Frases cortas reales: «Gracias», «Chau», «Nos vemos» dichas con voz clara
 (``AMBIGUOUS_MIN_SPEECH_MS`` de voz o más) pasan; sólo se descartan cuando casi
 no hubo voz. Si el teléfono midió voz clara y el Bridge no la encuentra (por
 ejemplo voz baja con ganancia automática), se transcribe igual y sólo se
-descarta si el texto es ruido.
+descarta si el texto es ruido o el transcriptor no está seguro.
 """
 from __future__ import annotations
 
@@ -47,6 +54,17 @@ SAMPLE_RATE = 16_000
 MIN_SPEECH_MS = 200
 # «Gracias», «Chau»… con al menos esta voz son de Bruno, no inventadas.
 AMBIGUOUS_MIN_SPEECH_MS = 300
+# Con menos voz que esto se anotan los números aunque el turno pase.
+BRIEF_SPEECH_MS = 600
+# Sin voz encontrada, el transcriptor tiene que estar seguro de lo que oyó.
+SURE_MIN_LOGPROB = -0.9
+SURE_MAX_TEMPERATURE = 0.4
+# Whisper repite con más azar cuando no le cierra: 1.0 es el último intento.
+FAILED_TEMPERATURE = 1.0
+FAILED_LOGPROB = -1.0
+# Lo que queda cuando el modelo escribe bytes que no forman una letra.
+BROKEN_CHARACTER = "\ufffd"
+BROKEN_MAX_WORDS = 3
 # El teléfono midió al menos esta voz humana: no se descarta sin transcribir.
 CLIENT_CLEAR_VOICE_MS = 500
 
@@ -120,7 +138,33 @@ def normalize_transcript(text: str) -> str:
 
 def is_noise_transcript(text: str) -> bool:
     key = normalize_transcript(text)
-    return not key or key in NOISE_TRANSCRIPTS
+    if not key or key in NOISE_TRANSCRIPTS or _unsure(text, None):
+        return True
+    return BROKEN_CHARACTER in text and len(key.split()) <= BROKEN_MAX_WORDS
+
+
+def _unsure(text: str, report: "SpeechReport | None") -> bool:
+    """The transcriber itself says it is guessing (noise, a murmur).
+
+    Without its confidence (typed text, other transcribers) nothing is dropped.
+    """
+    logprob = getattr(text, "avg_logprob", None)
+    temperature = getattr(text, "temperature", None)
+    if logprob is None or temperature is None:
+        return False
+    if temperature >= FAILED_TEMPERATURE and logprob < FAILED_LOGPROB:
+        return True
+    if report is None or report.has_speech is not False:
+        return False
+    return logprob < SURE_MIN_LOGPROB or temperature > SURE_MAX_TEMPERATURE
+
+
+def _is_brief(report: "SpeechReport | None") -> bool:
+    return (
+        report is not None
+        and report.has_speech is not None
+        and report.speech_ms < BRIEF_SPEECH_MS
+    )
 
 
 def check_transcript(
@@ -133,16 +177,37 @@ def check_transcript(
     """Return the transcript, or raise :class:`NoSpeechError` if it is noise.
 
     A short real phrase («Gracias», «Chau») passes when the audio had clear
-    voice ([speech_ms] ≥ ``AMBIGUOUS_MIN_SPEECH_MS``).
+    voice ([speech_ms] ≥ ``AMBIGUOUS_MIN_SPEECH_MS``). A guess of the
+    transcriber does not pass; pass its text as it came, with the confidence.
     """
+    confidence = {
+        "avg_logprob": getattr(text, "avg_logprob", None),
+        "temperature": getattr(text, "temperature", None),
+    }
+    unsure = _unsure(text, report)
+    broken = is_noise_transcript(text) and BROKEN_CHARACTER in text
+    text = text.replace(BROKEN_CHARACTER, "").strip()
     if speech_ms is None and report is not None:
         speech_ms = report.speech_ms
     key = normalize_transcript(text)
+    words = len(key.split())
+    if unsure or broken:
+        log_drop(
+            "transcript_unsure" if unsure else "transcript_broken",
+            route=route, report=report, words=words, **confidence,
+        )
+        raise NoSpeechError("transcript")
     if key and key in AMBIGUOUS_TRANSCRIPTS and (speech_ms or 0) >= AMBIGUOUS_MIN_SPEECH_MS:
         return text
     if is_noise_transcript(text):
-        log_drop("transcript_noise", route=route, report=report, words=len(key.split()))
+        log_drop("transcript_noise", route=route, report=report, words=words, **confidence)
         raise NoSpeechError("transcript")
+    if _is_brief(report):
+        # Pasó con poca voz: si resulta inventado, acá quedan sus números.
+        log_drop(
+            "brief_kept", route=route, report=report, words=words, dropped=False,
+            **confidence,
+        )
     return text
 
 
@@ -294,6 +359,7 @@ DROP_LOG_MAX_BYTES = 2_000_000
 _ALLOWED_FIELDS = {
     "duration_ms", "speech_ms", "level_db", "peak_db", "words", "client_voiced_ms",
     "voiced_ms", "recorded_ms", "noise_floor_db", "app_build", "mode", "detail",
+    "avg_logprob", "temperature",
 }
 
 
@@ -311,7 +377,7 @@ def _clean_value(value):
     if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, (int, float)):
-        return round(float(value), 1) if isinstance(value, float) else value
+        return round(float(value), 2) if isinstance(value, float) else value
     return str(value)[:40]
 
 

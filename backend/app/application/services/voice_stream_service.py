@@ -23,6 +23,7 @@ from typing import Callable
 from uuid import uuid4
 
 from backend.app.application.services.voice_speech_guard import (
+    BROKEN_CHARACTER,
     check_speech,
     check_transcript,
     is_noise_transcript,
@@ -125,7 +126,7 @@ class VoiceStreamService:
             client_voiced_ms=client_voiced_ms, route="stream",
         )
         return check_transcript(
-            self._transcribe_pcm(audio).strip(), report=report, route="stream"
+            self._transcribe_pcm(audio), report=report, route="stream"
         )
 
     def cancel(self, stream_id: str) -> None:
@@ -164,13 +165,13 @@ class VoiceStreamService:
                     return
                 audio = bytes(stream.audio)
             try:
-                text = self._transcribe_pcm(audio).strip()
+                text = self._transcribe_pcm(audio)
             except Exception as exc:  # partials are best effort
                 logger.info("partial transcription failed: %s", type(exc).__name__)
                 text = None
             with self._lock:
                 if text and not is_noise_transcript(text):
-                    stream.partial = text
+                    stream.partial = text.replace(BROKEN_CHARACTER, "").strip()
                 stream.partial_bytes = len(audio)
         finally:
             stream.partial_running = False
