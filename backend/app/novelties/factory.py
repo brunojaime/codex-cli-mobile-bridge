@@ -25,6 +25,7 @@ class Factory:
     def __init__(self, *, host: Callable[[], str], brief: Callable[[str], dict], run: Callable[..., str] = _ssh) -> None:
         self._host, self._brief, self._run = host, brief, run
         self._seen: list[dict] = []
+        self._full = False
 
     def _call(self, command: str, feed: dict | None = None) -> dict:
         try:
@@ -41,7 +42,11 @@ class Factory:
     # -- lo que usa el regulador ---------------------------------------------------------
     def launch(self, item: dict) -> str:
         """La clave es el id del trabajo: pedirlo dos veces no arma dos."""
-        id = self._id(self._call("pedir", self._brief(item["id"]) | {"clave": item["id"]})["id"])
+        try:
+            id = self._id(self._call("pedir", self._brief(item["id"]) | {"clave": item["id"]})["id"])
+        except RuntimeError as exc:
+            self._full = "ya se está armando" in str(exc)
+            raise
         self._note(id, "researching")
         return id
 
@@ -66,9 +71,14 @@ class Factory:
     def refresh(self) -> None:
         """Pregunta cómo va. Si no contesta, vale lo último que se supo: una red caída no es un trabajo terminado."""
         try:
-            self._seen = self._call("estado")["enlatados"]
+            seen = self._call("estado")
+            self._seen, self._full = seen["enlatados"], seen.get("lugar") is False
         except (RuntimeError, ValueError, KeyError):
             return
+
+    def full(self) -> str:
+        """Por qué no entra otro ahora. Lo dice la fábrica: también arma los que se piden sin pasar por acá."""
+        return "Espera a que termine alguno de los que está armando la fábrica." if self._full else ""
 
     def board(self) -> list[dict]:
         return [{"id": e["id"], "status": STATUS.get(e["status"], WORKING), "summary": clean(str(e.get("nota") or ""), 300), "sessions": [str(s) for s in e.get("sesiones") or []]} for e in self._seen]

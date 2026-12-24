@@ -20,8 +20,8 @@ Todo esto a la vez; si no, `GET /voice/budget` → `busqueda.por_que_no_arranca`
 
 | Condición | Valor | Por qué |
 |---|---|---|
-| Trabajos esperando | 2 o menos | Son los que corren a la vez: con más, ya hay qué hacer |
-| Puntos libres **después** de lo que está en la cola | 3 | 2 de una búsqueda más 1 para empezar a armar lo que encuentre |
+| Trabajos que podrían salir y esperan | 2 o menos | Son los que corren a la vez: con más, ya hay qué hacer. Lo que espera a otro (la fábrica llena, la misma app) no cuenta ni aparta puntos |
+| Puntos libres **después** de lo que está en la cola | Lo medido de una búsqueda y un trabajo chico; 3 como mucho | Uno grande aparta hasta media jornada: lleva varios días |
 | Desde la anterior | Nada: sale apenas termina | Bruno, 23/12: mientras sobre cupo, sigue. Siempre una sola a la vez |
 | Si no dejó nada | No espera: cambia de terreno | Los terrenos de las que no dejaron nada quedan vedados para la siguiente |
 | Si se cortó sin entregar | 15 y 30 min, 1, 2 y 4 h; después, una por día | Es un error, no falta de ideas. Vuelve a cero con la primera que entrega |

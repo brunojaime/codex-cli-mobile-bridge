@@ -334,8 +334,9 @@ class Hunt:
         waiting, room = self._governor.spare()
         if waiting > int(rule["cola_corta"]):
             return f"Hay {waiting} trabajos esperando en la cola: busco cuando queden {rule['cola_corta']} o menos."
-        if room < float(rule["minimo"]):
-            return f"Después de lo que ya está en la cola quedan {max(0.0, room):.1f} puntos: para buscar y empezar a armar hacen falta {float(rule['minimo']):.0f}."
+        need = min(float(rule["minimo"]), max(.3, self._governor.usual("medio")) + max(.3, self._governor.usual("chico")))  # Con lo ya medido, no con lo supuesto.
+        if room < need:
+            return f"Después de lo que ya está en la cola quedan {max(0.0, room):.1f} puntos: para buscar y empezar a armar hacen falta {need:.1f}."
         again = self._next()
         if again and self._now() < again:
             return f"{self._failed()} sin entregar nada: pruebo de nuevo el {again.astimezone(ART):%d/%m a las %H:%M}."
@@ -713,8 +714,9 @@ class Hunt:
         """Por qué un enlatado no puede empezar ahora: uno por vez, y sólo los que Bruno habilitó."""
         if self.factory is None:
             return "La fábrica de enlatados no está conectada."
-        if any(json.loads(i["body"])["donde"] == CANNED for i in self._rows("SELECT body FROM ideas WHERE state=?", QUEUED)):
-            return "Se está armando otro enlatado: van de a uno."
+        first = next((i for i in self._rows("SELECT id, title, body FROM ideas WHERE state=?", QUEUED) if json.loads(i["body"])["donde"] == CANNED), None)
+        if first:
+            return "Se está armando otro enlatado: van de a uno." if self._governor.state(first["id"]) == "corriendo" else f"Primero va «{first['title']}», que está en la cola: van de a uno."
         if int(self._meta("enlatados") or 0) >= int(self.rule()["enlatados"]):
             return "Espera a que Bruno decida cada cuánto armar enlatados."
         return ""
