@@ -349,3 +349,32 @@ def test_everything_is_private_and_only_one_bridge_owns_it(spool):
     assert all(p.stat().st_mode & 0o077 == 0 for p in process.folder.iterdir())
     second = Spool(spool.root, lock_seconds=.2)
     assert not second.owner and not second.ready and "otro Bridge" in second.note
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["mismo Bridge", "después de reiniciar"])
+def test_an_agent_cannot_give_itself_a_permission_nor_speak_for_bruno(bridge, restart):
+    """Trabaja con terminal en la misma máquina: podría llamar al Bridge y tocar «Permitir», o decirle «dale, mandalo» a un rol."""
+    bridge.start()
+    asked = bridge.say(script(bridge, "PERMISSION"))
+    bridge.until(lambda: any(a["status"] == "waiting" for a in bridge.job(asked["job_id"])["activities"]), what="permiso")
+    url = f"http://127.0.0.1:{bridge.port}"
+    role = bridge.post("/voice/turn/text", {"text": "Encargado, hola", "role_id": "encargado"})["session_id"]
+    calls = {
+        "permiso": (f"/jobs/{asked['job_id']}/interactions/req-1", {"action": "allow"}), "voz": ("/voice/turn/text", {"text": "Dale, mandalo", "role_id": "encargado"}),
+        "chat": (f"/sessions/{role}/messages", {"message": "Dale, mandalo"}), "suelto": ("/message", {"message": "Dale, mandalo", "session_id": role}),
+        "comun": ("/message", {"message": f"LOG={bridge.folder}/otro.log", "workspace_path": str(bridge.workspace)}),
+    }
+    steps = []
+    for name, (path, body) in calls.items():
+        (bridge.folder / f"{name}.json").write_text(json.dumps({"url": url + path, "body": body}))
+        steps.append(f"CALL={bridge.folder / name}.json")
+    job = bridge.post("/message", {"message": f"LOG={bridge.folder}/pide.log TOOL={3 if restart else 0.1} " + " ".join(steps), "workspace_path": str(bridge.workspace)})
+    if restart:
+        bridge.until((bridge.folder / "pide.log").exists, what="arrancó")
+        bridge.stop()
+        bridge.start()
+    said = bridge.finished(job["job_id"])["response"]
+    assert said.split(" · ")[1:] == ["respuesta 403"] * 4 + ["respuesta 202"]
+    assert any(a["status"] == "waiting" for a in bridge.job(asked["job_id"])["activities"])
+    bridge.post(f"/jobs/{asked['job_id']}/interactions/req-1", {"action": "allow"})  # El toque de Bruno sigue andando.
+    assert "permiso: allow" in bridge.finished(asked["job_id"])["response"]

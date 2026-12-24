@@ -55,7 +55,7 @@ class IntakePayload(BaseModel):
     codex_options: CodexRunOptionsRequest | None = None
 
 
-def build_message_outbox_router(get_container, validate_options):
+def build_message_outbox_router(get_container, validate_options, check_caller):
     router = APIRouter(prefix="/message-outbox")
 
     @router.post("/{submission_id}", status_code=202)
@@ -73,6 +73,7 @@ def build_message_outbox_router(get_container, validate_options):
             payload = IntakePayload.model_validate_json(payload_json)
         except ValidationError:
             raise HTTPException(422, "Contenido de envío inválido.")
+        await check_caller(container, payload.session_id)
         try:
             if payload.kind == "text" and not payload.message.strip():
                 raise HTTPException(422, "El texto está vacío.")

@@ -1,11 +1,12 @@
 """Claude simulado para reinicios: sigue el guion que viene en el mensaje y anota cada renglón que recibe.
 
 LOG=<archivo> obligatorio. Pasos: STREAM=<n> (n partes de 0,1 s), TOOL=<s> (herramienta que tarda), STEER (espera
-un mensaje agregado), PERMISSION (pide permiso y espera). Al final responde y espera que le cierren la entrada.
+un mensaje agregado), PERMISSION (pide permiso y espera), CALL=<archivo> (pide lo que dice ahí, {url, body}, desde un comando). Al final responde y espera que le cierren la entrada.
 """
 
 import json
 import re
+import subprocess
 import sys
 import time
 
@@ -40,7 +41,7 @@ def echo(payload):
 
 
 emit({"type": "system", "subtype": "init"})
-for step, value in re.findall(r"\b(STREAM|TOOL|STEER|PERMISSION)(?:=([\d.]+))?", text):
+for step, value in re.findall(r"\b(STREAM|TOOL|STEER|PERMISSION|CALL)(?:=([\d.]+(?!\S)|/\S+))?", text):
     if step == "STREAM":
         emit({"type": "stream_event", "event": {"type": "message_start"}})
         answer.append(" ".join(f"parte{i}" for i in range(int(value))))
@@ -57,6 +58,12 @@ for step, value in re.findall(r"\b(STREAM|TOOL|STEER|PERMISSION)(?:=([\d.]+))?",
         got = read()
         echo(got)
         answer.append("agregado: " + got["message"]["content"][0]["text"])
+    elif step == "CALL":
+        with open(value) as f:
+            call = json.load(f)
+        done = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST", call["url"], "-H", "Content-Type: application/json", "-d", json.dumps(call["body"])],
+                              capture_output=True, text=True)
+        answer.append(f"respuesta {done.stdout}")
     else:
         emit({"type": "control_request", "request_id": "req-1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm x"}, "description": "Borrar"}})
         got = read()
