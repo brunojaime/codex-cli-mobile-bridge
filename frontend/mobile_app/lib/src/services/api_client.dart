@@ -2731,7 +2731,9 @@ class ApiClient {
 
   /// Live voice: null when this Bridge has no streaming (older backend).
   Future<String?> openVoiceStream() async {
-    final response = await _client.post(Uri.parse('$baseUrl/voice/stream'));
+    final response = await _client
+        .post(Uri.parse('$baseUrl/voice/stream'))
+        .timeout(const Duration(seconds: 15));
     if (response.statusCode == 404 || response.statusCode == 405) return null;
     if (response.statusCode != 201) {
       throw VoiceTurnException(response.statusCode, response.body);
@@ -2746,7 +2748,7 @@ class ApiClient {
       Uri.parse('$baseUrl/voice/stream/${Uri.encodeComponent(streamId)}/audio'),
       headers: const <String, String>{'Content-Type': 'application/octet-stream'},
       body: pcm,
-    );
+    ).timeout(const Duration(seconds: 15));
     if (response.statusCode != 200) {
       throw VoiceTurnException(response.statusCode, response.body);
     }
@@ -2778,7 +2780,7 @@ class ApiClient {
       uri,
       headers: const <String, String>{'Content-Type': 'application/octet-stream'},
       body: pcm,
-    );
+    ).timeout(const Duration(seconds: 90));
     if (response.statusCode != 202) {
       throw VoiceTurnException(response.statusCode, response.body);
     }
@@ -2887,8 +2889,8 @@ class ApiClient {
     }
     request.files.add(await _multipartFileFromXFile('audio', audioFile,
         fallbackName: 'voice-turn.wav'));
-    final streamedResponse = await _client.send(request);
-    final response = await http.Response.fromStream(streamedResponse);
+    final response = await _client.send(request).then(http.Response.fromStream)
+        .timeout(const Duration(minutes: 3));
     if (response.statusCode != 202) {
       throw VoiceTurnException(response.statusCode, response.body);
     }
