@@ -365,6 +365,7 @@ from backend.app.application.services.voice_speech_guard import (
 )
 from backend.app.application.services.permission_desk import PermissionDesk
 from backend.app.application.services.voice_delegation_service import is_quiet
+from backend.app.novelties.agenda import PendingCalendar
 from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, permission_push, permission_push_off, push_event
 from backend.app.novelties.inbox import BadNews
 from backend.app.novelties.radar import GUIDE as RADAR_GUIDE, BadCard, Radar
@@ -8347,6 +8348,7 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
     desk.radar = _start_radar(container, desk)
     desk.hunt = _start_hunt(container, desk)
     desk.fixes = _start_fixes(container, desk, delegation)
+    desk.agenda = _start_agenda(container, desk)
     service.attach_news(desk)
 
     def loop() -> None:
@@ -8358,6 +8360,25 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
                 logging.getLogger(__name__).exception("news tick failed")
 
     Thread(target=loop, name="voice-news", daemon=True).start()
+
+
+def _start_agenda(container: AppContainer, desk: NoveltyDesk) -> PendingCalendar:
+    """Los compromisos con fecha en Google Calendar. Sin «calendario_pendientes» en la configuración no hace nada. Va en su propio hilo:
+    si Google tarda o se corta, la memoria y los avisos siguen."""
+    agenda = PendingCalendar(memory=desk.memory, state=Path(container.settings.voice_mode_state_path).parent / "calendario-pendientes.json",
+                             config=desk._config, notify=desk.inbox.receive, now=desk._now)
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(20)
+            try:
+                if done := agenda.tick():
+                    logging.getLogger("novedades").info("calendario pendientes: %s", done)
+            except Exception:
+                logging.getLogger(__name__).exception("pending calendar tick failed")
+
+    Thread(target=loop, name="pending-calendar", daemon=True).start()
+    return agenda
 
 
 def _start_radar(container: AppContainer, desk: NoveltyDesk) -> Radar:
@@ -9132,6 +9153,15 @@ async def get_memory(sobre: str | None = Query(None, max_length=80), container: 
 @router.get("/voice/commitments")
 async def list_commitments(container: AppContainer = Depends(get_container)) -> dict:
     return {"compromisos": await run_in_threadpool(_news_desk(container).memory.commitments)}
+
+
+@router.get("/voice/commitments/calendario")
+async def pending_calendar(container: AppContainer = Depends(get_container)) -> dict:
+    """Whether the «Nienfos pendientes» calendar is up to date with the memory."""
+    agenda = _news_desk(container).agenda
+    if agenda is None:
+        raise HTTPException(status_code=404, detail="Este Bridge no tiene el calendario de pendientes.")
+    return agenda.status()
 
 
 @router.post("/voice/commitments", status_code=201)
