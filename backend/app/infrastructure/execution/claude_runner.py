@@ -10,14 +10,37 @@ import shlex
 import subprocess
 import threading
 from pathlib import Path
-from uuid import uuid4
+from uuid import NAMESPACE_OID, uuid4, uuid5
 
 from backend.app.domain.entities.job import JobStatus
 from backend.app.infrastructure.execution.claude_options import translate_options
-from backend.app.infrastructure.execution.activity import activity_item, entry
+from backend.app.infrastructure.execution.activity import activity_item, entry, record_time
 from backend.app.infrastructure.execution import claude_interactions
 from backend.app.infrastructure.execution.detached import ORPHAN_ERROR, DetachedProcess, write_line
 from backend.app.application.services import project_permissions
+
+ANSWER_SECONDS = 180.0  # Claude answers queued input right after a result: longer than this, stop waiting for it.
+NOTICE_SECONDS = 20.0   # The last background task ended: Claude normally opens a turn to tell what happened.
+SILENCE_SECONDS = 1800.0  # A later turn that says nothing at all for this long is not a turn: tools report every 30 s.
+
+
+class _Turn:
+    """What one job of the chat is getting from this Claude process."""
+
+    def __init__(self, job_id: str | None) -> None:
+        self.job_id = job_id     # None: its job is over (stopped, or answered before a restart); nobody is listening.
+        self.results: list[dict] = []
+        self.compaction: dict = {}
+        self.live = {"text": "", "prefix": "", "last_push": 0.0, "held": False}
+
+
+class _Guest(_Turn):
+    """A queued message of the same chat, handed to the Claude that is still waiting for its background tasks."""
+
+    def __init__(self, job_id: str, input_id: str, text: str) -> None:
+        super().__init__(job_id)
+        self.input_id, self.text = input_id, text
+        self.seen = False        # Claude took it: from here to the next result it is answering this.
 
 
 def run_claude(
@@ -33,15 +56,17 @@ def run_claude(
     workdir,
 ):
     process = None
-    result = None
-    results = []
-    input_state = {"closing": False, "watchdog": None}
+    main = _Turn(job_id)
+    guest: _Guest | None = None
+    input_state = {"closing": False, "timer": None}
     errors = []
     reader_errors = []
     native_id = provider_session_id
 
-    def update(**kwargs):
-        provider._set_state(job_id, provider_session_id=native_id, **kwargs)
+    def update(turn=None, **kwargs):
+        target = (turn or main).job_id
+        if target is not None:
+            provider._set_state(target, provider_session_id=native_id, **kwargs)
 
     try:
         process = provider.adopted_process(job_id)
@@ -72,12 +97,16 @@ def run_claude(
             if process is None:
                 return
 
-        live = {"text": "", "prefix": "", "last_push": 0.0, "held": False}
-        compaction: dict = {}
-        requests: dict[str, dict] = {}
+        requests: dict[str, tuple[str | None, dict]] = {}
         stdin_lock = threading.Lock()
+        pipe_lock = threading.Lock()
         # uuid -> text of steering messages Claude has not consumed yet.
         pending_steers: dict[str, str] = {}
+        # Of those, the ones the journal being re-read has not reached yet.
+        ahead: set[str] = set()
+        # What decides if the input stays open: is Claude in a turn, did it answer the
+        # request, which background tasks are alive and since when nothing happens.
+        flow = {"busy": True, "taken": False, "answered": False, "tasks": 0, "notice": False, "since": time.time(), "heard": time.monotonic()}
         detached = isinstance(process, DetachedProcess)
         if adopted:
             # What a previous Bridge sent counts from the start: an answer it is
@@ -87,12 +116,31 @@ def run_claude(
                 for steer_id, item in process.inputs.items()
                 if (item.get("meta") or {}).get("kind") == "steer"
             )
+            ahead.update(pending_steers)
+
+        def write(line, **kwargs):
+            with pipe_lock:
+                return write_line(process, line, **kwargs)
+
+        def speaker():
+            """The job Claude is answering right now."""
+            return guest if guest is not None and guest.seen else main
+
+        def owner(event):
+            """The job an event belongs to: what a subagent does stays with whoever launched it."""
+            turn = speaker()
+            parent = event.get("parent_tool_use_id")
+            if turn is not main and parent and any(
+                item["id"] == parent for item in provider.live_snapshot(main.job_id).activities
+            ):
+                return main
+            return turn
 
         def send(obj, *, id=None, meta=None):
             with stdin_lock:
                 if process.stdin is None or process.stdin.closed:
                     raise OSError("Claude input is closed.")
-                if not write_line(process, json.dumps(obj) + "\n", id=id, meta=meta, ack=detached):
+                if not write(json.dumps(obj) + "\n", id=id, meta=meta, ack=detached):
                     raise OSError("Claude input is closed.")
 
         def close_stdin_locked():
@@ -126,8 +174,7 @@ def run_claude(
                 known = detached and steer_id in process.inputs
                 if not known:
                     pending_steers[steer_id] = text
-                accepted = write_line(
-                    process,
+                accepted = write(
                     json.dumps(
                         {
                             "type": "user",
@@ -148,36 +195,189 @@ def run_claude(
                 return accepted
 
         def mark_consumed(event):
+            """Claude took one of the messages it had waiting."""
             blocks = (event.get("message") or {}).get("content")
             texts = [
                 str(block.get("text", ""))
                 for block in (blocks if isinstance(blocks, list) else [])
                 if isinstance(block, dict) and block.get("type") == "text"
             ]
+            boarded = None
             with stdin_lock:
                 if event.get("uuid") in pending_steers:
                     pending_steers.pop(event["uuid"], None)
                     return
-                for steer_id, text in list(pending_steers.items()):
-                    if text in texts:
-                        pending_steers.pop(steer_id, None)
-                        return
+                if guest is not None and not guest.seen and (
+                    event.get("uuid") == guest.input_id or guest.text in texts
+                ):
+                    guest.seen = True
+                    boarded = guest
+                else:
+                    for steer_id, text in list(pending_steers.items()):
+                        if text in texts:
+                            pending_steers.pop(steer_id, None)
+                            return
+            if boarded is None:
+                if event.get("isReplay"):
+                    flow["taken"] = True
+                return
+            queued = boarded.job_id
+            if not provider.board(job_id, queued, steer=steer, interrupt=lambda: interrupt(queued)):
+                boarded.job_id = None
+                if provider._is_cancelled(queued) and not (detached and process.replaying):
+                    interrupt(queued)
+                return
+            update(boarded, status=JobStatus.RUNNING, phase="Claude working", latest_activity="Claude took the message.")
 
-        def finish_or_wait_for_steers(event):
+        def interrupt(queued):
+            """Stop only the answer in progress: the process and its background tasks go on."""
+            interrupt_id = f"interrupt-{queued}"
+            try:
+                with stdin_lock:
+                    write(
+                        json.dumps({"type": "control_request", "request_id": interrupt_id, "request": {"subtype": "interrupt"}}) + "\n",
+                        id=interrupt_id,
+                        meta={"kind": "interrupt", "job_id": queued},
+                    )
+            except (OSError, ValueError):
+                pass
+
+        def take_result(event):
+            nonlocal guest
+            turn = speaker()
+            turn.results.append(event)
+            if str(event.get("result") or "").strip():
+                turn.live["prefix"] += str(event["result"]).strip() + "\n\n"
+            turn.live["text"] = ""
+            if (event.get("origin") or {}).get("kind") in (None, "human") or flow["taken"]:
+                # A resumed chat first closes the tasks its last process left behind,
+                # with an empty result that does not answer the request.
+                flow["answered"] = True
+            quiet(busy=False)
+            if turn is main:
+                return
             with stdin_lock:
-                results.append(event)
-                if not pending_steers:
+                if any(steer_id not in ahead for steer_id in pending_steers):
+                    return
+                guest = None
+            finish_guest(turn)
+
+        def finish_guest(turn, error=None):
+            if turn.job_id is None or provider._is_cancelled(turn.job_id):
+                provider.leave(turn.job_id)
+                return
+            try:
+                if error:
+                    raise RuntimeError(error)
+                _conclude(provider, turn, update)
+            except RuntimeError as exc:
+                update(turn, status=JobStatus.FAILED, phase="Failed", error=str(exc))
+            finally:
+                provider.leave(turn.job_id)
+
+        def quiet(**changes):
+            """Something happened: note it and from when Claude is quiet."""
+            flow.update(changes, since=record_time.at or time.time())
+
+        def arm(seconds):
+            """Close the input after this long, unless something else is decided first. Closing never stops Claude."""
+
+            def ring():
+                with stdin_lock:
+                    if input_state["timer"] is not timer:
+                        return
+                    left = SILENCE_SECONDS - (time.monotonic() - flow["heard"])
+                    if flow["busy"] and left > 0:
+                        arm(left)
+                    else:
+                        close_stdin_locked()
+
+            timer = threading.Timer(seconds, ring)
+            timer.daemon = True
+            input_state["timer"] = timer
+            timer.start()
+
+        def settle():
+            """With Claude quiet, decide if its input stays open, for how long, or closes so it can exit."""
+            if detached and process.replaying:
+                return  # What happened before a restart is already decided; see on_live.
+            with stdin_lock:
+                if input_state["timer"] is not None:
+                    input_state["timer"].cancel()
+                    input_state["timer"] = None
+                if input_state["closing"] or process.stdin is None or process.stdin.closed:
+                    return
+                if flow["busy"]:
+                    if flow["answered"]:
+                        arm(SILENCE_SECONDS)
+                    return
+                if pending_steers or guest is not None or not flow["answered"]:
+                    seconds = ANSWER_SECONDS
+                elif flow["tasks"]:
+                    seconds = provider._claude_background_seconds - (time.time() - flow["since"])
+                elif flow["notice"]:
+                    seconds = NOTICE_SECONDS
+                else:
+                    seconds = 0
+                if seconds <= 0:
                     # The turn is over and nothing is waiting: closing stdin
                     # lets Claude exit.
                     close_stdin_locked()
                     return
-                if input_state["watchdog"] is None:
-                    # Claude answers queued input right after a result; never
-                    # leave the process waiting forever if it does not.
-                    timer = threading.Timer(180, close_stdin)
-                    timer.daemon = True
-                    input_state["watchdog"] = timer
-                    timer.start()
+                arm(seconds)
+            if flow["tasks"]:
+                threading.Thread(target=invite, daemon=True).start()
+
+        def invite():
+            """Give Claude the next queued message of this chat instead of leaving it waiting for the background tasks."""
+            nonlocal guest
+            with stdin_lock:
+                if (
+                    guest is not None
+                    or not flow["answered"]
+                    or not flow["tasks"]
+                    or input_state["closing"]
+                    or process.stdin is None
+                    or process.stdin.closed
+                    or process.poll() is not None
+                    or (detached and process.replaying)
+                ):
+                    return
+                queued = provider.next_in_line(job_id)
+                if queued is None:
+                    return
+                try:
+                    input_id = str(uuid5(NAMESPACE_OID, queued.job_id))
+                    next_command, line = _build_request(
+                        provider,
+                        queued.message,
+                        image_paths=queued.image_paths,
+                        native_id=None,
+                        model=queued.model,
+                        codex_options=queued.codex_options,
+                        workdir=queued.workdir,
+                        uuid=input_id,
+                    )
+                except Exception:
+                    return  # It fails on its own turn, where the error reaches the chat.
+                if queued.workdir != workdir or not _same_command(next_command, process.args):
+                    return  # Another model, permission mode or brake: it needs its own process.
+                text = json.loads(line)["message"]["content"][0]["text"]
+                invited = guest = _Guest(queued.job_id, input_id, text)
+            try:
+                accepted = write(
+                    line,
+                    id=invited.input_id,
+                    meta={"kind": "turn", "job_id": invited.job_id, "text": text},
+                    ack=True,
+                )
+            except (OSError, ValueError):
+                accepted = False
+            if not accepted:
+                with stdin_lock:
+                    if guest is invited and not invited.seen:
+                        guest = None
+                        input_state["closing"] = True  # Nobody reads that input any more.
 
         def handle_control_request(event):
             request_id = str(event.get("request_id") or "")
@@ -198,7 +398,8 @@ def run_claude(
             if parent := event.get("parent_tool_use_id") or request.get("parent_tool_use_id"):
                 activity["parent_id"] = str(parent)
 
-            requests[request_id] = activity
+            turn = owner(event)
+            requests[request_id] = (turn.job_id, activity)
 
             def respond(decision):
                 payload, label, status = claude_interactions.build_response(
@@ -217,17 +418,19 @@ def run_claude(
                     meta={"kind": "control", "request_id": request_id, "label": label, "status": status},
                 )
                 provider._record_activity(
-                    job_id, {**activity, "status": status, "resolution": label}
+                    turn.job_id, {**activity, "status": status, "resolution": label}
                 )
                 update(
+                    turn,
                     status=JobStatus.RUNNING,
                     phase="Claude working",
                     latest_activity=label,
                 )
 
-            provider.register_interaction(job_id, request_id, respond)
-            provider._record_activity(job_id, dict(activity))
+            provider.register_interaction(turn.job_id, request_id, respond)
+            provider._record_activity(turn.job_id, dict(activity))
             update(
+                turn,
                 status=JobStatus.RUNNING,
                 phase="Waiting for you",
                 latest_activity=activity["title"],
@@ -235,40 +438,52 @@ def run_claude(
 
         def on_input(item, delivered):
             """Something a previous Bridge sent, at its exact place in the conversation."""
+            nonlocal guest
             meta = item.get("meta") or {}
             if item.get("op") == "stop" and item.get("why") == "cancel":
                 provider.mark_cancelled(job_id)
             elif meta.get("kind") == "steer":
-                if not delivered:
-                    with stdin_lock:
+                with stdin_lock:
+                    ahead.discard(item["id"])
+                    if not delivered:
                         pending_steers.pop(item["id"], None)
-                    return
-                provider.record_steer(job_id, item["id"], meta)
+                        return
+                provider.record_steer(speaker().job_id or job_id, item["id"], meta)
+            elif meta.get("kind") == "turn":
+                with stdin_lock:
+                    if delivered and (guest is None or guest.input_id != item["id"]):
+                        guest = _Guest(meta["job_id"], item["id"], meta["text"])
+            elif meta.get("kind") == "interrupt":
+                if provider.has_job(meta["job_id"]):
+                    provider.mark_cancelled(meta["job_id"])
             elif meta.get("kind") == "control":
-                provider.drop_interaction(job_id, meta["request_id"])
-                activity = requests.get(meta["request_id"])
+                asked_by, activity = requests.get(meta["request_id"], (None, None))
+                provider.drop_interaction(asked_by, meta["request_id"])
                 if activity is not None:
                     provider._record_activity(
-                        job_id, {**activity, "status": meta["status"], "resolution": meta["label"]}
+                        asked_by, {**activity, "status": meta["status"], "resolution": meta["label"]}
                     )
-                    update(status=JobStatus.RUNNING, phase="Claude working", latest_activity=meta["label"])
+                    update(speaker(), status=JobStatus.RUNNING, phase="Claude working", latest_activity=meta["label"])
 
         def on_live():
-            if live["held"]:
-                push_live(force=True)  # Re-reading goes faster than the live pace.
+            if speaker().live["held"]:
+                push_live(speaker(), force=True)  # Re-reading goes faster than the live pace.
             provider.replay_done(job_id)
+            settle()
 
         if detached:
             process.on_input = on_input
             process.on_live = on_live
 
-        def push_live(force=False):
+        def push_live(turn, force=False):
+            live = turn.live
             now = time.monotonic()
             live["held"] = not force and now - live["last_push"] < 0.08
             if live["held"]:
                 return
             live["last_push"] = now
             update(
+                turn,
                 status=JobStatus.RUNNING,
                 phase="Claude responding",
                 response=live["prefix"] + live["text"],
@@ -276,7 +491,7 @@ def run_claude(
             )
 
         def read_stdout():
-            nonlocal result, native_id
+            nonlocal native_id
             try:
                 for line in process.stdout:
                     try:
@@ -285,16 +500,24 @@ def run_claude(
                         continue
                     if not isinstance(event, dict):
                         continue
+                    flow["heard"] = time.monotonic()
                     if event.get("session_id"):
                         native_id = "claude:" + event["session_id"]
                     kind = event.get("type")
+                    top_level = not event.get("parent_tool_use_id")
+                    if not flow["busy"] and top_level and (
+                        kind in ("stream_event", "assistant", "user") or event.get("subtype") == "init"
+                    ):
+                        quiet(busy=True, notice=False)
+                        settle()
                     if kind == "control_request":
                         handle_control_request(event)
                         continue
                     if kind == "control_cancel_request":
                         request_id = str(event.get("request_id") or "")
-                        if provider.drop_interaction(job_id, request_id):
-                            snapshot = provider.live_snapshot(job_id)
+                        asked_by = requests.get(request_id, (job_id, None))[0]
+                        if provider.drop_interaction(asked_by, request_id):
+                            snapshot = provider.live_snapshot(asked_by)
                             previous = next(
                                 (
                                     item
@@ -305,7 +528,7 @@ def run_claude(
                             )
                             if previous is not None:
                                 provider._record_activity(
-                                    job_id,
+                                    asked_by,
                                     {
                                         **previous,
                                         "status": "cancelled",
@@ -316,26 +539,33 @@ def run_claude(
                     if kind == "stream_event":
                         stream = event.get("event") or {}
                         stream_type = stream.get("type")
-                        if event.get("parent_tool_use_id"):
+                        if not top_level:
                             continue
+                        turn = speaker()
+                        live = turn.live
                         if stream_type == "message_start":
                             live["text"] = ""
                         elif stream_type == "content_block_delta":
                             delta = stream.get("delta") or {}
                             if delta.get("type") == "text_delta":
                                 live["text"] += delta.get("text", "")
-                                push_live()
+                                push_live(turn)
                         elif stream_type in ("content_block_stop", "message_stop"):
                             if live["text"]:
-                                push_live(force=True)
+                                push_live(turn, force=True)
                         continue
                     if kind == "result":
-                        result = event
-                        if str(event.get("result") or "").strip():
-                            live["prefix"] += str(event["result"]).strip() + "\n\n"
-                        live["text"] = ""
-                        finish_or_wait_for_steers(event)
+                        take_result(event)
+                        settle()
+                        if flow["tasks"] and not input_state["closing"]:
+                            update(
+                                status=JobStatus.RUNNING,
+                                response=main.live["prefix"].strip() or None,
+                                latest_activity="Claude answered and waits for background tasks.",
+                            )
                     elif kind == "assistant":
+                        turn = owner(event)
+                        live = turn.live
                         message_id = str(event.get("message", {}).get("id") or uuid4())
                         parent_id = event.get("parent_tool_use_id")
                         content = (event.get("message") or {}).get("content")
@@ -347,7 +577,7 @@ def run_claude(
                             live["held"] = False
                             if block.get("type") == "text":
                                 provider._record_activity(
-                                    job_id,
+                                    turn.job_id,
                                     entry(
                                         f"{message_id}-{block_index}",
                                         "commentary",
@@ -362,6 +592,7 @@ def run_claude(
                                     # to the main response shown in the chat.
                                     continue
                                 update(
+                                    turn,
                                     status=JobStatus.RUNNING,
                                     phase="Claude responding",
                                     response=live["prefix"] + block.get("text", ""),
@@ -371,9 +602,10 @@ def run_claude(
                                 activity = activity_item(block, completed=False)
                                 if activity is not None and parent_id:
                                     activity["parent_id"] = str(parent_id)
-                                provider._record_activity(job_id, activity)
+                                provider._record_activity(turn.job_id, activity)
                                 is_subagent = block.get("name") in {"Task", "Agent"}
                                 update(
+                                    turn,
                                     status=JobStatus.RUNNING,
                                     phase="Claude working",
                                     latest_activity=(
@@ -387,8 +619,9 @@ def run_claude(
                                     ),
                                 )
                     elif kind == "user":
-                        if pending_steers:
+                        if event.get("isReplay") or pending_steers or guest is not None:
                             mark_consumed(event)
+                        turn = owner(event)
                         blocks = (event.get("message") or {}).get("content")
                         # After /compact Claude replays the summary as a plain
                         # string; only tool results (lists of blocks) matter.
@@ -398,7 +631,7 @@ def run_claude(
                             if not isinstance(block, dict) or block.get("type") != "tool_result":
                                 continue
                             tool_id = block.get("tool_use_id")
-                            snapshot = provider.live_snapshot(job_id)
+                            snapshot = provider.live_snapshot(turn.job_id)
                             previous = next(
                                 (
                                     item
@@ -417,7 +650,7 @@ def run_claude(
                                         and part.get("type") == "text"
                                     )
                                 provider._record_activity(
-                                    job_id,
+                                    turn.job_id,
                                     {
                                         **previous,
                                         "status": "failed"
@@ -429,15 +662,22 @@ def run_claude(
                                     },
                                 )
                     elif kind == "system" and event.get("subtype") == "compact_boundary":
-                        compaction.update(event.get("compact_metadata") or {})
+                        speaker().compaction.update(event.get("compact_metadata") or {})
                     elif kind == "system" and event.get("status") == "compacting":
                         update(
+                            speaker(),
                             status=JobStatus.RUNNING,
                             phase="Compacting",
                             latest_activity="Compactando la conversación.",
                         )
+                    elif kind == "system" and event.get("subtype") == "background_tasks_changed":
+                        # The whole list of what is alive in the background, each time it changes.
+                        alive = len(event.get("tasks") or [])
+                        quiet(tasks=alive, notice=not alive and bool(flow["tasks"]) and not flow["busy"])
+                        settle()
                     elif kind == "system":
                         update(
+                            speaker(),
                             status=JobStatus.RUNNING,
                             phase="Claude working",
                             latest_activity="Claude session connected.",
@@ -462,12 +702,13 @@ def run_claude(
         try:
             if payload is not None:
                 with stdin_lock:
-                    write_line(process, payload, id="request")
+                    write(payload, id="request")
         except OSError:
             pass  # Early startup/auth failures are reported through stdout/stderr.
         # Steering opens only after the request itself is on Claude's input.
         with provider._lock:
             provider._claude_steerers[job_id] = steer
+            provider._inviters[job_id] = invite
         timeout = provider._timeout_seconds
         # A detached agent carries its own deadline, which a restart does not extend.
         return_code = process.wait(timeout=timeout if timeout and timeout > 0 and not detached else None)
@@ -479,74 +720,16 @@ def run_claude(
             raise subprocess.TimeoutExpired("claude", timeout or 0)
         if reader_errors:
             raise RuntimeError("Invalid Claude stream: " + reader_errors[0])
-        if result is None and detached and process.why == "huerfano":
+        if not main.results and detached and process.why == "huerfano":
             raise RuntimeError(ORPHAN_ERROR)
-        if result is None:
+        if not main.results:
             raise RuntimeError(
                 "Claude did not return a final result. " + "\n".join(errors)
             )
-        # A late instruction is answered as a continuation: keep every answer.
-        response = "\n\n".join(
-            str(item.get("result") or "").strip()
-            for item in results
-            if str(item.get("result") or "").strip()
-        ) or (result.get("result") or "")
-        if len(results) > 1:
-            result = _merge_results(results)
         if detached and process.why == "terminado":
             # The turn had finished; only the Bridge that closes the input was missing.
             return_code = 0
-        if return_code or result.get("is_error"):
-            raise RuntimeError(
-                response
-                or "; ".join(result.get("errors", []))
-                or f"Claude exited with code {return_code}."
-            )
-        denials = result.get("permission_denials") or []
-        if denials and not response.strip():
-            raise RuntimeError(
-                "Claude requires tool permissions configured on the server. "
-                "No permission was bypassed."
-            )
-        if denials:
-            # Claude answered anyway: keep the answer and surface the blocked
-            # tools as a warning step instead of failing the whole turn.
-            names = sorted(
-                {
-                    str(item.get("tool_name") or "herramienta")
-                    for item in denials
-                    if isinstance(item, dict)
-                }
-            ) or ["herramienta"]
-            provider._record_activity(
-                job_id,
-                entry(
-                    "permission-denials",
-                    "status",
-                    f"{len(denials)} uso(s) de herramienta bloqueado(s) por permisos: "
-                    + ", ".join(names),
-                    "No se saltó ningún permiso. Configurá los permisos de Claude en "
-                    "el servidor si estas herramientas son necesarias.",
-                    "warning",
-                ),
-            )
-        if not response.strip() and compaction:
-            before = compaction.get("pre_tokens")
-            after = compaction.get("post_tokens")
-            response = "Conversación compactada" + (
-                f": {_compact_number(int(before))} → {_compact_number(int(after))} tokens de contexto."
-                if isinstance(before, (int, float)) and isinstance(after, (int, float))
-                else "."
-            )
-        usage_entry = _usage_activity(result)
-        if usage_entry is not None:
-            provider._record_activity(job_id, usage_entry)
-        update(
-            status=JobStatus.COMPLETED,
-            response=response or "Execution completed.",
-            phase="Completed",
-            latest_activity="Claude returned a final response.",
-        )
+        _conclude(provider, main, update, return_code)
     except FileNotFoundError:
         update(
             status=JobStatus.FAILED,
@@ -565,8 +748,14 @@ def run_claude(
     finally:
         with provider._lock:
             provider._claude_steerers.pop(job_id, None)
-        if input_state["watchdog"] is not None:
-            input_state["watchdog"].cancel()
+            provider._inviters.pop(job_id, None)
+        if input_state["timer"] is not None:
+            input_state["timer"].cancel()
+        if guest is not None and guest.seen:
+            # It was being answered here. One that Claude never took runs on its own, as the next turn.
+            if provider._is_cancelled(job_id) and guest.job_id is not None:
+                provider.mark_cancelled(guest.job_id)
+            finish_guest(guest, "Claude stopped before finishing this answer. " + "\n".join(errors))
         if process is not None:
             if process.poll() is None:
                 provider._terminate_process_tree(process, kill=True)
@@ -582,8 +771,74 @@ def run_claude(
         provider._cleanup_paths(cleanup_paths)
 
 
+def _conclude(provider, turn, update, return_code=0):
+    """Close a job with everything Claude answered to it; RuntimeError when that is a failure."""
+    results, compaction = turn.results, turn.compaction
+    result = results[-1]
+    # A late instruction is answered as a continuation: keep every answer.
+    response = "\n\n".join(
+        str(item.get("result") or "").strip()
+        for item in results
+        if str(item.get("result") or "").strip()
+    ) or (result.get("result") or "")
+    if len(results) > 1:
+        result = _merge_results(results)
+    if return_code or result.get("is_error"):
+        raise RuntimeError(
+            response
+            or "; ".join(result.get("errors", []))
+            or f"Claude exited with code {return_code}."
+        )
+    denials = result.get("permission_denials") or []
+    if denials and not response.strip():
+        raise RuntimeError(
+            "Claude requires tool permissions configured on the server. "
+            "No permission was bypassed."
+        )
+    if denials:
+        # Claude answered anyway: keep the answer and surface the blocked
+        # tools as a warning step instead of failing the whole turn.
+        names = sorted(
+            {
+                str(item.get("tool_name") or "herramienta")
+                for item in denials
+                if isinstance(item, dict)
+            }
+        ) or ["herramienta"]
+        provider._record_activity(
+            turn.job_id,
+            entry(
+                "permission-denials",
+                "status",
+                f"{len(denials)} uso(s) de herramienta bloqueado(s) por permisos: "
+                + ", ".join(names),
+                "No se saltó ningún permiso. Configurá los permisos de Claude en "
+                "el servidor si estas herramientas son necesarias.",
+                "warning",
+            ),
+        )
+    if not response.strip() and compaction:
+        before = compaction.get("pre_tokens")
+        after = compaction.get("post_tokens")
+        response = "Conversación compactada" + (
+            f": {_compact_number(int(before))} → {_compact_number(int(after))} tokens de contexto."
+            if isinstance(before, (int, float)) and isinstance(after, (int, float))
+            else "."
+        )
+    usage_entry = _usage_activity(result)
+    if usage_entry is not None:
+        provider._record_activity(turn.job_id, usage_entry)
+    update(
+        turn,
+        status=JobStatus.COMPLETED,
+        response=response or "Execution completed.",
+        phase="Completed",
+        latest_activity="Claude returned a final response.",
+    )
+
+
 def _build_request(
-    provider, message, *, image_paths, native_id, model, codex_options, workdir
+    provider, message, *, image_paths, native_id, model, codex_options, workdir, uuid=None
 ) -> tuple[list[str], str]:
     """The Claude command line and the first line of its input."""
     option_args, option_context = translate_options(codex_options, workdir=workdir)
@@ -656,6 +911,7 @@ def _build_request(
         json.dumps(
             {
                 "type": "user",
+                **({"uuid": uuid} if uuid else {}),
                 "message": {
                     "role": "user",
                     "content": content,
@@ -665,6 +921,19 @@ def _build_request(
         + "\n"
     )
     return command, payload
+
+
+def _same_command(one: list[str], other: list[str]) -> bool:
+    """If both turns would run with the same model, options, permissions and brake; only the resumed session may differ."""
+
+    def bare(command):
+        command = list(command)
+        if "--resume" in command:
+            at = command.index("--resume")
+            del command[at : at + 2]
+        return command
+
+    return bare(one) == bare(other)
 
 
 def _merge_results(results: list[dict]) -> dict:
