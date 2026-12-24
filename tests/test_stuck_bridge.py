@@ -61,3 +61,9 @@ def test_a_stuck_bridge_says_where_and_keeps_running():
         assert line, "no dijo dónde estaba"
     out, _ = process.communicate("\n", timeout=30)
     assert process.returncode == 0 and "sigue" in out
+
+
+def test_the_tests_never_reach_the_real_fleet():
+    from backend.app.application.services.voice_team_home import team_sources
+
+    assert team_sources() == []
