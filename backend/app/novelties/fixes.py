@@ -59,6 +59,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS faults(id TEXT PRIMARY KEY, app TEXT, key TEXT, project TEXT, title TEXT, state TEXT, reason TEXT DEFAULT '', body TEXT, origin TEXT, origins TEXT DEFAULT '[]',
   depth INTEGER DEFAULT 0, tries INTEGER DEFAULT 0, urgent INTEGER DEFAULT 0, work TEXT, delegation TEXT, result TEXT, created TEXT, updated TEXT, asked TEXT, told TEXT, sent TEXT);
 CREATE TABLE IF NOT EXISTS hands(delegation TEXT PRIMARY KEY, fault TEXT);
+CREATE TABLE IF NOT EXISTS alarms(fault TEXT PRIMARY KEY, at TEXT);
 CREATE TABLE IF NOT EXISTS nudges(execution TEXT PRIMARY KEY, at TEXT);
 """
 # A toda ejecución, también a las que ordenó Bruno.
@@ -263,11 +264,11 @@ class Fixes:
         origins = list(dict.fromkeys([*json.loads(old["origins"]), origin]))
         if old["state"] in OPEN:
             worse = self._urgent(fault) and not old["urgent"]
-            self._set(old["id"], origins=json.dumps(origins), **({"urgent": 1, "body": json.dumps(fault, ensure_ascii=False)} if worse else {}))
             if worse:
-                if self._governor.state(old["work"] or "") in ("lista", "en_pausa"):
-                    self._governor.change(old["work"], "primero")
-                self._alarm(self._one(old["id"]))
+                self._alarm({**old, "body": fault})
+            self._set(old["id"], origins=json.dumps(origins), **({"urgent": 1, "body": json.dumps(fault, ensure_ascii=False)} if worse else {}))
+            if worse and self._governor.state(old["work"] or "") in ("lista", "en_pausa"):
+                self._governor.change(old["work"], "primero")
             return {"id": old["id"], "estado": old["state"], "detalle": "Ya estaba: no se manda otra vez."}
         if self._now() - datetime.fromisoformat(old["updated"]) > timedelta(days=int(self.rule()["dias"])):
             return None
@@ -325,12 +326,14 @@ class Fixes:
         fault, tries = row["body"], row["tries"] + 1
         work = f"{row['id']}-{tries}"
         before = f" Es el intento {tries}: el anterior no quedó ({row['reason']})." if tries > 1 and row["reason"] else ""
-        self._governor.add(
-            id=work, title=f"Corregir {fault['app']}: {fault['falla']}", source=FIX, size=fault["tamano"], project=fault["proyecto"],
-            why=f"Falla clara que encontró {'la ejecución ' + row['origin'] if not row['origin'].startswith('rol:') else 'el equipo'}.{before}",
-            evidence=f"Id de la falla: {row['id']}. App: {fault['app']}. {fault['evidencia']}"[:600],
-            done="Reproducida, corregida y comprobada en dev con los mismos pasos, con una prueba que la cubre, y cerrada en el Bridge.",
-            prio=-100 if row["urgent"] else -60 if fault["gravedad"] == GRAVE else -50)
+        # Si un corte dejó el trabajo en la cola y la falla sin anotar, alcanza con anotarla.
+        if self._governor.state(work) in (None, OUT):
+            self._governor.add(
+                id=work, title=f"Corregir {fault['app']}: {fault['falla']}", source=FIX, size=fault["tamano"], project=fault["proyecto"],
+                why=f"Falla clara que encontró {'la ejecución ' + row['origin'] if not row['origin'].startswith('rol:') else 'el equipo'}.{before}",
+                evidence=f"Id de la falla: {row['id']}. App: {fault['app']}. {fault['evidencia']}"[:600],
+                done="Reproducida, corregida y comprobada en dev con los mismos pasos, con una prueba que la cubre, y cerrada en el Bridge.",
+                prio=-100 if row["urgent"] else -60 if fault["gravedad"] == GRAVE else -50)
         self._set(row["id"], state=QUEUED, work=work, tries=tries, delegation=None, reason="", sent=iso(self._now()))
 
     def _ask(self, row: dict, question: str) -> dict:
@@ -351,6 +354,8 @@ class Fixes:
         self._notify({"source": "correcciones", "open": None, "items": [{
             "uid": uid(FIX, "grave", row["id"]), "role": self.whose(row), "app": row["app"], "level": URGENT, "topic": "correcciones:grave",
             "title": f"{fault['app']}, en producción: {fault['falla']}", "detail": f"Es grave: {IMPACTS[fault['impacto']]}. {how}"}]})
+        with self._lock:
+            self._db.execute("INSERT OR IGNORE INTO alarms VALUES(?,?)", (row["id"], iso(self._now())))
 
     # -- la cola -----------------------------------------------------------------------------
     def waits(self, item: dict) -> str:
@@ -379,8 +384,12 @@ class Fixes:
             with self._lock:
                 self._follow(self._one(row["id"]))
         for row in self._rows("SELECT * FROM faults WHERE state=?", ASK):
-            if row["reason"].startswith(DECISION) and self._governor.state(row["work"]) in IN_QUEUE:
+            if not row["asked"]:
+                self._ask(row, row["reason"])  # Quedó sin salir: la bandeja no la repite si ya le había llegado.
+            elif row["reason"].startswith(DECISION) and self._governor.state(row["work"]) in IN_QUEUE:
                 self._set(row["id"], state=QUEUED, reason="")  # Bruno la contestó en el chat y siguió.
+        for row in self._rows("SELECT * FROM faults WHERE state=? AND urgent=1 AND id NOT IN (SELECT fault FROM alarms)", QUEUED):
+            self._alarm(row)
         for row in self._rows("SELECT * FROM faults WHERE state=?", BRUNO):
             work = self._delegation.get(row["delegation"] or "")
             if work is None or work["status"] == "terminado":  # Su resultado ya le llegó por el camino de siempre.

@@ -379,8 +379,12 @@ class Governor:
 
     def _must_yield(self) -> bool:
         """Un reinicio espera y lo único que queda corriendo es lo automático."""
-        active, here = self._restarting(), self._here()
-        return bool(here) and active is not None and active <= len(here)
+        active, cut = self._restarting(), self._cut()
+        return bool(cut) and active is not None and active <= len(cut)
+
+    def _cut(self) -> list[dict]:
+        """Lo automático que un reinicio cortaría. Lo que corre aparte del Bridge sigue solo: no espera ni hace esperar."""
+        return [i for i in self._here() if self._delegation.cut_by_restart(i["delegation"])] if self._restarting() is not None else []
 
     def _stumble(self) -> None:
         """Claude no atiende (límite, sesión, caída): espera cada vez más, hasta dos horas, sin gastar la cola."""
@@ -420,7 +424,7 @@ class Governor:
             running = self._items(RUNNING)
             stop = self._why_stop(budget) if running else ""
             if stop:
-                self._stop((self._here() if self._must_yield() else running)[-1], stop)
+                self._stop((self._cut() if self._must_yield() else running)[-1], stop)
                 return
             why = self.blocked()
             if why or not budget.ok or self._too_much(budget):
@@ -466,7 +470,7 @@ class Governor:
             brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points) + self.guides.get(item["source"], "")
             # Lo automático lo pide la Ingeniera; si es de un cliente o un enlatado, queda del Encargado (docs/duenos.md).
             app = self.apps.get(item["source"], lambda _i: "")(item)
-            launched = self._delegation.launch(item["project"], brief, role="ingeniera", app=app, automatic=item["title"], **({"silent": True} if item["source"] in self.silent else {}),
+            launched = self._delegation.launch(item["project"], brief, role="ingeniera", app=app, automatic=item["title"], key=f"cola-{item['id']}-{item['started'] or ''}", **({"silent": True} if item["source"] in self.silent else {}),
                                               **({"guarded": True} if item["source"] in self.guarded else {}))
             self._set(item["id"], state=RUNNING, delegation=launched.delegation_id, chat=launched.session_id, started=now, launched=now)
         except Exception as exc:  # noqa: BLE001 - un trabajo que no arranca no frena a los demás.
