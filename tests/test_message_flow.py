@@ -876,7 +876,7 @@ def test_backend_drain_reconciles_stale_active_agent_run_without_work() -> None:
     assert persisted_session.active_agent_turn_index == 3
 
 
-def build_slow_audio_clients() -> tuple[TestClient, TestClient]:
+def build_slow_audio_clients(sleep: float = 0.4) -> tuple[TestClient, TestClient]:
     settings = Settings(
         codex_command="python3 tests/fixtures/fake_codex.py",
         codex_use_exec=False,
@@ -886,7 +886,7 @@ def build_slow_audio_clients() -> tuple[TestClient, TestClient]:
         poll_interval_seconds=0,
         audio_transcription_backend="command",
         audio_transcription_command=(
-            "python3 tests/fixtures/fake_transcriber.py --sleep 0.4 {filename} {file}"
+            f"python3 tests/fixtures/fake_transcriber.py --sleep {sleep} {{filename}} {{file}}"
         ),
     )
     app = create_app(settings)
@@ -7146,7 +7146,7 @@ def test_audio_transcription_does_not_block_other_requests() -> None:
 
 
 def test_audio_messages_from_different_sessions_stay_isolated_under_overlap() -> None:
-    first_client, second_client = build_slow_audio_clients()
+    first_client, second_client = build_slow_audio_clients(sleep=1.5)
 
     first_session = first_client.post("/sessions", json={"title": "Audio A"})
     second_session = first_client.post("/sessions", json={"title": "Audio B"})
@@ -7204,8 +7204,9 @@ def test_audio_messages_from_different_sessions_stay_isolated_under_overlap() ->
     assert "second" in accepted_responses
     assert accepted_responses["first"].status_code == 202
     assert accepted_responses["second"].status_code == 202
-    assert elapsed_seconds < 0.75
-    assert abs(finished_at["first"] - finished_at["second"]) < 0.35
+    # En fila tardarían al menos 3 s y terminarían separadas por 1,5: así se nota aunque el equipo esté cargado.
+    assert elapsed_seconds < 2.8
+    assert abs(finished_at["first"] - finished_at["second"]) < 1.2
 
     first_job = wait_for_job(first_client, accepted_responses["first"].json()["job_id"])
     second_job = wait_for_job(
