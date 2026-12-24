@@ -88,3 +88,20 @@ muestra en una sola lista los chats de los tres, con la etiqueta del equipo dond
 ## Dónde vive Equipo
 
 `fleet.team_host` y `fleet.team_sources`: ver [equipo-unico.md](equipo-unico.md).
+
+## Panel de los tres equipos (app 1.0.0+221)
+
+- El Panel junta «Te necesita», «Trabajando ahora» y «Terminado» de todos los equipos, sin importar
+  a cuál esté conectada la app. La app habla directo con cada Bridge (`/ws/runs` y `/runs/overview`);
+  el conectado sólo dice qué equipos hay (`/fleet/overview`). No hace falta actualizar los Bridges.
+- Cada trabajo es equipo + id. Abrir, detener y contestar van siempre a su dueño; si ese equipo ya no
+  está en la lista, la acción falla: nunca cae en el conectado.
+- Equipo que no contesta en 8 s: se muestran los demás y un aviso lo nombra. Sus trabajos salen de la
+  cuenta y nunca se dice «nada corriendo». Se reintenta solo (hasta cada 15 s). Sin ninguna conexión
+  queda lo último que llegó. Un equipo que se apaga sin cerrar la conexión se detecta por silencio (75 s).
+- Los equipos quedan guardados en el teléfono: si el conectado está apagado, los demás se ven igual.
+- Las charlas de Equipo («Voz · …») no son trabajos: van en una línea aparte y no suman, tampoco en
+  «Terminado». Si esperan una respuesta, sí aparecen en «Te necesita».
+- En el teléfono la lectura se corta en segundo plano y vuelve al abrir.
+- Navegador: con la app servida por https no se puede leer un equipo publicado por http (Batata);
+  el aviso lo dice. En Android funciona.

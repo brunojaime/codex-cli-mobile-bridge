@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../models/run_overview.dart';
 import '../state/runs_monitor.dart';
+import 'fleet_panel.dart' show FleetHostBadge;
 import 'interaction_card.dart';
 
 const _surface = Color(0xFF1B1D21);
@@ -22,6 +23,20 @@ String formatElapsed(Duration value) {
   return '$minutes:${seconds.toString().padLeft(2, '0')}';
 }
 
+/// «Mac», «Mac y Lenovo», «Mac, Lenovo y Batata».
+String _joinNames(List<String> names) => names.length < 2
+    ? names.join()
+    : '${names.sublist(0, names.length - 1).join(', ')} y ${names.last}';
+
+/// Newest first by start, so cards do not jump under the finger while they
+/// work (every machine updates at its own pace).
+List<RunCard> _byStart(Iterable<RunCard> runs) => runs.toList()
+  ..sort((a, b) {
+    final byDate = (b.createdAt ?? b.updatedAt ?? DateTime(0))
+        .compareTo(a.createdAt ?? a.updatedAt ?? DateTime(0));
+    return byDate != 0 ? byDate : a.runKey.compareTo(b.runKey);
+  });
+
 String timeAgo(DateTime? value, DateTime now) {
   if (value == null) return '';
   final diff = now.difference(value);
@@ -30,6 +45,9 @@ String timeAgo(DateTime? value, DateTime now) {
   if (diff.inHours < 24) return 'hace ${diff.inHours} h';
   return 'hace ${diff.inDays} d';
 }
+
+String _onHost(RunCard run) =>
+    run.hostLabel.isEmpty ? '' : ' en ${run.hostLabel}';
 
 /// Home screen: what every agent is doing and what it needs from the user.
 class RunsDashboard extends StatefulWidget {
@@ -78,24 +96,43 @@ class _RunsDashboardState extends State<RunsDashboard> {
         final monitor = widget.monitor;
         final overview = monitor.overview;
         final now = DateTime.now();
-        final needsYou = overview.where(RunState.needsYou);
-        final working = overview.where(RunState.working);
-        final queued = overview.where(RunState.queued);
-        final allFinished = overview.runs.where((r) => !r.isActive).toList()
+        // A chat with a role of Equipo is a conversation, not a job: it only
+        // counts when it is waiting for an answer.
+        final jobs = overview.runs.where((r) => !r.isTeamChat);
+        final talking = _byStart(overview.runs.where((r) =>
+            r.isTeamChat && r.isActive && r.state != RunState.needsYou));
+        final needsYou = _byStart(overview.where(RunState.needsYou));
+        final working =
+            _byStart(jobs.where((r) => r.state == RunState.working));
+        final queued = _byStart(jobs.where((r) => r.state == RunState.queued));
+        final perHost = <String, int>{
+          for (final label in monitor.hostLabels) label: 0,
+        };
+        for (final run in [...working, ...queued]) {
+          if (perHost.containsKey(run.hostLabel)) {
+            perHost[run.hostLabel] = perHost[run.hostLabel]! + 1;
+          }
+        }
+        final unreadable = monitor.unreadableHosts;
+        final reading = monitor.readingHosts;
+        final allFinished = jobs.where((r) => !r.isActive).toList()
           ..sort((a, b) => (b.completedAt ?? b.updatedAt ?? DateTime(0))
               .compareTo(a.completedAt ?? a.updatedAt ?? DateTime(0)));
         // One row per chat (its latest run): a busy chat must not bury the
         // rest. Chats with something active are already shown above.
         final activeSessions = {
           for (final run in overview.runs)
-            if (run.isActive) run.sessionId,
+            if (run.isActive) run.sessionKey,
         };
         final runsPerSession = <String, int>{};
         final finished = <RunCard>[];
         for (final run in allFinished) {
-          final seen = runsPerSession.containsKey(run.sessionId);
-          runsPerSession[run.sessionId] = (runsPerSession[run.sessionId] ?? 0) + 1;
-          if (!seen && !activeSessions.contains(run.sessionId)) finished.add(run);
+          final seen = runsPerSession.containsKey(run.sessionKey);
+          runsPerSession[run.sessionKey] =
+              (runsPerSession[run.sessionKey] ?? 0) + 1;
+          if (!seen && !activeSessions.contains(run.sessionKey)) {
+            finished.add(run);
+          }
         }
         final width = MediaQuery.sizeOf(context).width;
         final columns = width >= 1280 ? 3 : (width >= 760 ? 2 : 1);
@@ -119,18 +156,56 @@ class _RunsDashboardState extends State<RunsDashboard> {
                         working: working.length + queued.length,
                         loaded: monitor.loaded,
                         connected: monitor.connected,
+                        incomplete: monitor.incomplete,
+                        perHost: perHost.length > 1
+                            ? <String>[
+                                for (final entry in perHost.entries)
+                                  if (entry.value > 0)
+                                    '${entry.key} ${entry.value}',
+                              ].join(' · ')
+                            : '',
                       ),
+                      if (unreadable.isNotEmpty)
+                        _Notice(
+                          key: const ValueKey('panel-unreadable-hosts'),
+                          text: monitor.connected || !monitor.loaded
+                              ? 'No pude leer ${_joinNames(unreadable)}. '
+                                  'Lo que tenga corriendo no está en esta lista.'
+                              : 'Sin conexión con ${_joinNames(unreadable)}. '
+                                  'Esto es lo último que llegó.',
+                        )
+                      else if (monitor.fleetUnknown)
+                        const _Notice(
+                          text: 'No pude consultar los otros equipos. '
+                              'Esta lista puede estar incompleta.',
+                        ),
+                      if (reading.isNotEmpty && monitor.loaded)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Text('Leyendo ${_joinNames(reading)}…',
+                              style: const TextStyle(
+                                  color: _muted, fontSize: 13)),
+                        ),
                       if (monitor.errorText != null)
                         _Notice(
                             text: monitor.errorText!,
                             onClose: monitor.clearError),
-                      if (!monitor.loaded)
+                      if (!monitor.loaded && monitor.incomplete && reading.isEmpty)
+                        const SizedBox.shrink() // The notice already says it.
+                      else if (!monitor.loaded)
                         const Padding(
                           padding: EdgeInsets.all(40),
                           child: Center(child: CircularProgressIndicator()),
                         )
-                      else if (overview.runs.isEmpty)
-                        _EmptyState(onNewTask: widget.onNewTask)
+                      else if (needsYou.isEmpty &&
+                          working.isEmpty &&
+                          queued.isEmpty &&
+                          talking.isEmpty &&
+                          finished.isEmpty)
+                        _EmptyState(
+                          onNewTask: widget.onNewTask,
+                          incomplete: monitor.incomplete,
+                        )
                       else ...<Widget>[
                         if (needsYou.isNotEmpty) ...<Widget>[
                           _SectionTitle(
@@ -139,6 +214,7 @@ class _RunsDashboardState extends State<RunsDashboard> {
                             Padding(
                               padding: const EdgeInsets.only(bottom: 12),
                               child: _NeedsYouCard(
+                                key: ValueKey('needs-${run.runKey}'),
                                 run: run,
                                 now: now,
                                 monitor: monitor,
@@ -154,6 +230,7 @@ class _RunsDashboardState extends State<RunsDashboard> {
                             children: <Widget>[
                               for (final run in <RunCard>[...working, ...queued])
                                 _WorkingCard(
+                                  key: ValueKey('working-${run.runKey}'),
                                   run: run,
                                   now: now,
                                   onOpen: () => widget.onOpenRun(run),
@@ -162,6 +239,11 @@ class _RunsDashboardState extends State<RunsDashboard> {
                             ],
                           ),
                         ],
+                        for (final run in talking)
+                          _TalkingRow(
+                            run: run,
+                            onOpen: () => widget.onOpenRun(run),
+                          ),
                         if (finished.isNotEmpty) ...<Widget>[
                           _SectionTitle('Terminado', finished.length, _muted),
                           Container(
@@ -176,7 +258,7 @@ class _RunsDashboardState extends State<RunsDashboard> {
                                   _FinishedRow(
                                     run: visibleFinished[i],
                                     runCount: runsPerSession[
-                                            visibleFinished[i].sessionId] ??
+                                            visibleFinished[i].sessionKey] ??
                                         1,
                                     now: now,
                                     showDivider: i > 0,
@@ -218,12 +300,20 @@ class _Headline extends StatelessWidget {
     required this.working,
     required this.loaded,
     required this.connected,
+    required this.incomplete,
+    required this.perHost,
   });
 
   final int needsYou;
   final int working;
   final bool loaded;
   final bool connected;
+
+  /// Some machine is missing: «nothing running» cannot be said.
+  final bool incomplete;
+
+  /// «Mac 6 · Lenovo 1».
+  final String perHost;
 
   @override
   Widget build(BuildContext context) {
@@ -238,12 +328,16 @@ class _Headline extends StatelessWidget {
       title = working == 1 ? 'Un agente trabajando' : '$working agentes trabajando';
       color = _teal;
     } else {
-      title = loaded ? 'Todo tranquilo' : 'Cargando…';
+      title = !loaded
+          ? (incomplete ? 'Sin datos por ahora' : 'Cargando…')
+          : incomplete
+              ? 'Nada corriendo en lo que pude leer'
+              : 'Todo tranquilo';
       color = _text;
     }
     final subtitle = needsYou > 0 && working > 0
         ? (working == 1 ? 'y otro sigue trabajando' : 'y $working siguen trabajando')
-        : needsYou == 0 && working == 0 && loaded
+        : needsYou == 0 && working == 0 && loaded && !incomplete
             ? 'No hay nada corriendo ahora.'
             : null;
     return Padding(
@@ -265,6 +359,13 @@ class _Headline extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
                     child: Text(subtitle,
+                        style: const TextStyle(color: _muted, fontSize: 14)),
+                  ),
+                if (perHost.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(perHost,
+                        key: const ValueKey('panel-per-host'),
                         style: const TextStyle(color: _muted, fontSize: 14)),
                   ),
               ],
@@ -434,13 +535,21 @@ class _RunHeader extends StatelessWidget {
                   fontSize: 12.5,
                   fontFeatures: <FontFeature>[FontFeature.tabularFigures()])),
         ]),
-        if (run.workspaceName.isNotEmpty)
+        if (run.workspaceName.isNotEmpty || run.hostLabel.isNotEmpty)
           Padding(
-            padding: const EdgeInsets.only(top: 3),
-            child: Text(run.workspaceName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: _muted, fontSize: 12)),
+            padding: const EdgeInsets.only(top: 6),
+            child: Row(children: <Widget>[
+              if (run.hostLabel.isNotEmpty) ...<Widget>[
+                FleetHostBadge(label: run.hostLabel, color: _text),
+                const SizedBox(width: 8),
+              ],
+              Expanded(
+                child: Text(run.workspaceName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: _muted, fontSize: 12)),
+              ),
+            ]),
           ),
       ],
     );
@@ -472,6 +581,7 @@ class _Asked extends StatelessWidget {
 
 class _NeedsYouCard extends StatelessWidget {
   const _NeedsYouCard({
+    super.key,
     required this.run,
     required this.now,
     required this.monitor,
@@ -487,7 +597,7 @@ class _NeedsYouCard extends StatelessWidget {
     return _CardShell(
       onTap: onOpen,
       accent: _amber.withValues(alpha: .55),
-      label: '${run.sessionTitle}, espera tu respuesta',
+      label: '${run.sessionTitle}${_onHost(run)}, espera tu respuesta',
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(
@@ -503,7 +613,7 @@ class _NeedsYouCard extends StatelessWidget {
                   key: ValueKey('interaction-${pending.requestId}'),
                   interaction: pending,
                   dense: true,
-                  busy: monitor.isAnswering(pending.requestId),
+                  busy: monitor.isAnswering(run, pending.requestId),
                   onDecide: (decision) =>
                       monitor.respond(run, pending, decision),
                 ),
@@ -556,6 +666,7 @@ class _PulseDotState extends State<_PulseDot>
 
 class _WorkingCard extends StatelessWidget {
   const _WorkingCard({
+    super.key,
     required this.run,
     required this.now,
     required this.onOpen,
@@ -578,7 +689,7 @@ class _WorkingCard extends StatelessWidget {
     ];
     return _CardShell(
       onTap: onOpen,
-      label: '${run.sessionTitle}, ${run.headline}',
+      label: '${run.sessionTitle}${_onHost(run)}, ${run.headline}',
       child: Padding(
         padding: const EdgeInsets.fromLTRB(14, 14, 6, 6),
         child: Column(
@@ -679,7 +790,7 @@ class _FinishedRow extends StatelessWidget {
     final when = timeAgo(run.completedAt ?? run.updatedAt, now);
     return Semantics(
       button: true,
-      label: '$status: ${run.sessionTitle}. ${run.headline}',
+      label: '$status: ${run.sessionTitle}${_onHost(run)}. ${run.headline}',
       child: InkWell(
         onTap: onOpen,
         child: Container(
@@ -721,8 +832,15 @@ class _FinishedRow extends StatelessWidget {
                           style: const TextStyle(color: _muted, fontSize: 12)),
                     ]),
                     const SizedBox(height: 2),
-                    Text(
-                      run.headline,
+                    Text.rich(
+                      TextSpan(children: <InlineSpan>[
+                        if (run.hostLabel.isNotEmpty)
+                          TextSpan(
+                              text: '${run.hostLabel} · ',
+                              style: const TextStyle(
+                                  color: _text, fontWeight: FontWeight.w600)),
+                        TextSpan(text: run.headline),
+                      ]),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -741,9 +859,42 @@ class _FinishedRow extends StatelessWidget {
   }
 }
 
+/// A role of Equipo answering in its chat: shown, but not as a job.
+class _TalkingRow extends StatelessWidget {
+  const _TalkingRow({required this.run, required this.onOpen});
+  final RunCard run;
+  final VoidCallback onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onOpen,
+      borderRadius: BorderRadius.circular(10),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 48),
+        child: Row(children: <Widget>[
+          const SizedBox(width: 2),
+          const Icon(Icons.graphic_eq, size: 18, color: _muted),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'En charla con vos: ${run.teamRole}'
+              '${run.hostLabel.isEmpty ? '' : ' · ${run.hostLabel}'}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: _muted, fontSize: 13),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
 class _EmptyState extends StatelessWidget {
-  const _EmptyState({required this.onNewTask});
+  const _EmptyState({required this.onNewTask, required this.incomplete});
   final VoidCallback onNewTask;
+  final bool incomplete;
 
   @override
   Widget build(BuildContext context) {
@@ -752,9 +903,12 @@ class _EmptyState extends StatelessWidget {
       child: Column(children: <Widget>[
         const Icon(Icons.nights_stay_outlined, size: 44, color: _muted),
         const SizedBox(height: 12),
-        const Text('Nada corriendo en las últimas 48 horas',
+        Text(
+            incomplete
+                ? 'Nada en las últimas 48 horas en los equipos que pude leer'
+                : 'Nada corriendo en las últimas 48 horas',
             textAlign: TextAlign.center,
-            style: TextStyle(color: _muted, fontSize: 15)),
+            style: const TextStyle(color: _muted, fontSize: 15)),
         const SizedBox(height: 16),
         FilledButton.icon(
           onPressed: onNewTask,
@@ -767,26 +921,31 @@ class _EmptyState extends StatelessWidget {
 }
 
 class _Notice extends StatelessWidget {
-  const _Notice({required this.text, required this.onClose});
+  const _Notice({super.key, required this.text, this.onClose});
   final String text;
-  final VoidCallback onClose;
+
+  /// Null: it stays while it is true.
+  final VoidCallback? onClose;
 
   @override
   Widget build(BuildContext context) {
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+      padding: onClose == null
+          ? const EdgeInsets.all(12)
+          : const EdgeInsets.fromLTRB(12, 4, 4, 4),
       decoration: BoxDecoration(
         color: const Color(0xFF362411),
         borderRadius: BorderRadius.circular(12),
       ),
       child: Row(children: <Widget>[
         Expanded(child: Text(text, style: const TextStyle(color: _text))),
-        IconButton(
-          tooltip: 'Cerrar',
-          onPressed: onClose,
-          icon: const Icon(Icons.close, size: 18),
-        ),
+        if (onClose != null)
+          IconButton(
+            tooltip: 'Cerrar',
+            onPressed: onClose,
+            icon: const Icon(Icons.close, size: 18),
+          ),
       ]),
     );
   }
