@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:codex_mobile_frontend/src/screens/chat_screen.dart';
 import 'package:codex_mobile_frontend/src/services/audio_note_recorder.dart';
 import 'package:codex_mobile_frontend/src/services/message_outbox.dart';
+import 'package:codex_mobile_frontend/src/widgets/chat_composer.dart' show ComposerDraft;
 import 'package:codex_mobile_frontend/src/widgets/outbox_panel.dart';
 import 'package:codex_mobile_frontend/src/models/outbox_entry.dart';
 import 'package:cross_file/cross_file.dart';
@@ -105,6 +106,36 @@ void main() {
     saving.complete(true);
     await tester.pump();
     expect(controller.text, 'new project draft');
+  });
+
+  testWidgets('adjuntos: enviados al cambiar de chat no quedan para mandarse dos veces',
+      (tester) async {
+    final controller = TextEditingController();
+    addTearDown(controller.dispose);
+    final sending = Completer<bool>();
+    final originDrafts = <ComposerDraft>[];
+    Widget screen(String session, {bool staged = false}) => MaterialApp(
+        home: Scaffold(
+            body: Align(
+                alignment: Alignment.bottomCenter,
+                child: buildComposerVoiceRecordingHarnessForTest(
+                    sessionId: session,
+                    controller: controller,
+                    stagedText: staged ? 'mirá esta foto' : '',
+                    stageAttachment: staged,
+                    onBackgroundDraftChanged:
+                        session == 'a' ? originDrafts.add : null,
+                    audioRecorderFactory: Recorder.new,
+                    onSendAudio: (_, {message}) async => false,
+                    onSendAttachments: (_, {prompt}) => sending.future))));
+    await tester.pumpWidget(screen('a', staged: true));
+    await tester.tap(button(Icons.arrow_upward_rounded));
+    await tester.pump();
+    await tester.pumpWidget(screen('b'));
+    sending.complete(true);
+    await tester.pump();
+    expect(originDrafts, hasLength(1), reason: 'el borrador del chat a sigue armado');
+    expect(originDrafts.single.isEmpty, isTrue);
   });
 
   testWidgets('save failure keeps recorded audio as an attachment for retry',

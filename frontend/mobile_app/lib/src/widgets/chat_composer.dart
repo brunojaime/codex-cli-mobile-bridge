@@ -1175,6 +1175,8 @@ class _ChatComposerState extends State<ChatComposer> {
       );
       final prompt = widget.controller.text.trim();
       final revision = ++_submissionRevision;
+      final updateOriginDraft = widget.onBackgroundDraftChanged;
+      final originOptions = widget.draft.codexRunOptions;
       if (mounted) {
         setState(() {
           _isSubmittingAttachments = true;
@@ -1185,6 +1187,10 @@ class _ChatComposerState extends State<ChatComposer> {
         prompt: prompt.isEmpty ? null : prompt,
       );
       if (!mounted || revision != _submissionRevision) {
+        // Already sent from another chat: it must not wait there to go twice.
+        if (didSend) {
+          updateOriginDraft?.call(ComposerDraft(codexRunOptions: originOptions));
+        }
         return;
       }
       if (didSend) {
@@ -1761,8 +1767,10 @@ Widget buildComposerVoiceRecordingHarnessForTest({
   bool isProjectFactoryIntake = false,
   SlashCommandContext slashCommandContext = const SlashCommandContext(),
   Future<bool> Function(String commandId, String payload)? onSlashCommand,
+  ValueChanged<ComposerDraft>? onBackgroundDraftChanged,
 }) {
   return ChatComposer(
+    onBackgroundDraftChanged: onBackgroundDraftChanged,
     sessionId: sessionId,
     controller: controller,
     draft: ComposerDraft(
