@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 import urllib.error
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -176,7 +177,7 @@ def test_what_is_already_queued_counts_before_searching(tmp_path):
     d.tick()
     waiting, room = d.governor.spare()
     d.add("Un trabajo grande", size="grande")
-    assert waiting == 0 and d.governor.spare() == (1, pytest.approx(room - 5))
+    assert waiting == 0 and d.governor.spare()[0] == 1 and d.governor.spare()[1] < room
 
 
 def test_pausing_or_turning_it_off_also_holds_what_is_in_the_queue(tmp_path):
@@ -571,7 +572,7 @@ class Workshop:
     """La fábrica, por el otro lado del ssh."""
 
     def __init__(self, d):
-        self.d, self.calls, self.ideas, self.down = d, [], {}, False
+        self.d, self.calls, self.ideas, self.down, self.busy = d, [], {}, False, False
         d.hunt.factory = d.governor.runners[CANNED] = Factory(host=lambda: "lenovo", brief=d.hunt.order, run=self.run)
 
     def run(self, host, command, feed=""):
@@ -580,11 +581,13 @@ class Workshop:
         self.calls.append((host, command, json.loads(feed) if feed else None))
         name, _, id = command.partition(" ")
         if name == "pedir":
+            if self.busy:
+                raise subprocess.CalledProcessError(1, "ssh", stderr="ya se está armando veterinarias: van de a uno")
             id = f"idea-20261223-{len(self.ideas):04d}"
             self.ideas[id] = {"id": id, "status": "researching", "sesiones": []}
         elif name in ("frenar", "seguir"):
             self.ideas[id]["status"] = "paused" if name == "frenar" else "constructing"
-        return json.dumps({"id": id, "ok": True, "enlatados": list(self.ideas.values())})
+        return json.dumps({"id": id, "ok": True, "enlatados": list(self.ideas.values()), "lugar": not self.busy})
 
 
 def test_a_canned_product_goes_to_the_factory_and_only_one_at_a_time(tmp_path):
@@ -595,9 +598,56 @@ def test_a_canned_product_goes_to_the_factory_and_only_one_at_a_time(tmp_path):
     first, second = (d.hunt._rows("SELECT * FROM ideas WHERE title LIKE ?", t)[0] for t in ("Turnero%", "Agenda%"))
     assert first["state"] == QUEUED and second["state"] == "elegible" and "de a uno" in second["reason"]
     d.tick()
-    assert d.item(first["id"])["state"] == RUNNING and shop.calls[0][2]["rubro"] == "floristas" and shop.calls[0][2]["clave"] == first["id"] and shop.calls[0][2]["idea"]["ux"]["pasos"]["propuesto"] == 3
+    asked = next(c[2] for c in shop.calls if c[1] == "pedir")
+    assert d.item(first["id"])["state"] == RUNNING and asked["rubro"] == "floristas" and asked["clave"] == first["id"] and asked["idea"]["ux"]["pasos"]["propuesto"] == 3
     d.round(), d.round()
     assert sum(c[1] == "pedir" for c in shop.calls) == 1 and len(d.bridge.submitted) == 1  # El otro chat es la búsqueda.
+
+
+def test_a_full_factory_is_a_wait_that_does_not_stop_the_searches(tmp_path):
+    """Pasó el 24/12: el enlatado esperaba, apartaba más que el día entero y no salía ninguna búsqueda."""
+    d = Night(tmp_path, used=40, started=40)
+    shop = Workshop(d)
+    d.hunt.deliver(delivery(d.search(), canned()))
+    shop.busy = True
+    first = d.hunt._open_run() or d.hunt._rows("SELECT id FROM runs")[0]["id"]
+    d.finish(first)
+    id = d.hunt._rows("SELECT id FROM ideas")[0]["id"]
+    for _ in range(8):
+        d.round()
+    item = d.item(id)
+    assert item["state"] == READY and item["tries"] == 0 and "fábrica" in item["note"] and d.governor._meta("espera") is None
+    assert len(d.hunt._rows("SELECT 1 FROM runs")) == 2 and d.governor.spare()[0] == 0  # Salió la siguiente.
+    assert "Primero va" in d.hunt.status()["enlatados"]["espera"]
+    shop.busy = False
+    d.tick(), d.tick()
+    assert d.item(id)["state"] == RUNNING and "van de a uno" in d.hunt.status()["enlatados"]["espera"]
+
+
+def test_a_factory_that_fills_up_at_the_last_moment_is_not_a_failure(tmp_path):
+    d = Night(tmp_path, used=40, started=40)
+    shop = Workshop(d)
+    d.hunt.deliver(delivery(d.search(), canned()))
+    item = d.item(d.hunt._rows("SELECT id FROM ideas")[0]["id"])
+    shop.busy = True
+    d.governor._launch(item, 5)
+    now = d.item(item["id"])
+    assert now["state"] == READY and now["tries"] == 0 and "fábrica" in now["note"] and d.governor._meta("espera") is None
+
+
+def test_something_bigger_than_a_whole_day_starts_with_the_day_free_and_leaves_room_to_search(tmp_path):
+    d = Night(tmp_path, used=40, started=40)
+    shop = Workshop(d)
+    d.hunt.deliver(delivery(d.search(), canned()))
+    item = d.item(d.hunt._rows("SELECT id FROM ideas")[0]["id"])
+    d.governor._budget = replace(d.governor._budget, auto_today=4.3, released=0, auto_left=3.6)
+    assert d.governor.estimate(item) == 5 and d.governor._fits(item, 3.6) and not d.governor._fits(item, 3.0)
+    d.finish(d.hunt._rows("SELECT id FROM runs")[0]["id"])
+    d.governor._budget = replace(d.governor._budget, auto_today=4.3, released=0, auto_left=3.6)
+    assert d.governor.spare()[1] == pytest.approx(3.6 - 2.15)
+    d.governor._budget = replace(d.governor._budget, auto_today=0, released=0, auto_left=0)
+    assert not d.governor._fits(item, 0)
+    assert shop.calls
 
 
 def test_the_first_one_is_measured_and_the_next_waits_for_bruno(tmp_path):
