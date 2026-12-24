@@ -635,6 +635,48 @@ def test_a_factory_that_fills_up_at_the_last_moment_is_not_a_failure(tmp_path):
     assert now["state"] == READY and now["tries"] == 0 and "fábrica" in now["note"] and d.governor._meta("espera") is None
 
 
+def test_what_the_factory_builds_takes_no_place_on_this_machine(tmp_path):
+    d = Night(tmp_path, used=40, started=40)
+    Workshop(d)
+    d.config["presupuesto"]["simultaneas"] = 1
+    run = d.search()
+    d.hunt.deliver(delivery(run, canned()))
+    id = d.hunt._rows("SELECT id FROM ideas")[0]["id"]
+    d.tick(), d.tick()
+    assert d.item(run)["state"] == RUNNING and d.item(id)["state"] == RUNNING  # Arranca aunque acá esté todo ocupado.
+    d.finish(run)
+    d.round(), d.tick()
+    assert d.item(d.hunt._open_run())["state"] == RUNNING and d.item(id)["state"] == RUNNING  # Y la búsqueda siguiente también.
+
+
+def test_a_long_build_leaves_quota_for_the_next_search_on_a_short_day(tmp_path, monkeypatch):
+    """Los números del 24/12: 4,3 puntos en el día, 3,4 libres y un enlatado de 5 corriendo."""
+    d = Night(tmp_path, used=40, started=40)
+    Workshop(d)
+    d.hunt.deliver(delivery(d.search(), canned()))
+    d.finish(d.hunt._rows("SELECT id FROM runs")[0]["id"])
+    d.tick()
+    id = d.hunt._rows("SELECT id FROM ideas")[0]["id"]
+    assert d.item(id)["state"] == RUNNING
+    measure = d.governor.measure
+    def short():
+        d.governor._budget = replace(measure(), auto_today=4.3, released=0, auto_left=3.4)
+        return d.governor._budget
+    monkeypatch.setattr(d.governor, "measure", short)
+    d.governor.usual = lambda size: {"chico": .06, "medio": .08, "grande": 5.0}[size]  # Lo medido.
+    d.round(), d.round(), d.tick()
+    assert d.item(d.hunt._open_run())["state"] == RUNNING and d.item(id)["state"] == RUNNING
+
+
+def test_a_search_that_waits_for_a_place_says_so(tmp_path):
+    d = Night(tmp_path, used=40, started=40)
+    d.config["presupuesto"]["simultaneas"] = 1
+    d.round()
+    d.config["presupuesto"]["simultaneas"] = 0
+    d.tick()
+    assert "sale cuando termine" in d.hunt.status()["por_que_no_arranca"]
+
+
 def test_something_bigger_than_a_whole_day_starts_with_the_day_free_and_leaves_room_to_search(tmp_path):
     d = Night(tmp_path, used=40, started=40)
     shop = Workshop(d)
