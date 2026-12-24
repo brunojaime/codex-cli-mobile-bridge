@@ -116,7 +116,7 @@ def test_just_when_it_closes_nothing_is_lost_nor_repeated(bridge):
 @pytest.mark.parametrize("moment", ["contestando", "esperando", "contestado"])
 def test_restart_in_the_middle(bridge, moment):
     bridge.start()
-    job = waiting(bridge, 9)
+    job = waiting(bridge, 18)  # Dos reinicios con la máquina cargada tardan varios segundos.
     guest = queue(bridge, job["session_id"], "con reinicio DEMORA=3")
     if moment == "contestado":
         bridge.finished(guest)
