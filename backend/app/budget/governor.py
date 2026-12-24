@@ -225,11 +225,21 @@ class Governor:
             return [r["title"] for r in self._db.execute("SELECT title FROM queue ORDER BY created DESC LIMIT 400")]
 
     def spare(self) -> tuple[int, float]:
-        """Cuántos trabajos esperan y cuántos puntos automáticos quedan hoy después de todo lo que ya está en la cola."""
+        """Cuántos trabajos pueden salir y cuántos puntos automáticos quedan hoy después de ellos. Lo que espera a otro (la fábrica llena, la
+        misma app) no aparta nada: si no, frenaría todo sin estar usando el cupo. Uno grande aparta como mucho media jornada: lleva varios días."""
         with self._lock:
-            waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"])]
+            waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"]) and not self._waiting_for(i)]
             room = 0.0 if self._too_much(self._budget) else self._budget.auto_left
-            return len(waiting), room - sum(self.estimate(i) for i in [*waiting, *self._items(RUNNING)])
+            return len(waiting), room - sum(min(self.estimate(i), max(.3, self._day() / 2)) for i in [*waiting, *self._items(RUNNING)])
+
+    def _day(self) -> float:
+        """Los puntos automáticos de hoy, usados o no."""
+        return self._budget.auto_today + self._budget.released
+
+    def _fits(self, item: dict, room: float) -> bool:
+        """Entra en lo que queda. Lo que no entraría ni con el día entero arranca con casi todo el día libre, se frena al terminarse y sigue mañana."""
+        need = self.estimate(item)
+        return need <= room or need > self._day() and room >= max(1.0, .75 * self._day())
 
     def change(self, id: str, action: str) -> dict:
         with self._lock:
@@ -258,11 +268,14 @@ class Governor:
                 self._decide(o["id"], "en_cola", "En la cola del regulador")
 
     def estimate(self, item: dict) -> float:
-        """Lo que se espera que cueste, en puntos: el promedio de los del mismo tamaño ya medidos, o el supuesto."""
+        """Lo que se espera que cueste lo que falta de un trabajo, en puntos."""
+        return max(.3, self.usual(item["size"]) - (item["points"] or 0))
+
+    def usual(self, size: str) -> float:
+        """Lo que cuesta uno de ese tamaño: el promedio de los ya medidos, o el supuesto."""
         with self._lock:
-            known = [r["points"] for r in self._db.execute("SELECT points FROM queue WHERE state=? AND size=? AND points>0 ORDER BY ended DESC LIMIT 5", (DONE, item["size"]))]
-        expected = sum(known) / len(known) if len(known) >= 2 else SIZES[item["size"]]
-        return max(.3, expected - (item["points"] or 0))
+            known = [r["points"] for r in self._db.execute("SELECT points FROM queue WHERE state=? AND size=? AND points>0 ORDER BY ended DESC LIMIT 5", (DONE, size))]
+        return sum(known) / len(known) if len(known) >= 2 else SIZES[size]
 
     # -- medir ---------------------------------------------------------------------
     def gather(self) -> None:
@@ -272,7 +285,7 @@ class Governor:
             if rows is not None:
                 self._rows[host] = (self._now(), rows)
         for source, runner in self.runners.items():
-            if self._db.execute("SELECT 1 FROM queue WHERE source=? AND delegation IS NOT NULL AND state<>?", (source, OUT)).fetchone():
+            if self._db.execute("SELECT 1 FROM queue WHERE source=? AND state<>?", (source, OUT)).fetchone():
                 runner.refresh()
 
     def _spends(self) -> list[Spend] | None:
@@ -412,7 +425,7 @@ class Governor:
             waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"])]
             if len(running) < int(self._rule()["simultaneas"]) and len(running) + others < 3:
                 able = [i for i in waiting if not self._waiting_for(i)]
-                fits = next((i for i in able if self.estimate(i) <= room), None)
+                fits = next((i for i in able if self._fits(i, room)), None)
                 if fits is None and able and budget.days_left == 1 and room >= .5:
                     fits = min(able, key=self.estimate)  # Hoy se pierde lo que no se use: empieza y sigue la semana que viene.
                 if fits is not None:
@@ -422,7 +435,8 @@ class Governor:
                 self._empty(budget)
 
     def _waiting_for(self, item: dict) -> str:
-        why = self.waits(item)
+        runner = self.runners.get(item["source"])
+        why = self.waits(item) or (runner.full() if runner and not item["delegation"] else "")
         if why != (item["note"] or "") and (why or (item["note"] or "").startswith("Espera a que termine")):
             self._set(item["id"], note=why)  # Se ve en la cola por qué no sale.
         return why
@@ -433,9 +447,8 @@ class Governor:
         return budget.auto_left < -OVERRUN or reserve < 0 or budget.free <= 1
 
     def _launch(self, item: dict, room: float) -> None:
-        now, points = iso(self._now()), min(self.estimate(item), room)
+        now, points, runner = iso(self._now()), min(self.estimate(item), room), self.runners.get(item["source"])
         try:
-            runner = self.runners.get(item["source"])
             if item["delegation"]:
                 runner.resume(item["delegation"]) if runner else self._delegation.continue_automatic(item["delegation"], CONTINUE)
                 self._set(item["id"], state=RUNNING, note="", launched=now)
@@ -456,6 +469,9 @@ class Governor:
                     self._set(item["id"], state=READY, delegation=None, note="El chat anterior ya no está: empieza de nuevo.")
                 else:
                     self._set(item["id"], state=STUCK, note=f"No arrancó: {clean(str(exc), 160)}", ended=now)
+                return
+            if runner and not item["delegation"] and (full := runner.full()):
+                self._set(item["id"], note=full)  # Se ocupó justo antes: es esperar, no una falla.
                 return
             tries = item["tries"] + 1
             self._set(item["id"], tries=tries, note=f"No arrancó: {clean(str(exc), 160)}", **({"state": STUCK, "ended": now} if tries >= 5 else {}))
