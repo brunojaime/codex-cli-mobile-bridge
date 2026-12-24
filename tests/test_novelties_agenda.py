@@ -233,6 +233,15 @@ def test_a_calendar_bruno_deleted_is_not_put_back(world):
     assert "borraste" in world.told[-1]["open"][0]["title"]
 
 
+def test_a_refused_color_does_not_stop_the_rest(world):
+    world.add("Mandar el presupuesto de la web")
+    world.google.fail = (lambda m, p: "calendarList" in p, 401)
+    assert world.agenda.tick()["creados"] == 1 and world.agenda.status()["estado"] == "funciona"
+    calls = len(world.google.log)
+    world.later(minutes=31)
+    assert not [p for _m, p in world.google.log[calls:] if "calendarList" in p]  # No insiste.
+
+
 def test_waits_for_the_permission_and_starts_alone(tmp_path):
     world = World(tmp_path, access=False)
     world.add("Mandar el presupuesto de la web")

@@ -298,7 +298,8 @@ class PendingCalendar:
             self._save(state)
         if not state.get("color"):
             path = f"/users/me/calendarList/{urllib.parse.quote(state['id'], safe='')}?colorRgbFormat=true"
-            self._google("PATCH", path, {"backgroundColor": COLOR, "foregroundColor": "#FFFFFF", "selected": True})
+            # Es un detalle: Google documenta que este permiso alcanza para el color, pero contesta 401 (24/12/2026). Queda el que ponga él.
+            self._google("PATCH", path, {"backgroundColor": COLOR, "foregroundColor": "#FFFFFF", "selected": True}, fine=(400, 401, 403, 404))
             self._save(state := state | {"color": True})
         return state["id"]
 
