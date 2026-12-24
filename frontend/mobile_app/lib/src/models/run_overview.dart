@@ -126,6 +126,8 @@ class RunCard {
     this.createdAt,
     this.updatedAt,
     this.completedAt,
+    this.hostKey = '',
+    this.hostLabel = '',
   });
 
   factory RunCard.fromJson(Map<String, dynamic> json, {DateTime? receivedAt}) =>
@@ -182,6 +184,56 @@ class RunCard {
   final DateTime? createdAt;
   final DateTime? updatedAt;
   final DateTime? completedAt;
+
+  /// Machine that owns the run. Ids are only unique inside one machine, so a
+  /// run is always [hostKey] plus id and every action goes back to its owner.
+  final String hostKey;
+
+  /// «Mac», «Lenovo», «Batata». Empty when the Bridge works alone.
+  final String hostLabel;
+
+  String get runKey => '$hostKey|$jobId';
+  String get sessionKey => '$hostKey|$sessionId';
+
+  /// The voice/text chat with a role of Equipo («Voz · Ingeniera»). It is a
+  /// conversation, not a job: it never counts as an agent working.
+  bool get isTeamChat => sessionTitle.startsWith(_teamChatPrefix);
+
+  /// «Ingeniera», for a [isTeamChat] run.
+  String get teamRole => sessionTitle.substring(_teamChatPrefix.length).trim();
+
+  static const _teamChatPrefix = 'Voz · ';
+
+  RunCard copyWith({
+    RunState? state,
+    String? headline,
+    List<PendingInteraction>? pending,
+    String? hostKey,
+    String? hostLabel,
+  }) =>
+      RunCard(
+        jobId: jobId,
+        sessionId: sessionId,
+        sessionTitle: sessionTitle,
+        workspaceName: workspaceName,
+        engine: engine,
+        state: state ?? this.state,
+        request: request,
+        headline: headline ?? this.headline,
+        output: output,
+        pending: pending ?? this.pending,
+        steps: steps,
+        failedSteps: failedSteps,
+        filesChanged: filesChanged,
+        elapsedSeconds: elapsedSeconds,
+        receivedAt: receivedAt,
+        error: error,
+        createdAt: createdAt,
+        updatedAt: updatedAt,
+        completedAt: completedAt,
+        hostKey: hostKey ?? this.hostKey,
+        hostLabel: hostLabel ?? this.hostLabel,
+      );
 
   bool get isActive =>
       state == RunState.needsYou ||

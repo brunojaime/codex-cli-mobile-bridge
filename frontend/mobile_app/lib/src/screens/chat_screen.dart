@@ -22,6 +22,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/chat_session_summary.dart';
 import '../models/execution_origin.dart';
 import '../models/fleet.dart';
+import '../services/panel_hosts_store.dart';
 import '../models/project_chat_entry.dart';
 import '../widgets/fleet_panel.dart';
 import '../widgets/claude_usage_button.dart';
@@ -747,12 +748,46 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   static const int _sessionGroupPageSize = 5;
   RunsMonitor? _runsMonitor;
   bool _showDashboard = false;
+  bool _openingRun = false;
 
-  Future<void> _openRunSession(String sessionId) async {
-    if (!mounted) return;
-    setState(() => _showDashboard = false);
-    if (_chatController.selectedSessionId != sessionId) {
-      await _chatController.selectSession(sessionId);
+  /// Opens the chat of [run] on the machine that owns it.
+  Future<void> _openRun(RunCard run) async {
+    final monitor = _runsMonitor;
+    if (!mounted || monitor == null || _openingRun) return;
+    if (monitor.isConnectedHost(run)) {
+      setState(() => _showDashboard = false);
+      if (_chatController.selectedSessionId != run.sessionId) {
+        await _chatController.selectSession(run.sessionId);
+      }
+      return;
+    }
+    _openingRun = true;
+    try {
+      final client = monitor.clientOf(run);
+      if (client == null) {
+        _showNotificationNotice('No sé cómo llegar a ${run.hostLabel} desde la app.');
+        return;
+      }
+      try {
+        // Changing server only makes sense if the other one answers.
+        await client.getHealth().timeout(const Duration(seconds: 8));
+      } catch (_) {
+        _showNotificationNotice('${run.hostLabel} no responde. Probá de nuevo en un momento.');
+        return;
+      }
+      if (!mounted) return;
+      final opened = await _openFleetSession(FleetSession(
+        host: run.hostKey,
+        hostLabel: run.hostLabel,
+        appUrl: client.baseUrl,
+        id: run.sessionId,
+        title: run.sessionTitle,
+        workspaceName: run.workspaceName,
+        running: run.isActive,
+      ));
+      if (opened && mounted) setState(() => _showDashboard = false);
+    } finally {
+      _openingRun = false;
     }
   }
 
@@ -762,12 +797,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _stopRun(RunCard run) async {
-    final stopped = await _chatController.cancelJob(run.jobId);
+    final monitor = _runsMonitor;
+    if (monitor == null) return;
+    final stopped =
+        await monitor.stop(run, connected: _chatController.cancelJob);
     if (!mounted) return;
+    final where = run.hostLabel.isEmpty ? '' : ' en ${run.hostLabel}';
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-      content: Text(stopped ? 'Detuviste "${run.sessionTitle}"' : 'No se pudo detener'),
+      content: Text(stopped
+          ? 'Detuviste "${run.sessionTitle}"$where'
+          : 'No se pudo detener "${run.sessionTitle}"$where'),
     ));
-    await _runsMonitor?.refresh();
   }
 
   Future<void> _newTaskFromDashboard() async {
@@ -859,7 +899,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       animation: monitor,
       builder: (context, _) {
         final sessionId = _chatController.selectedSessionId;
-        final runs = monitor.overview.runs
+        final runs = monitor.connectedRuns
             .where((run) => run.sessionId == sessionId && run.pending.isNotEmpty)
             .toList();
         if (runs.isEmpty) return const SizedBox.shrink();
@@ -880,7 +920,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           child: InteractionCard(
                             key: ValueKey('chat-interaction-${pending.requestId}'),
                             interaction: pending,
-                            busy: monitor.isAnswering(pending.requestId),
+                            busy: monitor.isAnswering(run, pending.requestId),
                             onDecide: (decision) =>
                                 monitor.respond(run, pending, decision),
                           ),
@@ -953,7 +993,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       body: SafeArea(
         child: RunsDashboard(
           monitor: monitor,
-          onOpenRun: (run) => unawaited(_openRunSession(run.sessionId)),
+          onOpenRun: (run) => unawaited(_openRun(run)),
           onStopRun: _stopRun,
           onNewTask: _newTaskFromDashboard,
         ),
@@ -1000,8 +1040,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _showDashboard = true;
       _runsMonitor = RunsMonitor(
         alerts: createRunAlerts(),
-        onOpenSession: (sessionId) => unawaited(_openRunSession(sessionId)),
+        onOpenRun: (run) => unawaited(_openRun(run)),
+        store: widget.enableServerBootstrap ? PanelHostsStore() : null,
       )..attach(_chatController.apiClient);
+      unawaited(_runsMonitor!.restore());
     }
     _chatNotificationTaps = _notificationNavigation?.chatTaps.listen((_) {
       unawaited(_openPendingChatNotification());
@@ -1067,10 +1109,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     if (state == AppLifecycleState.resumed) {
       unawaited(_markCurrentSessionAsRead());
+      _runsMonitor?.resume();
       _chatController.handleAppResumed();
       if (widget.enableServerBootstrap) _chatController.startLiveSync();
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      // Sin avisos del navegador nadie mira el Panel en segundo plano.
+      if (_runsMonitor?.alerts.supported == false) _runsMonitor!.pause();
       _chatController.stopLiveSync();
     }
   }
@@ -2375,7 +2420,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Future<void> _showStatusCommand() async {
     final session = _chatController.currentSession;
-    final sessionRuns = (_runsMonitor?.overview.runs ?? const <RunCard>[])
+    final sessionRuns = (_runsMonitor?.connectedRuns ?? const <RunCard>[])
         .where((item) => item.sessionId == session?.id)
         .toList()
       ..sort((a, b) {
@@ -5202,11 +5247,15 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
       final overview = await controller.apiClient.fleetOverview(limit: 100);
       if (!mounted || controller != _chatController) return;
       setState(() => _fleetOverview = overview);
+      _runsMonitor?.setFleet(overview, from: controller.apiClient.baseUrl);
       if (overview != null) _notifyFleetQuestions(overview);
     } catch (_) {
       // Informativo: si no responde se conserva lo último que se vio.
+      _runsMonitor?.fleetFailed(from: controller.apiClient.baseUrl);
     } finally {
       _fleetRefreshing = false;
+      // Cambió de servidor mientras tanto: se le pregunta al nuevo.
+      if (mounted && controller != _chatController) unawaited(_refreshFleet());
     }
   }
 
@@ -5249,11 +5298,12 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
 
   String _normalizeUrl(String url) => url.trim().replaceAll(RegExp(r'/+$'), '');
 
-  Future<void> _openFleetSession(FleetSession session) async {
+  /// False: no se pudo llegar a ese equipo.
+  Future<bool> _openFleetSession(FleetSession session) async {
     final url = session.appUrl;
     if (url == null || url.isEmpty) {
       _showNotificationNotice('No sé cómo llegar a ${session.hostLabel} desde la app.');
-      return;
+      return false;
     }
     final target = _normalizeUrl(url);
     final active = _normalizeUrl(_activeServer?.baseUrl ?? widget.initialApiBaseUrl);
@@ -5264,12 +5314,13 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
         profile ??= await _addServerProfile(session.hostLabel, target);
       } catch (error) {
         _showNotificationNotice('No pude conectar con ${session.hostLabel}.');
-        return;
+        return false;
       }
-      if (profile == null || !await _switchToServer(profile)) return;
+      if (profile == null || !await _switchToServer(profile)) return false;
     }
     await _chatController.refreshSessions();
     await _chatController.selectSession(session.id);
+    return true;
   }
 
   Future<void> _answerFleetQuestion(FleetPlacement question, String choice) async {
