@@ -61,7 +61,17 @@ class MessageOutbox extends ChangeNotifier {
     }
   }
 
-  Future<void> enqueue(Map<String, dynamic> payload, {XFile? audio}) =>
+  static String newSubmissionId([int? micros]) {
+    final random = Random.secure();
+    final suffix = List.generate(16,
+            (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'))
+        .join();
+    return '${micros ?? DateTime.now().toUtc().microsecondsSinceEpoch}-$suffix';
+  }
+
+  /// [id]: the one already used if this message was first tried another way.
+  Future<void> enqueue(Map<String, dynamic> payload,
+          {XFile? audio, String? id}) =>
       _serialize(() async {
         await initialize();
         if (_entries.where((e) => !e.isAccepted).length >= 100) {
@@ -71,12 +81,8 @@ class MessageOutbox extends ChangeNotifier {
         final micros =
             max(DateTime.now().toUtc().microsecondsSinceEpoch, _lastMicros + 1);
         _lastMicros = micros;
-        final random = Random.secure();
-        final suffix = List.generate(16,
-                (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'))
-            .join();
         final entry = OutboxEntry(
-            id: '$micros-$suffix',
+            id: id ?? newSubmissionId(micros),
             payload: Map.of(payload),
             createdAt:
                 DateTime.fromMicrosecondsSinceEpoch(micros, isUtc: true));

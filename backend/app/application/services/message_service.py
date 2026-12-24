@@ -2444,8 +2444,11 @@ class MessageService:
         message = self._repository.get_message(self._client_submission_message_id(submission_id))
         if message is None:
             return None
-        return next((job for job in self._repository.list_jobs_for_session(message.session_id)
-                     if job.user_message_id == message.id), None)
+        jobs = self._repository.list_jobs_for_session(message.session_id)
+        if message.reason_code == ChatMessageReasonCode.STEERED_INTO_RUNNING_TURN:
+            # It already joined a running turn: that run is its delivery.
+            return next((job for job in jobs if job.run_id == message.run_id), None)
+        return next((job for job in jobs if job.user_message_id == message.id), None)
 
     def get_job(self, job_id: str) -> Job | None:
         job = self._repository.get_job(job_id)

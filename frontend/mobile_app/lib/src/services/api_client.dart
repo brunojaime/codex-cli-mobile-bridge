@@ -2916,12 +2916,18 @@ class ApiClient {
   }
 
   /// Redirects a running job. Returns false when the backend cannot steer it.
-  Future<bool> steerJob(String jobId, String message) async {
+  /// [submissionId] identifies the message if it must later go through the
+  /// queue because this answer never arrived.
+  Future<bool> steerJob(String jobId, String message,
+      {String? submissionId}) async {
     final response = await _client.post(
       Uri.parse('$baseUrl/jobs/$jobId/steer'),
       headers: const <String, String>{'Content-Type': 'application/json'},
-      body: jsonEncode(<String, String>{'message': message}),
-    );
+      body: jsonEncode(<String, String>{
+        'message': message,
+        if (submissionId != null) 'client_submission_id': submissionId,
+      }),
+    ).timeout(const Duration(seconds: 30));
     if (response.statusCode == 200) return true;
     if (response.statusCode == 409 || response.statusCode == 404) return false;
     throw Exception('Failed to steer job: ${response.body}');
