@@ -35,13 +35,30 @@ opción y después reiniciar con `scripts/restart_when_idle.sh … --wait-detach
 ## Frenos
 
 Un agente aparte nunca queda suelto: se detiene al vencer su límite de tiempo, a los 60 minutos sin Bridge, y
-a los 90 segundos si terminó su turno y nadie lo recoge. Detener, permisos, preguntas y mensajes agregados en
+a los 90 segundos si terminó su turno, no le quedan tareas de fondo y nadie lo recoge. Detener, permisos, preguntas y mensajes agregados en
 marcha funcionan igual. Con el disco lleno también se los puede detener, aunque la base no conteste.
 
 Un agente no puede darse un permiso, cambiar el modo de permisos ni hablarle a un rol como si fuera Bruno: si el pedido sale de un
 proceso que desciende de un agente de este Bridge, contesta 403 (`api/owner_device.py`, `agent_behind`). Agrega unos 50 ms a esos
 pedidos. No reconoce a un proceso que el agente haya soltado del todo ni a uno que entre por la red privada: es un cinturón más, no
 una pared.
+
+## Mensajes mientras hay tareas de fondo
+
+Un Claude que ya contestó pero tiene comandos o subagentes en segundo plano sigue vivo hasta que terminan. Mientras tanto escucha:
+
+- Un texto se suma al trabajo en curso, como siempre (`/jobs/{id}/steer`).
+- Lo que va a la cola del chat (adjuntos, o lo escrito cuando no se podía sumar) entra solo en ese mismo Claude, de a uno, y cada
+  mensaje recibe su propia respuesta. Sólo si correría igual: misma carpeta, modelo, permisos y freno de correcciones. Si algo
+  difiere, o es un comando como `/compact`, espera su turno.
+- Detener uno de esos mensajes interrumpe sólo su respuesta. Detener el trabajo principal detiene todo, también lo de fondo.
+- Deja de escuchar `CLAUDE_BACKGROUND_LISTEN_HOURS` (24) después de lo último que pasó. No corta las tareas de fondo; desde ahí, lo
+  nuevo espera en la cola, como antes.
+- Con el Bridge caído, un agente con tareas de fondo no se da por terminado: le corren los 60 minutos de siempre.
+
+Qué tareas siguen vivas lo dice Claude (`background_tasks_changed`). Una versión que no lo informe se cierra al contestar, como antes.
+Codex no cambia. Al entregar un mensaje de la cola queda un renglón `turn` en la `entrada` del trabajo principal: una versión anterior
+del Bridge no lo entiende y podría repetir ese mensaje, así que para volver atrás hay que usar `--wait-detached`.
 
 ## Reinicios
 
@@ -58,3 +75,4 @@ Con el disco lleno el Bridge no llega a arrancar: launchd insiste y vuelve solo 
 
 `tests/test_agent_executor.py` levanta un Bridge de verdad con agentes simulados, lo reinicia o lo mata en cada
 momento delicado y revisa que no falte ni se repita nada.
+`tests/test_background_queue.py` hace lo mismo con los mensajes que llegan mientras hay tareas de fondo.

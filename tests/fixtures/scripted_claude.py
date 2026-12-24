@@ -1,13 +1,18 @@
 """Claude simulado para reinicios: sigue el guion que viene en el mensaje y anota cada renglón que recibe.
 
 LOG=<archivo> obligatorio. Pasos: STREAM=<n> (n partes de 0,1 s), TOOL=<s> (herramienta que tarda), STEER (espera
-un mensaje agregado), PERMISSION (pide permiso y espera), CALL=<archivo> (pide lo que dice ahí, {url, body}, desde un comando). Al final responde y espera que le cierren la entrada.
+un mensaje agregado), PERMISSION (pide permiso y espera), BG=<s> (deja una tarea de fondo que termina <s> después de
+contestar), HUERFANA (el chat se retoma con una tarea vieja: Claude la cierra con un resultado vacío antes de empezar), CALL=<archivo> (pide lo que dice ahí, {url, body}, desde un comando). Al final responde y espera que le cierren la entrada.
+Como el Claude real (medido con la 2.1.355): con la entrada cerrada sigue hasta que terminan sus tareas de fondo, y al
+terminar una abre un turno para contarlo. Un mensaje agregado con DEMORA=<s> tarda eso en contestarse y se puede interrumpir.
 """
 
 import json
+import queue
 import re
 import subprocess
 import sys
+import threading
 import time
 
 first = sys.stdin.readline()
@@ -37,11 +42,21 @@ def read():
 
 
 def echo(payload):
-    emit({"type": "user", "uuid": payload.get("uuid"), "message": payload["message"]})
+    emit({"type": "user", "isReplay": True, "uuid": payload.get("uuid"), "message": payload["message"]})
 
 
+def tasks(*ids):
+    emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": i, "task_type": "local_bash"} for i in ids]})
+
+
+background = None
 emit({"type": "system", "subtype": "init"})
-for step, value in re.findall(r"\b(STREAM|TOOL|STEER|PERMISSION|CALL)(?:=([\d.]+(?!\S)|/\S+))?", text):
+if "HUERFANA" in text:
+    emit({"type": "result", "is_error": False, "result": "", "num_turns": 0, "origin": {"kind": "task-notification"}})
+    time.sleep(0.5)
+    emit({"type": "system", "subtype": "init"})
+emit({"type": "user", "isReplay": True, "uuid": "pedido", "message": json.loads(first)["message"]})
+for step, value in re.findall(r"\b(STREAM|TOOL|STEER|PERMISSION|CALL|BG)(?:=([\d.]+(?!\S)|/\S+))?", text):
     if step == "STREAM":
         emit({"type": "stream_event", "event": {"type": "message_start"}})
         answer.append(" ".join(f"parte{i}" for i in range(int(value))))
@@ -58,6 +73,9 @@ for step, value in re.findall(r"\b(STREAM|TOOL|STEER|PERMISSION|CALL)(?:=([\d.]+
         got = read()
         echo(got)
         answer.append("agregado: " + got["message"]["content"][0]["text"])
+    elif step == "BG":
+        background = float(value)
+        tasks("fondo")
     elif step == "CALL":
         with open(value) as f:
             call = json.load(f)
@@ -69,7 +87,35 @@ for step, value in re.findall(r"\b(STREAM|TOOL|STEER|PERMISSION|CALL)(?:=([\d.]+
         got = read()
         answer.append("permiso: " + got["response"]["response"]["behavior"])
 emit({"type": "result", "is_error": False, "result": " · ".join(answer) or "listo", "num_turns": 1, "usage": {"input_tokens": 10, "output_tokens": 5}})
-while (extra := read()) is not None:
-    echo(extra)
-    emit({"type": "result", "is_error": False, "result": "extra: " + extra["message"]["content"][0]["text"], "num_turns": 1})
+lines = queue.Queue()
+threading.Thread(target=lambda: [lines.put(line) for line in iter(read, None)] + [lines.put(None)], daemon=True).start()
+ends = time.monotonic() + background if background is not None else None
+closed = False
+while not closed or ends is not None:
+    try:
+        extra = lines.get(timeout=0.05)
+    except queue.Empty:
+        extra = {}
+    if extra is None:
+        closed = True
+        log.write("CERRADA\n")
+    elif extra.get("type") == "user":
+        said = extra["message"]["content"][0]["text"]
+        images = sum(block["type"] == "image" for block in extra["message"]["content"])
+        echo(extra)
+        until = time.monotonic() + float((re.search(r"DEMORA=([\d.]+)", said) or [0, 0])[1])
+        stopped = False
+        while time.monotonic() < until and not stopped:
+            try:
+                stopped = (lines.get(timeout=0.05) or {}).get("request", {}).get("subtype") == "interrupt"
+            except queue.Empty:
+                pass
+        emit({"type": "result", "is_error": stopped, "subtype": "error_during_execution" if stopped else "success", "num_turns": 1,
+              "result": "" if stopped else "extra: " + said.split("User message:\n")[-1].split("\n\n")[0] + (f" (+{images} imagen)" if images else "")})
+    if ends is not None and time.monotonic() >= ends:
+        ends = None
+        log.write("FONDO TERMINADO\n")
+        tasks()
+        emit({"type": "system", "subtype": "init"})
+        emit({"type": "result", "is_error": False, "result": "terminó lo de fondo", "num_turns": 1, "origin": {"kind": "task-notification"}})
 log.write("END\n")
