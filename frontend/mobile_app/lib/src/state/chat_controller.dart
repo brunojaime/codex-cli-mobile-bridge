@@ -594,6 +594,9 @@ class ChatController extends ChangeNotifier {
         turnSummariesEnabled: turnSummariesEnabled,
       );
       _errorText = null;
+      // An older selection still loading must not replace the new chat.
+      _selectionRevision += 1;
+      _isLoadingOlderMessages = false;
       _selectedSessionId = session.id;
       _currentSession = session;
       _trackPendingJobsFromSession(session);
@@ -682,7 +685,9 @@ class ChatController extends ChangeNotifier {
         sessionId,
         profileId: profileId,
       );
-      _currentSession = _overlaySessionWithJobSnapshots(session);
+      if (_selectedSessionId == sessionId) {
+        _currentSession = _overlaySessionWithJobSnapshots(session);
+      }
       await refreshSessions();
       _reconcilePendingJobsForSession(_currentSession);
       _trackPendingJobsFromSession(_currentSession);
@@ -958,7 +963,9 @@ class ChatController extends ChangeNotifier {
           agents: updatedAgents,
         ),
       );
-      _currentSession = _overlaySessionWithJobSnapshots(session);
+      if (_selectedSessionId == sessionId) {
+        _currentSession = _overlaySessionWithJobSnapshots(session);
+      }
       await refreshSessions();
       _reconcilePendingJobsForSession(_currentSession);
       _trackPendingJobsFromSession(_currentSession);
@@ -985,7 +992,9 @@ class ChatController extends ChangeNotifier {
         sessionId,
         configuration: configuration,
       );
-      _currentSession = _overlaySessionWithJobSnapshots(session);
+      if (_selectedSessionId == sessionId) {
+        _currentSession = _overlaySessionWithJobSnapshots(session);
+      }
       await refreshSessions();
       _reconcilePendingJobsForSession(_currentSession);
       _trackPendingJobsFromSession(_currentSession);
@@ -1013,7 +1022,9 @@ class ChatController extends ChangeNotifier {
         sessionId,
         workspacePath: workspacePathOverride ?? currentSession.workspacePath,
       );
-      _currentSession = _overlaySessionWithJobSnapshots(result.session);
+      if (_selectedSessionId == sessionId) {
+        _currentSession = _overlaySessionWithJobSnapshots(result.session);
+      }
       await refreshSessions();
       _reconcilePendingJobsForSession(_currentSession);
       _trackPendingJobsFromSession(_currentSession);
@@ -1026,8 +1037,9 @@ class ChatController extends ChangeNotifier {
     }
   }
 
-  Future<bool> updateTurnSummariesEnabled(bool enabled) async {
-    final sessionId = _selectedSessionId;
+  Future<bool> updateTurnSummariesEnabled(bool enabled,
+      {String? sessionIdOverride}) async {
+    final sessionId = sessionIdOverride ?? _selectedSessionId;
     if (sessionId == null) {
       return false;
     }
@@ -1038,7 +1050,9 @@ class ChatController extends ChangeNotifier {
         sessionId,
         enabled: enabled,
       );
-      _currentSession = _overlaySessionWithJobSnapshots(session);
+      if (_selectedSessionId == sessionId) {
+        _currentSession = _overlaySessionWithJobSnapshots(session);
+      }
       await refreshSessions();
       _reconcilePendingJobsForSession(_currentSession);
       _trackPendingJobsFromSession(_currentSession);
@@ -1077,7 +1091,8 @@ class ChatController extends ChangeNotifier {
       return false;
     }
     if (turnSummariesChanged &&
-        !await updateTurnSummariesEnabled(turnSummariesEnabled)) {
+        !await updateTurnSummariesEnabled(turnSummariesEnabled,
+            sessionIdOverride: currentSession.id)) {
       return false;
     }
     return true;
@@ -1530,7 +1545,9 @@ class ChatController extends ChangeNotifier {
         messageId,
         action: action,
       );
-      _currentSession = _overlaySessionWithJobSnapshots(session);
+      if (_selectedSessionId == sessionId) {
+        _currentSession = _overlaySessionWithJobSnapshots(session);
+      }
       _reconcilePendingJobsForSession(_currentSession);
       _trackPendingJobsFromSession(_currentSession);
       await refreshSessions();
