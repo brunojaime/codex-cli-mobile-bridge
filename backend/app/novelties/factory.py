@@ -76,9 +76,10 @@ class Factory:
         except (RuntimeError, ValueError, KeyError):
             return
 
-    def full(self) -> str:
-        """Por qué no entra otro ahora. Lo dice la fábrica: también arma los que se piden sin pasar por acá."""
-        return "Espera a que termine alguno de los que está armando la fábrica." if self._full else ""
+    def full(self, id: str) -> str:
+        """Por qué no entra ese trabajo ahora. Lo dice la fábrica: también arma los que se piden sin pasar por acá. Si ya lo tomó y acá no se
+        supo (se cortó la respuesta), no espera: pedirlo de nuevo devuelve el mismo."""
+        return "Espera a que termine alguno de los que está armando la fábrica." if self._full and not any(e.get("clave") == id for e in self._seen) else ""
 
     def board(self) -> list[dict]:
         return [{"id": e["id"], "status": STATUS.get(e["status"], WORKING), "summary": clean(str(e.get("nota") or ""), 300), "sessions": [str(s) for s in e.get("sesiones") or []]} for e in self._seen]
