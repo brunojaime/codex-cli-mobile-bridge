@@ -646,7 +646,8 @@ class ApiClient {
     final response = await _client.get(Uri.parse('$baseUrl/capabilities'));
 
     if (response.statusCode != 200) {
-      throw Exception('Failed to fetch capabilities: ${response.body}');
+      throw OutboxApiException(response.statusCode,
+          'Failed to fetch capabilities: ${response.body}');
     }
 
     return ServerCapabilities.fromJson(
