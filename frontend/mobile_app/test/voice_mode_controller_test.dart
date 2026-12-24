@@ -62,13 +62,18 @@ class FakeBackend extends VoiceBackend {
   /// Fail this many turn uploads before answering (network down).
   int failTurns = 0;
 
+  /// Identifier each attempt came with.
+  final List<String?> clientIds = <String?>[];
+
   @override
   Future<VoiceTurn> sendTurn(XFile audio,
       {String? roleId,
       String? output,
       String? continues,
       int? voicedMs,
-      bool ownChat = false}) async {
+      bool ownChat = false,
+      String? clientId}) async {
+    clientIds.add(clientId);
     final waitFor = gate;
     if (waitFor != null) await waitFor.future;
     if (failTurns > 0) {
@@ -197,8 +202,12 @@ class FakeBackend extends VoiceBackend {
       String? output,
       String? continues,
       int? voicedMs,
-      bool ownChat = false}) async {
-    if (failFinish) throw Exception('lost');
+      bool ownChat = false,
+      String? clientId}) async {
+    if (failFinish) {
+      clientIds.add(clientId);
+      throw Exception('lost');
+    }
     chunkSizes.add(pcm.length);
     finished.add(streamId);
     return sendTurn(XFile('unused'),
@@ -466,6 +475,25 @@ void main() {
     expect(backend.finished, isEmpty);
     expect(backend.turns, 1);
     expect(mic.stops, 1);
+    controller.dispose();
+  });
+
+  test('todos los intentos de una misma grabación llevan el mismo identificador', () async {
+    final backend = FakeBackend()
+      ..streams = true
+      ..failFinish = true
+      ..failTurns = 1;
+    final mic = FakeMic()
+      ..live = true
+      ..levels.addAll(<double>[...List<double>.filled(6, -20), ...List<double>.filled(10, -70)]);
+    final controller = _controller(backend, mic, FakeSpeaker())
+      ..retryDelay = const Duration(milliseconds: 10);
+    await controller.start();
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    expect(backend.turns, 1);
+    expect(backend.clientIds, hasLength(3));
+    expect(backend.clientIds.first, isNotNull);
+    expect(backend.clientIds.toSet(), hasLength(1));
     controller.dispose();
   });
 
@@ -1503,7 +1531,8 @@ class NothingHeardBackend extends FakeBackend {
       String? output,
       String? continues,
       int? voicedMs,
-      bool ownChat = false}) async {
+      bool ownChat = false,
+      String? clientId}) async {
     refused++;
     throw const VoiceNothingHeard();
   }

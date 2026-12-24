@@ -70,7 +70,8 @@ class TeamBackend extends FakeBackend {
       String? output,
       String? continues,
       int? voicedMs,
-      bool ownChat = false}) async {
+      bool ownChat = false,
+      String? clientId}) async {
     sentRoles.add(roleId);
     ownChats.add(ownChat);
     await gate?.future;

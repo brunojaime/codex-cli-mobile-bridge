@@ -69,14 +69,16 @@ class ApiVoiceBackend implements VoiceBackend {
           String? output,
           String? continues,
           int? voicedMs,
-          bool ownChat = false}) =>
+          bool ownChat = false,
+          String? clientId}) =>
       _heard(() => _api.sendVoiceTurn(audio,
           roleId: roleId,
           output: output,
           continues: continues,
           voicedMs: voicedMs,
           ownChat: ownChat,
-          rich: rich));
+          rich: rich,
+          clientId: clientId));
 
   /// «Only noise» from the Bridge becomes [VoiceNothingHeard].
   static Future<VoiceTurn> _heard(Future<VoiceTurn> Function() send) async {
@@ -185,14 +187,16 @@ class ApiVoiceBackend implements VoiceBackend {
           String? output,
           String? continues,
           int? voicedMs,
-          bool ownChat = false}) =>
+          bool ownChat = false,
+          String? clientId}) =>
       _heard(() => _api.finishVoiceStream(streamId, pcm,
           roleId: roleId,
           output: output,
           continues: continues,
           voicedMs: voicedMs,
           ownChat: ownChat,
-          rich: rich));
+          rich: rich,
+          clientId: clientId));
 
   @override
   Future<void> reportDrop(Map<String, Object?> metrics) =>
