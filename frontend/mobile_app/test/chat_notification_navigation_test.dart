@@ -71,6 +71,27 @@ void main() {
       await service.taps.close();
     });
   }
+  testWidgets('tocar un aviso con el Panel abierto muestra ese chat', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final service = _Notifications()..pending = target;
+    final controller = ChatController(apiClient: _Api());
+    await tester.pumpWidget(MaterialApp(
+        home: ChatScreen(
+            initialApiBaseUrl: target.server,
+            notificationService: service,
+            controllerOverride: controller,
+            enableRunsDashboard: true,
+            enableServerBootstrap: false)));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(controller.selectedSessionId, 'session-a');
+    expect(find.text('Respuesta que originó el aviso'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 30));
+    controller.dispose();
+    await service.taps.close();
+  });
   testWidgets('«Escuchar» on a delegated notice opens the voice mode', (tester) async {
     SharedPreferences.setMockInitialValues({});
     const delegated = ChatNotificationTarget(
