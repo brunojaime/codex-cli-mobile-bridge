@@ -6519,7 +6519,11 @@ def test_exec_mode_falls_back_to_streamed_agent_message_when_output_file_is_empt
     assert said_by_user(payload["response"]) == "json-only:hello from streamed json"
 
 
-def test_app_server_streaming_exposes_partial_response_before_completion() -> None:
+def test_app_server_streaming_exposes_partial_response_before_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Con el equipo cargado, 50 ms de respuesta parcial se escapan entre dos consultas.
+    monkeypatch.setenv("FAKE_CODEX_CHUNK_SECONDS", "0.6")
     client = build_app_server_streaming_client()
     message = "this response should stream across multiple chunks"
 
@@ -6554,6 +6558,7 @@ def test_app_server_streaming_accepts_legacy_delta_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("FAKE_CODEX_LEGACY_DELTA", "1")
+    monkeypatch.setenv("FAKE_CODEX_CHUNK_SECONDS", "0.6")
     client = build_app_server_streaming_client()
     message = "legacy delta format"
 
@@ -6561,7 +6566,7 @@ def test_app_server_streaming_accepts_legacy_delta_events(
     assert create_response.status_code == 202
     job_id = create_response.json()["job_id"]
 
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + 10.0
     partial_payload: dict | None = None
     while time.monotonic() < deadline:
         response = client.get(f"/response/{job_id}")

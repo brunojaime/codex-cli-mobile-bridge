@@ -19,14 +19,14 @@ from uuid import uuid4
 
 from backend.app.application.services.permission_desk import ask_for_push
 from backend.app.application.services.voice_decision_options import strip_options
+from backend.app.application.services.voice_briefing import ID as BRIEFING
 from backend.app.application.services.voice_delegation_service import (
-    is_quiet,
     DEFAULT_ROLE,
     ROLE_LABELS,
     delegated_push_text,
+    asked_results,
     delegation_meta_for_session,
     news_for_push,
-    result_id_for_session,
     spoken_excerpt,
 )
 from backend.app.application.services.voice_mode_service import car_job_role
@@ -357,8 +357,8 @@ class PushNotificationService:
                     getattr(self.settings, "voice_mode_delegation_state_path", None),
                     row["session_id"],
                 ) or {}
-                if meta.get("automatic") and is_quiet(datetime.now(timezone.utc)):
-                    raise PushError("Lo automático no avisa de noche.", 410)
+                if meta.get("automatic"):
+                    raise PushError("Lo automático no interrumpe: se cuenta en el resumen.", 410)
                 if meta.get("sent_back") == row["id"]:
                     raise PushError("Todavía está corrigiendo lo que encontró.", 410)
                 if meta.get("silent") and NOTICE_KINDS.get(status) != "decision":
@@ -374,12 +374,19 @@ class PushNotificationService:
                     "role_id": role_id,
                     "role_label": label or "",
                 }
-                result_id = result_id_for_session(
-                    getattr(self.settings, "voice_mode_delegation_state_path", None),
-                    row["session_id"],
-                )
-                if result_id:
-                    extra["result_id"] = result_id
+                asked = asked_results(getattr(self.settings, "voice_mode_delegation_state_path", None), row["session_id"])
+                topics = list(dict.fromkeys(filter(None, (n.get("topic") or n.get("title") for n in asked))))
+                if topics:
+                    # De qué le hablamos: lo que él pidió, no la carpeta.
+                    what = {"decision": "necesita tu decisión", "failed": "falló", "stopped": "se detuvo sin terminar"}.get(asked[0].get("kind"), "terminó")
+                    title = f"{label} · Lo que pediste {what}" if label else f"Lo que pediste {what}"
+                    body = spoken_excerpt(f"{topics[0]}. {body}", 220)
+                if asked:
+                    extra["result_id"] = asked[0]["id"]
+                if len(topics) > 1:
+                    title = "Tengo novedades de lo que me pediste"
+                    body = spoken_excerpt("; ".join(topics) + ".", 220)
+                    extra["result_id"] = BRIEFING
             else:
                 car_role = car_job_role(
                     getattr(self.settings, "voice_mode_state_path", None),
@@ -447,13 +454,15 @@ class PushNotificationService:
             raise PushError("Este aviso ya fue leído.", 410)
         role_id = notice.get("role_id") or DEFAULT_ROLE
         label = ROLE_LABELS.get(role_id, "")
+        urgent = bool(notice.get("urgent"))
+        heading = "Urgente" if urgent else notice["project_name"]
         ready = " Con el correo ya escrito." if notice.get("drafts") else ""
         return {
             "event_id": event["id"],
             "test": False,
-            "title": f"{label} · {notice['project_name']}" if label else notice["project_name"],
+            "title": f"{label} · {heading}" if label else heading,
             "body": (spoken_excerpt(notice.get("summary") or "", 160 - len(ready)) or "Tocá para verlas.") + ready,
-            "summary": notice["project_name"],
+            "summary": heading,
             "session_id": session["id"],
             "workspace_path": session["workspace_path"],
             "message_id": notice["id"],

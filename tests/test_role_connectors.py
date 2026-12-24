@@ -64,13 +64,16 @@ def due(on: str, amount: int, *, state="pending", direction="income", client="Cl
 
 class Board:
     def __init__(self, board=(), results=()) -> None:
-        self._board, self._results = list(board), list(results)
+        self._board, self._results, self.resolved = list(board), list(results), set()
 
     def board(self):
         return self._board
 
     def results(self, *, include_seen=False):
         return self._results
+
+    def solved(self, item):
+        return item["id"] in self.resolved
 
 
 def execution(id: str, status: str, role="ingeniera", **extra) -> dict:
@@ -106,6 +109,13 @@ def test_bridge_says_what_waits_and_when_the_other_machine_is_stale(tmp_path) ->
     sources[0]["ok"] = False
     assert "La Lenovo no responde" in h.read("bridge", {})["avisos"][0]
     assert len(h.read("bridge", {})["datos"]["esperan_decision"]) == 2
+
+
+def test_bridge_does_not_list_a_decision_already_resolved_elsewhere(tmp_path) -> None:
+    board = Board([execution("a", "esperando_decision"), execution("d", "esperando_decision")])
+    board.resolved.add("a")
+    answer = hub(tmp_path, rc.BridgeConnector(board)).read("bridge", {})
+    assert [e["id"] for e in answer["datos"]["esperan_decision"]] == ["d"]
 
 
 def test_a_damaged_board_is_a_failure_not_an_empty_board(tmp_path) -> None:

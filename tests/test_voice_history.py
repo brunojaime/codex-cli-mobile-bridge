@@ -170,6 +170,7 @@ def _result(bridge, delegation, role: str) -> str:
     for message in bridge.messages[launched.session_id]:
         message.updated_at = "2026-12-22T10:00:00"
     bridge.finish(launched.session_id, "PARA BRUNO: quedó.\nEJECUCIÓN: TERMINADA")
+    delegation.briefing.run = lambda job: job()
     return delegation.refresh()[0]["id"]
 
 
@@ -178,15 +179,17 @@ def test_notice_stays_in_the_chat_of_its_role_until_opened(setup) -> None:
     voice = service()
     result = _result(bridge, delegation, "ingeniera")
     assert voice.history()["ingeniera"] == [], "todavía no se anunció"
-    delegation.ack_notice(delegation.next_notice()["id"])
+    notice = delegation.next_notice()
+    delegation.ack_notice(notice["id"])
     chat = voice.history()["ingeniera"]
-    assert chat[-1]["notice_id"] == result and "¿Querés que la veamos?" in chat[-1]["text"]
+    assert chat[-1]["notice_id"] == notice["id"] and chat[-1]["text"].endswith("¿Te cuento?")
     assert voice.history()["encargado"] == []
 
-    turn = voice.open_result(result, via="auto")
-    bridge.finish(turn.session_id, "Me llegó lo de PATSA: quedó.")
-    # Automático: habló el rol solo, Bruno no dijo nada.
-    assert _lines(voice.history()["ingeniera"]) == ["Rol: Me llegó lo de PATSA: quedó."]
+    voice.open_result(notice["id"], via="auto")
+    # Automático: lo contó el Bridge solo, Bruno no dijo nada.
+    [line] = _lines(voice.history()["ingeniera"])
+    assert line.startswith("Rol: Tengo novedades de Nienfos.")
+    assert result == delegation.results(told=True)[0]["id"]
 
 
 def test_own_chat_words_do_not_answer_the_question_of_another_role(setup) -> None:
@@ -211,7 +214,7 @@ def test_declined_offer_is_kept_in_the_chat(setup) -> None:
     turn = voice.submit_text("Ahora no", forced_role_id="ingeniera", own_chat=True)
     assert turn.delegation_action == "offer_declined"
     chat = service().history()["ingeniera"]
-    assert _lines(chat)[-2] == "Bruno: Ahora no" and "queda en pendientes" in chat[-1]["text"]
+    assert _lines(chat)[-2] == "Bruno: Ahora no" and "queda en Pendientes" in chat[-1]["text"]
     assert chat[-1]["job_id"] == turn.job_id
 
 
@@ -221,7 +224,7 @@ def test_older_apps_still_answer_the_offer_from_any_role(setup) -> None:
     _result(bridge, delegation, "ingeniera")
     delegation.ack_notice(delegation.next_notice()["id"])
     turn = voice.submit_text("dale", forced_role_id="encargado")
-    assert turn.role.id == "ingeniera" and turn.delegation_action == "result_opened"
+    assert turn.role.id == "ingeniera" and turn.delegation_action == "briefing"
 
 
 def test_history_api(tmp_path: Path) -> None:

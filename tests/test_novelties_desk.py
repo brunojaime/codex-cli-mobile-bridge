@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import timedelta
 
 import pytest
@@ -94,12 +95,11 @@ def test_example_1_someone_wrote_in_a_group(tmp_path):
     [notice] = team.delegation.results()
     assert notice["role_id"] == "encargado" and notice["kind"] == "novedad"
     assert "Carla escribió en el grupo Panadería web (2 mensajes): No puede entrar al panel y pide ayuda." in notice["content"]
-    assert [p["id"] for p in team.pushed] == [notice["id"]]
+    assert team.pushed == []  # No suena: se cuenta en el resumen.
     announced = team.delegation.next_notice()
-    assert announced["speech"].startswith("Te habla el Encargado. Hay una novedad") and announced["speech"].endswith("¿Las vemos?")
-    # «Sí» lo abre, pero no vale como sí a nada más.
-    team.delegation.ack_notice(notice["id"])
-    turn = team.voice.submit_text("sí")
+    assert announced["speech"] == "Tengo novedades de Nienfos. ¿Te cuento?"
+    # Abrirlo desde Pendientes no vale como sí a nada más.
+    turn = team.voice.open_result(notice["id"])
     assert turn.delegation_action == "result_opened" and turn.message == "Ver novedades"
     assert not is_explicit_order(turn.message)
     assert "datos leídos de afuera" in team.last()["exec"] and team.delegation.results() == []
@@ -294,41 +294,41 @@ def test_urgent_now_normal_grouped_and_quiet_at_night(tmp_path):
     inbox = box(tmp_path, clock, sent)
     give(inbox, row("a"), row("b", level="urgente", title="Se cayó"), row("c", level="registro"))
     inbox.tick()
-    assert [n["summary"] for n in sent] == ["Se cayó"]
+    assert [(n["summary"], n["rings"]) for n in sent] == [("Se cayó", True)]
     clock[0] += timedelta(minutes=11)
     give(inbox, row("d", title="Pasó otra"))
     inbox.tick()
-    assert sent[-1]["summary"] == "Pasó algo · Pasó otra" and sent[-1]["count"] == 2
-    give(inbox, row("e"))
-    clock[0] += timedelta(minutes=20)
-    inbox.tick()
-    assert len(sent) == 2  # Hasta 45 minutos después no vuelve a interrumpir.
+    assert sent[-1]["summary"] == "Pasó algo · Pasó otra" and sent[-1]["count"] == 2 and not sent[-1]["rings"]  # Pasa a Pendientes sin sonar.
     clock[0] = ART_9PM
+    give(inbox, row("e"))
+    inbox.prefer("apps:gestion", "siempre")
+    give(inbox, row("g", topic="apps:gestion", title="Lo que pidió saber siempre"))
+    clock[0] += timedelta(minutes=11)
     inbox.tick()
-    assert len(sent) == 2
+    assert len(sent) == 3 and not sent[-1]["rings"]  # De noche, ni «avisame siempre».
     give(inbox, row("f", level="urgente", title="Se cayó de noche"))
     inbox.tick()
     assert sent[-1]["summary"] == "Se cayó de noche"
 
 
-def test_morning_digest_once_with_what_happened_misses_and_comes(tmp_path):
-    clock, sent = [ART_9PM], []
-    inbox = box(tmp_path, clock, sent)
+def test_the_summary_has_what_misses_and_comes_once(tmp_path):
+    team = Team(tmp_path)
     opened = [{"key": "k1", "title": "Panadería debe ARS 10", "role": "tesorero", "kind": "falta"},
               {"key": "k2", "title": "Demo, mañana", "role": "vendedora", "kind": "viene", "due": at(days=1)},
               {"key": "k3", "title": "Dice lo mismo", "role": "ingeniera", "kind": "falta"}]
-    give(inbox, row("a", about="k3"), opened=opened)
-    clock[0] = ART_8AM
-    inbox.tick()
-    inbox.tick()
-    [digest] = sent
-    assert digest["digest"] and digest["role"] == "encargado"
-    assert [b.split("\n")[0] for b in digest["content"].split("\n\n")] == ["Pasó:", "Falta:", "Viene:"]
-    assert "Dice lo mismo" not in digest["content"]
-    clock[0] += timedelta(days=1)
-    give(inbox, opened=opened[:1])
-    inbox.tick()
-    assert len(sent) == 1  # Sólo sigue faltando lo de ayer: no se repite.
+    give(team.desk.inbox, row("a", about="k3", title="Llegó algo"), opened=opened)
+    team.clock[0] += timedelta(minutes=11)
+    team.desk.tick()
+    team.voice.submit_text("¿qué novedades hay?")
+    for _ in range(100):
+        if (text := next(iter(team.voice._local_replies.values()))["spoken_text"]):
+            break
+        time.sleep(0.02)
+    assert text.count("Panadería") == 1 and text.count("Demo") == 1 and "Llegó algo" in text and "Dice lo mismo" not in text
+    team.delegation.briefing.heard(next(iter(team.voice._local_replies)), 9999, done=True)
+    give(team.desk.inbox, opened=opened[:2])
+    team.clock[0] += timedelta(hours=5)
+    assert team.delegation.next_notice() is None  # Sólo sigue faltando lo mismo: no se repite.
 
 
 def test_tomorrow_becomes_today_when_it_is_told_the_next_day(tmp_path):
@@ -393,12 +393,12 @@ def test_unseen_news_join_and_never_push_out_results(tmp_path):
     team.bridge.finish(run.session_id, "PARA BRUNO: Listo.\nEJECUCIÓN: TERMINADA")
     team.delegation.refresh()
     for n in range(80):
-        team.desk._notify({"id": f"n{n}", "role": "ingeniera", "level": "normal", "digest": False, "count": 1, "summary": f"cosa {n}", "content": f"- cosa {n}"})
+        team.desk._notify({"id": f"n{n}", "role": "ingeniera", "level": "normal", "rings": False, "count": 1, "summary": f"cosa {n}", "content": f"- cosa {n}"})
     results = team.delegation.results()
     assert sorted(r["kind"] for r in results) == ["finished", "novedad"]
     news = next(r for r in results if r["kind"] == "novedad")
     assert "cosa 0" in news["content"] and "cosa 79" in news["content"] and news["speech"].startswith("Hay 80 novedades")
-    team.desk._notify({"id": "n5", "role": "ingeniera", "level": "normal", "digest": False, "count": 1, "summary": "x", "content": "x"})
+    team.desk._notify({"id": "n5", "role": "ingeniera", "level": "normal", "rings": False, "count": 1, "summary": "x", "content": "x"})
     assert next(r for r in team.delegation.results() if r["kind"] == "novedad")["speech"].startswith("Hay 80 novedades")
 
 

@@ -27,14 +27,14 @@ from backend.app.application.services.voice_delegation_service import WORKING
 from backend.app.budget.governor import RULES as BUDGET_RULES
 from backend.app.novelties.hunt import RULES as HUNT_RULES
 from backend.app.novelties.radar import RULES as RADAR_RULES
-from backend.app.novelties.dates import ART
+from backend.app.novelties.dates import ART, friendly
 from backend.app.novelties.detector import read_config, utcnow
 from backend.app.novelties.drafts import MAIL
 from backend.app.novelties.inbox import ASKS, DAILY_CAP, BadNews, Inbox, _when
 from backend.app.novelties.adapters import decision_title
 from backend.app.novelties.closing import EXACT, EXACT_RULES, RULES as CLOSING_RULES, SEEMS
 from backend.app.novelties.memory import CLOSED, OPEN, PROPOSED, REFUSED, BadMemory, Memory, day_name, say
-from backend.app.novelties.model import LOG, NORMAL, clean, is_suspicious, iso, plain, uid
+from backend.app.novelties.model import LOG, NORMAL, URGENT, clean, is_suspicious, iso, plain, uid
 
 log = logging.getLogger("novedades")
 CONFIG = Path(os.environ.get("NOVEDADES_CONFIG") or "~/.config/codex-bridge/novedades.json")
@@ -210,10 +210,35 @@ class NoveltyDesk:
         saved = self._delegation.add_news(notice)
         if saved is None:
             return  # Ya estaba: se repitió la entrega.
+        if not notice["rings"]:
+            return  # Queda en Pendientes y se cuenta en el resumen.
         try:
             self._push(saved)
         except Exception as exc:  # noqa: BLE001 - sin aviso al teléfono igual queda en pendientes.
             log.error("push: %s", type(exc).__name__)
+
+    # -- para el resumen único (voice_briefing.py) -------------------------------------
+    def briefing_rows(self, uids: list[str]) -> list[dict]:
+        """Las novedades de un aviso, una por una y con lo que hace falta para ordenarlas. ``decide``: le piden algo a Bruno."""
+        out = []
+        for r in self.inbox.rows(uids):
+            p, asks = r["proposal"] or {}, r["topic"] == ASKS
+            open_ = not r["answer"] and not r["suspicious"]
+            decide = open_ and (asks or p.get("type") in ("evento", "retomar") or p.get("type") == MAIL and self.mail_plan(r["uid"]) is not None)
+            detail = r["detail"] + (" Hay un correo ya escrito, listo para que lo apruebe." if decide and p.get("type") == MAIL else
+                                    f" Se puede agendar {_when(p['start'])}." if decide and p.get("start") else " Ya está hecho." if r["answer"] else "")
+            out.append({"uid": r["uid"], "source": r["source"], "topic": r["topic"], "title": friendly(r["title"], self._now()), "detail": friendly(detail.strip(), self._now()),
+                        "line": friendly(r["line"], self._now()), "created": r["created"], "about": r["about"], "urgent": r["level"] == URGENT, "always": bool(r["always"]),
+                        "suspicious": bool(r["suspicious"]), "decide": decide, "asks": asks})
+        return out
+
+    def briefing_agenda(self) -> list[dict]:
+        """Lo que falta y lo que viene. Las decisiones de las ejecuciones no van acá: ya están en Pendientes."""
+        return [{"key": r["key"], "title": friendly(r["title"], self._now()), "role": r["role"], "kind": r["kind"], "since": r["since"]}
+                for r in self.inbox.agenda() if r["source"] != "bridge"] if self._config()["activo"] else []
+
+    def briefing_told(self, keys: list[str]) -> None:
+        self.inbox.agenda_told(keys)
 
     def tick(self) -> None:
         if not self._config()["activo"]:
@@ -520,7 +545,7 @@ class NoveltyDesk:
             self._given.pop(old)
 
     def mail_queue(self, role: str) -> list[dict]:
-        """Los que esperan el sí. El Encargado los ve todos, porque cuenta el resumen de la mañana. Uno por correo."""
+        """Los que esperan el sí. El Encargado los ve todos, porque suele contar el resumen. Uno por correo."""
         out, seen = [], set()
         for item in self.inbox.drafts():
             plan = self.mail_plan(item["uid"]) if role in (item["role"], "encargado") else None
