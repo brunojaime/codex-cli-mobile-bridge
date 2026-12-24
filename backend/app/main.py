@@ -17,6 +17,7 @@ from backend.app.api.relevo_routes import router as relevo_router
 from backend.app.api.claude_usage_routes import router as claude_usage_router
 from backend.app.api.whatsapp_usage_routes import router as whatsapp_usage_router
 from backend.app.api.fleet_routes import install_fleet
+from backend.app.machine.routes import install_machine
 from backend.app.api.agent_launch_routes import router as agent_launch_router
 from backend.app.api.agent_proposal_routes import router as agent_proposal_router
 from backend.app.api.work_routes import router as work_router, get_work
@@ -60,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(meeting_intake_router)
     app.include_router(meeting_intake_router, prefix="/api/v1")
     install_fleet(app, container)
+    install_machine(app, container)
     if container.settings.push_serve_in_backend:
         install_push_notifications(app, container)
     return app
