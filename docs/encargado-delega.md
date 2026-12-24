@@ -156,3 +156,12 @@ No»; «No» no lanzó nada y «Sí, mandalo» lanzó con 200; la Ingeniera ofre
 «Sí, mandalo con el corto / Mandalo con el largo / Todavía no» y el primero
 lanzó; «Sí, pasalo a QA» siguió la ejecución con 200; Tesorero y Vendedora
 propusieron opciones propias y las respuestas comunes no trajeron botones.
+
+## Una orden, una ejecución (24/12/2026)
+
+- La orden es el mensaje de Bruno más el pedido. Si el rol repite el mismo pedido (se cortó, no vio la respuesta), se devuelve la
+  ejecución que ya salió; otro pedido con el mismo sí («mandá los dos») sale aparte. Vale igual para un mensaje a una ejecución.
+- Primero se anota en el tablero y después sale. Si un corte la deja anotada sin arrancar, a los 2 minutos figura como falla.
+- El tablero guarda 60, pero sólo descarta lo cerrado: una decisión, una pausa, una espera o algo que corre no se caen nunca.
+- No cuentan como orden lo que escribe el programa al abrir algo («Ver: …») ni un sí que enseguida frena («sí, pero todavía no»).
+- Un tablero que no se puede leer se aparta como `….danado-<fecha>` antes de empezar otro.
