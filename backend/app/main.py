@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.api.routes import ensure_dev_stage_chat_run, get_container, router
+from backend.app.api.origin_guard import OriginGuardMiddleware
 from backend.app.api.owner_device import PeerMiddleware
 from backend.app.bridge_work import BridgeWorkMiddleware
 from backend.app.api.objective_team_routes import router as objective_team_router
@@ -94,6 +95,11 @@ def _configure_middleware(app: FastAPI, container: AppContainer) -> None:
         allow_headers=["*"],
     )
     app.add_middleware(BridgeWorkMiddleware)
+    app.add_middleware(
+        OriginGuardMiddleware,
+        trusted=container.settings.cors_origins,
+        tailnet_host=container.settings.push_origin_host,
+    )
     app.add_middleware(PeerMiddleware)  # La última: es la primera que ve cada pedido.
 
 
