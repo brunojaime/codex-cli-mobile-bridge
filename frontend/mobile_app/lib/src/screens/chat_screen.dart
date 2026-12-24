@@ -674,6 +674,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final controller = _chatController;
       await controller.selectSession(target.sessionId);
       if (!mounted || controller != _chatController || controller.currentSession?.id != target.sessionId) return;
+      if (_showDashboard) setState(() => _showDashboard = false);
       ChatMessage? findMessage() {
         for (final message in controller.messages) {
           if (message.id == target.messageId || message.jobId == target.jobId) return message;
