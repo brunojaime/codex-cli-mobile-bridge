@@ -248,7 +248,10 @@ def test_an_agent_can_be_stopped_without_room_to_write(monkeypatch):
 
 
 def test_a_damaged_board_is_kept_aside_before_starting_again(tmp_path):
-    _, delegation, _ = _setup(tmp_path, [AT])
+    voice, delegation, _ = _setup(tmp_path, [AT])
+    (tmp_path / "voice.json").write_text("{} }")
+    voice.submit_text("Encargado, hola")
+    assert [p.read_text() for p in tmp_path.glob("voice.json.danado-*")] == ["{} }"]
     (tmp_path / "delegations.json").write_text('{"delegations": [{"id": "abc"')
     delegation.launch("patsa", "Cambiar el título del login", role="encargado")
     assert [p.read_text() for p in tmp_path.glob("delegations.json.danado-*")] == ['{"delegations": [{"id": "abc"']

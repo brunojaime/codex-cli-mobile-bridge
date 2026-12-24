@@ -670,7 +670,10 @@ def keep_damaged(path: Path) -> None:
     """Un archivo que no se puede leer se aparta: empezar de cero encima borraría lo que todavía se puede rescatar."""
     aside = path.with_name(f"{path.name}.danado-{datetime.now():%Y%m%d-%H%M%S}")
     logging.getLogger(__name__).error("%s no se puede leer: queda en %s", path.name, aside.name)
-    path.replace(aside)
+    try:
+        path.replace(aside)
+    except OSError:  # Sin lugar o ya apartado: se sigue igual.
+        logging.getLogger(__name__).exception("no pude apartar %s", path.name)
 
 
 class DelegationService:

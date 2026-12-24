@@ -72,6 +72,7 @@ from backend.app.application.services.voice_briefing import (
     opens_only,
 )
 from backend.app.application.services.voice_delegation_service import (  # noqa: E402
+    keep_damaged,
     NEWS,
     ROLE_NAMES,
     is_explicit_order,
