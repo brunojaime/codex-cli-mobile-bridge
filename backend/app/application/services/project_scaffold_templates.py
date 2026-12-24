@@ -601,9 +601,9 @@ jobs:
           apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
           aapt="$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)"
           test -n "$apksigner" && test -n "$aapt"
-          "$apksigner" verify --verbose --print-certs "$apk" | tee /tmp/apksigner.txt
-          grep -q "Verified using" /tmp/apksigner.txt
-          ! grep -Eqi 'CN=Android Debug|Android Debug' /tmp/apksigner.txt
+          "$apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apksigner.txt"
+          grep -q "Verified using" "$RUNNER_TEMP/apksigner.txt"
+          ! grep -Eqi 'CN=Android Debug|Android Debug' "$RUNNER_TEMP/apksigner.txt"
           "$aapt" dump badging "$apk" | grep -F "package: name='{package_id}'"
       - name: Normalize artifact
         run: |
