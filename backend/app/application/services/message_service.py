@@ -849,7 +849,8 @@ class MessageService:
         for job in self._repository.list_jobs(statuses=_ACTIVE_JOB_STATUSES):
             self.get_job(job.id)
 
-        for job in self._repository.list_jobs():
+        # Only the flags: whole rows took 3.4 GB and 20 s on the Lenovo (24/12/2026).
+        for job in self._repository.list_summary_jobs():
             if job.status.is_terminal and not job.auto_chain_processed:
                 self._sync_terminal_job_side_effects(job.id)
 

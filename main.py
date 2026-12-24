@@ -64,5 +64,18 @@ _load_bridge_runtime_env()
 from backend.app.main import run  # noqa: E402
 
 
+def _stacks_on_request() -> None:
+    """`kill -USR1 <pid>` writes where every thread is to the log and nothing else.
+
+    Without it, a Bridge stuck between two locks (Mac, 24/12/2026) gives no clue.
+    """
+    import faulthandler
+    import signal
+
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+
+
 if __name__ == "__main__":
+    _stacks_on_request()
     run()
