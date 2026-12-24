@@ -84,6 +84,40 @@ void main() {
     }
   });
 
+  test('sin señal: el mensaje queda en la cola y sale cuando vuelve la red', () async {
+    final offline = _RolloutApi()..capabilitiesError = http.ClientException('no signal');
+    final transport = QueueApi()..offline = true;
+    final queue = MessageOutbox(api: transport, store: MemoryStore(), retryInterval: const Duration(milliseconds: 5));
+    final phone = ChatController(apiClient: offline, outbox: queue, negotiateOutbox: true);
+    try {
+      await phone.selectSession('a');
+      unawaited(phone.enqueueMessage('escrito en el ascensor'));
+      await until(() => queue.entries.isNotEmpty || offline.sendCount > 0);
+      expect(offline.sendCount, 0, reason: 'sin señal salió directo, sin cola');
+      expect(phone.messages.last.text, 'escrito en el ascensor');
+      transport.offline = false;
+      await until(() => transport.submissions.isNotEmpty);
+      expect(transport.submissions.single['message'], 'escrito en el ascensor');
+    } finally {
+      phone.dispose(); queue.dispose();
+    }
+  });
+
+  testWidgets('Bridge colgado: el mensaje queda guardado en el teléfono a los pocos segundos', (tester) async {
+    final hung = _RolloutApi()..capabilitiesGate = Completer<void>();
+    final transport = QueueApi();
+    final store = MemoryStore();
+    final queue = MessageOutbox(api: transport, store: store);
+    final phone = ChatController(apiClient: hung, outbox: queue, negotiateOutbox: true);
+    await phone.selectSession('a');
+    unawaited(phone.enqueueMessage('no me pierdas'));
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pump();
+    expect(store.records.values.join(), contains('no me pierdas'));
+    phone.dispose(); queue.dispose();
+    await tester.pump(const Duration(seconds: 3));
+  });
+
   test('switch: cached history is synchronous while network is blocked',
       () async {
     await controller.selectSession('a');
@@ -452,16 +486,31 @@ class _DelayedApi extends ApiClient {
 
   @override
   Future<JobStatusResponse> getJob(String id) async =>
-      throw Exception('test polling unavailable');
+      throw jobError ?? Exception('test polling unavailable');
+  Object? jobError;
+  Completer<SessionDetail>? profile;
+  @override
+  Future<SessionDetail> applyAgentProfile(String sessionId,
+          {required String profileId}) => profile!.future;
+  @override
+  Future<SessionDetail> createSession({String? title, String? workspacePath,
+          String? agentProfileId, bool turnSummariesEnabled = false}) async =>
+      _session('nuevo');
 }
 
 class _RolloutApi extends _DelayedApi {
   bool supportsOutbox = false;
   int audioCount = 0;
+  Object? capabilitiesError;
+  Completer<void>? capabilitiesGate;
   @override
-  Future<ServerCapabilities> getCapabilities() async => ServerCapabilities.fromJson({
-    'features': {'message_outbox': supportsOutbox},
-  });
+  Future<ServerCapabilities> getCapabilities() async {
+    await capabilitiesGate?.future;
+    if (capabilitiesError != null) throw capabilitiesError!;
+    return ServerCapabilities.fromJson({
+      'features': {'message_outbox': supportsOutbox},
+    });
+  }
   @override
   Future<JobStatusResponse> sendAudioMessage(XFile audioFile, {String? message,
     String? language, String? sessionId, String? workspacePath, CodexRunOptions? codexRunOptions}) async {

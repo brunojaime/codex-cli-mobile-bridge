@@ -72,15 +72,20 @@ class ChatController extends ChangeNotifier {
 
   Future<bool> _checkOutboxCapability() async {
     try {
-      final capabilities = await _apiClient.getCapabilities();
+      final capabilities = await _apiClient
+          .getCapabilities()
+          .timeout(const Duration(seconds: 5));
       _serverSupportsOutbox = capabilities.features['message_outbox'] == true;
-    } catch (_) {
+    } catch (error) {
+      // No signal, a hung Bridge or a proxy error say nothing about the
+      // server: keep the send on the phone and ask again next time.
+      if (error is! OutboxApiException || error.statusCode != 404) return true;
       // Older servers retain their existing transport until the backend upgrade.
       _serverSupportsOutbox = false;
     } finally {
-      _outboxCapabilityCheckedAt = DateTime.now();
       _outboxCapabilityCheck = null;
     }
+    _outboxCapabilityCheckedAt = DateTime.now();
     return _serverSupportsOutbox;
   }
 
