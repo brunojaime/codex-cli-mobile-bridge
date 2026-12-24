@@ -835,7 +835,7 @@ class DelegationService:
 
         def line(d: dict) -> str:
             extra = d.get("question") or d.get("summary") or ""
-            proof = self.already_done(d) if d["status"] == WAITING and d.get("question") else None
+            proof = self.solved(d)
             if proof:
                 extra = f"no se lo preguntes, ya está: {proof}. Preguntaba: {extra}"
             flag = " [resultado sin ver]" if d["id"] in pending else ""
@@ -1764,11 +1764,14 @@ class DelegationService:
             speech = f"Lo de {name} falló: {record['summary']}"
         elif question:
             record["status"] = WAITING
-            record["question"] = question
+            record["question"], record["question_at"] = question, now
             kind = "decision"
             speech = f"{name} necesita que decidas: {question}"
         else:
             record["summary"] = self._spoken_summary(content, message.id)
+            # Siguió trabajando y cerró sin volver a preguntar. Si terminó, o si Bruno le escribió ahí mismo, esa pregunta ya pasó.
+            if record.get("question") and (is_done(content) or self._bruno_wrote(record)):
+                record["question"] = None
             clients = marker_line(content, CLIENTS_MARKER)
             if record.get("kind") == "platform" and clients:
                 record["clients"] = [
@@ -1814,6 +1817,40 @@ class DelegationService:
         }
         data["notices"].append(notice)
         return notice
+
+    def _bruno_wrote(self, record: dict) -> bool:
+        since = record.get("question_at") or ""
+        return bool(since) and any(
+            _status(m.role) == "user" and _status(getattr(m, "trigger_source", "user")) == "user" and (at := getattr(m, "created_at", None)) and _iso(at if at.tzinfo else at.replace(tzinfo=timezone.utc)) > since
+            for m in self._messages.list_messages(record["session_id"]) if isinstance(getattr(m, "created_at", None), datetime))
+
+    def question_of(self, notice: dict, record: dict) -> dict | None:
+        """La pregunta que ese pendiente le hace a Bruno. ``whole``: no trae nada más que la pregunta."""
+        kind, text = notice.get("kind"), notice.get("summary") or ""
+        if kind not in ("decision", QUESTION) and not (kind == "stopped" and "?" in text):
+            return None
+        since = record.get("question_at") if record.get("question") == text else None
+        # Las anteriores a este registro: desde que se lanzó el trabajo, que es lo más viejo que puede ser.
+        since = since or (notice.get("created_at") if kind != "stopped" else record.get("created_at")) or notice.get("created_at") or ""
+        return {"key": record.get("id") or notice["id"], "question": text, "since": since, "whole": kind != "stopped"}
+
+    def _proof(self, data: dict, notice: dict, records: dict[str, dict]) -> str | None:
+        """La prueba de que lo único que pedía ese pendiente ya está resuelto."""
+        if notice.get("seen_at") or notice.get("kind") not in ("decision", QUESTION):
+            return None
+        asks = self.question_of(notice, records.get(notice.get("delegation_id")) or {})
+        return self.briefing.settled.proof(data, asks)
+
+    def solved(self, board_item: dict) -> str | None:
+        """Lo que preguntaba una ejecución ya está resuelto: con qué se comprobó."""
+        if board_item.get("status") != WAITING or not board_item.get("question"):
+            return None
+        with self._lock:
+            if (proof := self.already_done(board_item)):
+                return proof
+            data = self._load()
+            notice = next((n for n in reversed(data["notices"]) if n.get("delegation_id") == board_item["id"] and n.get("kind") == "decision"), None)
+            return self.briefing.settled.proof(data, self.question_of(notice, self._record(data, board_item["id"]) or {})) if notice else None
 
     def _title(self, record: dict) -> str:
         """De qué se trata, en palabras: nunca la carpeta sola. De un cliente, con su nombre adelante."""
@@ -1897,12 +1934,16 @@ class DelegationService:
         """
         with self._lock:
             data = self._synced()
-            since = _iso(self._now() - TOLD_KEPT)
-            items = [
-                self._public_result(n) for n in data["notices"]
-                if (include_seen or not n.get("seen_at") or told and (n.get("told_at") or "") > since)
-                and (role_id is None or self._role_of(n) == role_id)
-            ]
+            since, records = _iso(self._now() - TOLD_KEPT), {d["id"]: d for d in data["delegations"]}
+            items = []
+            for n in data["notices"]:
+                if role_id is not None and self._role_of(n) != role_id:
+                    continue
+                proof = self._proof(data, n, records)
+                if proof:  # Sin tocar lo guardado: si vuelve a preguntar, vuelve a la lista.
+                    n = n | {"seen_at": n.get("created_at"), "told_at": n.get("created_at"), "summary": f"Ya está resuelta. {proof}. Preguntaba: {n.get('summary') or ''}"}
+                if include_seen or not n.get("seen_at") or told and (proof or (n.get("told_at") or "") > since):
+                    items.append(self._public_result(n))
         unseen = sorted([n for n in items if not n["seen_at"]], key=lambda n: n["created_at"] or "", reverse=True)
         seen = sorted([n for n in items if n["seen_at"]], key=lambda n: n["created_at"] or "", reverse=True)
         return unseen + seen
@@ -1911,9 +1952,9 @@ class DelegationService:
         """Unseen results per role (every role listed, zero included)."""
         with self._lock:
             data = self._synced()
-            counts = {role: 0 for role in ROLE_NAMES}
+            counts, records = {role: 0 for role in ROLE_NAMES}, {d["id"]: d for d in data["delegations"]}
             for n in data["notices"]:
-                if not n.get("seen_at"):
+                if not n.get("seen_at") and not self._proof(data, n, records):
                     role = self._role_of(n)
                     counts[role] = counts.get(role, 0) + 1
             return counts
