@@ -1,17 +1,23 @@
 """Revisión del 24/12/2026: lo que se perdía, se repetía o salía sin el sí de Bruno. Cada prueba fallaba con lo instalado ese día."""
 from __future__ import annotations
 
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
+from backend.app.api.owner_device import agent_behind
+from backend.app.application.services.message_service import MessageService
 from backend.app.application.services.voice_delegation_service import FAILED, FINISHED, STOPPED, WAITING, WORKING, is_explicit_order
 from backend.app.budget.governor import PAUSED, READY, RUNNING
 from backend.app.infrastructure.execution.execution_guard import forbidden
 from backend.app.novelties.fixes import ASK, QUEUED
+from backend.app.novelties.inbox import Inbox
 from tests.test_budget import Desk
 from tests.test_fixes import CLOSED, Shop
+from tests.test_novelties_desk import NOW, give, row
 from tests.test_voice_delegation import _setup
 
 AT = datetime(2026, 12, 24, 15, tzinfo=timezone.utc)
@@ -227,3 +233,72 @@ def test_a_restart_does_not_pause_agents_that_survive_it(tmp_path):
     d.bridge.job_survives_restart = lambda _job: False
     d.tick()
     assert d.item(id)["state"] == PAUSED
+
+
+# -- disco lleno, archivos rotos, avisos -------------------------------------------------------------
+
+def test_an_agent_can_be_stopped_without_room_to_write(monkeypatch):
+    stopped = []
+    service = object.__new__(MessageService)
+    service._execution_provider = SimpleNamespace(cancel_job=lambda id: stopped.append(id) or True)
+    monkeypatch.setattr(service, "get_job", boom, raising=False)
+    with pytest.raises(RuntimeError, match="Lo frené"):
+        service.cancel_job("j1")
+    assert stopped == ["j1"]
+
+
+def test_a_damaged_board_is_kept_aside_before_starting_again(tmp_path):
+    _, delegation, _ = _setup(tmp_path, [AT])
+    (tmp_path / "delegations.json").write_text('{"delegations": [{"id": "abc"')
+    delegation.launch("patsa", "Cambiar el título del login", role="encargado")
+    assert [p.read_text() for p in tmp_path.glob("delegations.json.danado-*")] == ['{"delegations": [{"id": "abc"']
+
+
+def test_the_warning_of_one_role_that_fails_does_not_silence_the_others(tmp_path):
+    clock, sent = [NOW], []
+
+    def notify(notice):
+        if notice["role"] == "encargado" and not sent:
+            raise RuntimeError("no se pudo")
+        sent.append(notice)
+
+    inbox = Inbox(tmp_path / "b.sqlite3", notify, now=lambda: clock[0])
+    give(inbox, row("a", role="encargado", level="urgente", title="Uno"), row("b", role="tesorero", level="urgente", title="Dos"))
+    for _ in range(3):
+        inbox.tick()
+    assert sorted(n["summary"] for n in sent) == ["Dos", "Uno"]
+
+
+def test_the_same_message_for_an_execution_is_sent_once(tmp_path):
+    voice, delegation, bridge = _setup(tmp_path, [AT])
+    out = delegation.launch("patsa", "Cambiar el color del login", role="encargado")
+    bridge.finish(out.session_id, "DECISIÓN: ¿azul o verde?")
+    delegation.refresh()
+    voice.submit_text("Encargado, dale, mandale que azul")
+    before = len(bridge.submitted)
+    for _ in range(2):
+        voice.message_execution(out.delegation_id, "Azul", role_id="encargado")
+    assert len(bridge.submitted) + len(bridge.steered) == before + 1
+
+
+@pytest.mark.parametrize("words", ["No hace falta", "No pasa nada", "Dale, no hace falta", "Bueno, dejalo", "Listo, gracias", "Dale, frenalo", "Ok, esperá"])
+def test_more_words_that_hold(words):
+    assert not is_explicit_order(words)
+
+
+@pytest.mark.parametrize("words", ["Dale, no pasa nada", "Bueno, dejalo listo y publicalo", "Dale, esperá a que termine y después mandalo", "Sí, mandalo y no toques nada más", "Dale, para mañana lo quiero",
+                                   "Listo, dejalo andando", "Sí, no hagas nada más que eso y publicalo"])
+def test_more_orders_that_pass(words):
+    assert is_explicit_order(words)
+
+
+@pytest.mark.parametrize(("table", "agent"), [
+    ({50: (40, "curl x"), 40: (30, "zsh"), 30: (1, "python agent_host.py /datos/agentes/j1 4")}, True),
+    ({50: (40, "curl x"), 40: (30, "claude"), 30: (1, "python agent_host.py /otro/agentes/j1 4")}, False),   # De otro Bridge.
+    ({50: (1, "tailscaled")}, False), ({50: (os.getpid(), "claude -p")}, True), ({}, False),
+])
+def test_who_is_an_agent(table, agent):
+    scope = {"bridge_peer": ("127.0.0.1", 5000)}
+    look = lambda _p: "p9\nn127.0.0.1:8000->127.0.0.1:5000\np50\nn127.0.0.1:5000->127.0.0.1:8000\n"  # noqa: E731
+    assert agent_behind(scope, "/datos/agentes", look, lambda: table) is agent
+    assert not agent_behind({"bridge_peer": ("100.64.0.7", 5000)}, "/datos/agentes", look, lambda: table)
