@@ -118,6 +118,29 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
   });
 
+  test('un ajuste que contesta tarde no cambia el chat en pantalla', () async {
+    await controller.selectSession('a');
+    api.profile = Completer<SessionDetail>();
+    final applying = controller.applyAgentProfile('perfil');
+    await controller.selectSession('b');
+    api.profile!.complete(_session('a'));
+    await applying;
+    expect(controller.selectedSessionId, 'b');
+    expect(controller.currentSession!.id, 'b');
+  });
+
+  test('un chat nuevo no lo pisa otro que venía cargando', () async {
+    final slow = Completer<SessionDetail>();
+    api.read = (id, _) => id == 'a' ? slow.future : Future.value(_session(id));
+    final loading = controller.selectSession('a');
+    await controller.createNewSessionWithProfile(workspacePath: '/w');
+    expect(controller.selectedSessionId, 'nuevo');
+    slow.complete(_session('a'));
+    await loading;
+    expect(controller.selectedSessionId, 'nuevo');
+    expect(controller.currentSession!.id, 'nuevo');
+  });
+
   test('switch: cached history is synchronous while network is blocked',
       () async {
     await controller.selectSession('a');
