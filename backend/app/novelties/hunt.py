@@ -865,7 +865,7 @@ class Hunt:
         state = self._governor.state(run) if run else None
         again = self._next()
         again = again if again and again > self._now() else None
-        why = "" if state == "corriendo" else self.why_not()
+        why = "" if state == "corriendo" else "Está en la cola: sale cuando termine alguno de los que están corriendo." if run and self._governor.crowded else self.why_not()
         soon = "Apenas termine esta, si sigue sobrando cupo." if run else f"El {again.astimezone(ART):%d/%m a las %H:%M}." if again else "En cuanto se destrabe lo de arriba, sin esperar más." if why else "Ahora."
         spent = [{"id": r["id"], "puntos": round(self._governor.used(r["id"]), 2)} for r in self._rows("SELECT id FROM runs ORDER BY at DESC LIMIT 5")]
         return {"activo": self.active, "pausada": bool(self.rule()["pausada"]), "que_busca": list(LOOKS_FOR),

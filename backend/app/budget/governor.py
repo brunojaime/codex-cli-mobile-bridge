@@ -115,6 +115,7 @@ class Governor:
         self._free_gb = free_gb or (lambda: shutil.disk_usage(Path.home()).free / 1024**3)
         self._lock = threading.RLock()
         self._blind_since: datetime | None = None
+        self.crowded = False              # Esta máquina ya tiene todos los trabajos que puede llevar a la vez.
         self.guides: dict[str, str] = {}  # Lo que necesita saber un trabajo según de dónde vino.
         self.guarded: set[str] = set()    # A cuáles el servidor les frena producción, terceros y plata.
         self.silent: set[str] = set()     # De dónde vienen los que no avisan al terminar: su resultado se cuenta en otro lado.
@@ -230,7 +231,11 @@ class Governor:
         with self._lock:
             waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"]) and not self._waiting_for(i)]
             room = 0.0 if self._too_much(self._budget) else self._budget.auto_left
-            return len(waiting), room - sum(min(self.estimate(i), max(.3, self._day() / 2)) for i in [*waiting, *self._items(RUNNING)])
+            return len(waiting), room - sum(self._share(i) for i in [*waiting, *self._items(RUNNING)])
+
+    def _share(self, item: dict) -> float:
+        """Lo que aparta hoy un trabajo."""
+        return min(self.estimate(item), max(.3, self._day() / 2))
 
     def _day(self) -> float:
         """Los puntos automáticos de hoy, usados o no."""
@@ -421,12 +426,14 @@ class Governor:
             if why or not budget.ok or self._too_much(budget):
                 return
             others = sum(1 for d in self._delegation.board() if d["status"] == WORKING and d["id"] not in {i["delegation"] for i in running})
-            room = budget.auto_left - sum(self.estimate(i) for i in running)
+            room = budget.auto_left - sum(self._share(i) for i in running)
             waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"])]
-            if len(running) < int(self._rule()["simultaneas"]) and len(running) + others < 3:
-                able = [i for i in waiting if not self._waiting_for(i)]
+            here = len(self._here())  # La fábrica trabaja en otra máquina: no ocupa lugar en ésta.
+            self.crowded = here >= int(self._rule()["simultaneas"]) or here + others >= 3
+            able = [i for i in waiting if (not self.crowded or i["source"] in self.runners) and not self._waiting_for(i)]
+            if able:
                 fits = next((i for i in able if self._fits(i, room)), None)
-                if fits is None and able and budget.days_left == 1 and room >= .5:
+                if fits is None and budget.days_left == 1 and room >= .5:
                     fits = min(able, key=self.estimate)  # Hoy se pierde lo que no se use: empieza y sigue la semana que viene.
                 if fits is not None:
                     self._launch(fits, room)
