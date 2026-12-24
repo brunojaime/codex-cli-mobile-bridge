@@ -119,6 +119,13 @@ class FakeBackend extends VoiceBackend {
   @override
   Future<void> ackNotice(String noticeId) async => acked.add(noticeId);
 
+  /// How far each summary was heard: (job, letters, done).
+  final List<(String, int, bool)> heard = <(String, int, bool)>[];
+
+  @override
+  Future<void> reportHeard(String jobId, int letters, {bool done = false}) async =>
+      heard.add((jobId, letters, done));
+
   // Results of executions and notice modes.
   VoiceNoticeMode? mode;
   final List<VoiceNoticeMode> modesSet = <VoiceNoticeMode>[];
@@ -1273,6 +1280,80 @@ void main() {
     expect(backend.spoken, isEmpty, reason: 'read mode never synthesizes');
     expect(mic.starts, 0);
     controller.dispose();
+  });
+
+  /// A summary of the whole team that the Bridge wants to follow.
+  Future<(FakeBackend, SlowSpeaker, VoiceModeController)> telling() async {
+    final backend = FakeBackend();
+    final speaker = SlowSpeaker();
+    final controller = _controller(backend, FakeMic(), speaker);
+    await controller.start();
+    await controller.sendText('contame', roleId: 'tesorero');
+    backend.jobs['job1'] = const VoiceJobState(
+        status: 'completed', response: 'Uno dos. Tres. Cuatro.',
+        spokenText: 'Uno dos. Tres. Cuatro.', trackHeard: true);
+    await Future<void>.delayed(const Duration(milliseconds: 90));
+    expect(controller.phase, VoicePhase.speaking);
+    return (backend, speaker, controller);
+  }
+
+  test('informa hasta dónde escuchó el resumen', () async {
+    final (backend, speaker, controller) = await telling();
+    speaker.finish();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(backend.heard.first, ('job1', 6, false));
+    speaker.finish();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    speaker.finish();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(backend.heard.last, ('job1', 16, true));
+    controller.dispose();
+  });
+
+  test('un resumen cortado no cuenta la frase a medias', () async {
+    final (backend, speaker, controller) = await telling();
+    speaker.finish();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    await controller.tap();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(backend.heard.last, ('job1', 6, true));
+    controller.dispose();
+  });
+
+  test('pasar a leer deja el resumen entero en pantalla: contado', () async {
+    final (backend, _, controller) = await telling();
+    await controller.setOutputMode(VoiceOutputMode.read);
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(backend.heard.single.$2, greaterThan(16));
+    expect(backend.heard.single.$3, isTrue);
+    controller.dispose();
+  });
+
+  testWidgets('«Pendientes» nombra el tema y guarda lo ya contado', (tester) async {
+    final backend = FakeBackend()
+      ..pendingResults = <VoiceResult>[
+        VoiceResult.fromJson(const <String, dynamic>{
+          'id': 'a', 'kind': 'decision', 'project_name': 'carpeta-x', 'role_id': 'tesorero',
+          'title': 'Subir la cuota'}),
+        VoiceResult.fromJson(const <String, dynamic>{
+          'id': 'b', 'kind': 'finished', 'done': true, 'project_name': 'carpeta-x', 'role_id': 'tesorero',
+          'title': 'Lector de códigos', 'seen_at': 'x', 'told_at': '2026-12-24T10:00:00+00:00'}),
+        VoiceResult.fromJson(const <String, dynamic>{
+          'id': 'c', 'kind': 'finished', 'done': true, 'project_name': 'vieja', 'role_id': 'tesorero', 'seen_at': 'x'}),
+      ];
+    final controller = _controller(backend, FakeMic(), FakeSpeaker());
+    addTearDown(controller.dispose);
+    await controller.refreshResults();
+    expect(controller.results.map((r) => r.id), <String>['a']);
+    expect(controller.pendingByRole['tesorero'] ?? 1, 1);
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(body: PendingResultsSheet(controller: controller))));
+    await tester.pump();
+    expect(find.text('Subir la cuota'), findsOneWidget);
+    expect(find.text('Ya te lo conté'), findsOneWidget);
+    expect(find.text('Lector de códigos'), findsOneWidget);
+    expect(find.text('carpeta-x'), findsNothing);
+    expect(find.text('vieja'), findsNothing);
   });
 
   test('switching to read stops talking and marks queued notices as seen', () async {

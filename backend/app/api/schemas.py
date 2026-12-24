@@ -3953,6 +3953,14 @@ class VoiceJobResponse(BaseModel):
     reply: str | None = None
     activities: list[dict] | None = None
     activities_version: str | None = None
+    # El teléfono avisa hasta dónde se escuchó (POST /voice/jobs/{id}/heard).
+    track_heard: bool = False
+
+
+class VoiceHeardRequest(BaseModel):
+    # Letras y números dichos desde el principio de la respuesta, sin contar espacios ni signos.
+    letters: int = Field(default=0, ge=0, le=100_000)
+    done: bool = False
 
 
 class VoiceTurnResponse(BaseModel):

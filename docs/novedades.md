@@ -51,9 +51,8 @@ Un conector sin permiso se programa igual, con respuestas simuladas. Cuando se c
 
 ## Cuándo se cuenta
 
-Urgente, enseguida. Normal, agrupado por rol: espera 10 minutos y deja 45 entre avisos del mismo rol. De 22 a 8 sólo lo
-urgente. A las 8, el Encargado cuenta qué pasó, qué falta y qué viene; lo que sigue faltando igual que ayer va en una línea y,
-si no hay nada más, no hay resumen. «De esto no me avises más» y «avisame siempre» se guardan por tema.
+Urgente, enseguida. Lo demás no interrumpe: va al [resumen único](resumen.md) que Bruno encuentra al abrir Equipo, junto con lo de
+las ejecuciones y con lo que falta y viene hoy. Ya no hay un resumen fijo a las 8. «De esto no me avises más» y «avisame siempre» se guardan por tema.
 
 ## Qué hace solo
 

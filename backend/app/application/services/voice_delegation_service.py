@@ -12,10 +12,11 @@ pedido más la charla textual de la que salió, y guarda un *pin* en el tablero.
   hijo cierra con «EJECUCIÓN: TERMINADA» cuando terminó todo (bandera de
   completo), con «DECISIÓN:» si necesita a Bruno; si se frena sin marca queda
   «detenido».
-- Cada final crea un *resultado* pendiente con el texto del hijo. Se entrega
-  según el modo de avisos que elige Bruno en la app: automático (el rol lo
-  cuenta enseguida), semiautomático (pregunta «¿lo vemos?») o manual (sólo la
-  lista de pendientes). Un resultado sigue pendiente hasta que se abre.
+- Cada final crea un *resultado* pendiente con el texto del hijo. No se anuncia
+  solo: entra en el resumen único de todos los roles (``voice_briefing.py``,
+  docs/resumen.md), que se cuenta según el modo de avisos que elige Bruno:
+  automático (lo cuenta), semiautomático (pregunta «¿te cuento?») o manual (sólo
+  la lista de pendientes). Una decisión sigue pendiente hasta que se resuelve.
 - Cada ejecución es del dueño del tema (``topic_owner.py``), aunque la haya
   pedido otro rol: abrir un resultado lo lleva a la sesión de ese dueño.
 """
@@ -37,6 +38,7 @@ from uuid import uuid4
 
 from backend.app.novelties.dates import ART
 from backend.app.novelties.model import FACTS
+from backend.app.application.services.voice_briefing import Briefing, is_briefing
 from backend.app.domain.entities.codex_options import CodexRunOptions
 from backend.app.domain.topic_owner import MANAGER, Owners
 from backend.app.domain.execution_origin import (
@@ -77,7 +79,9 @@ BUSY_RECHECK = timedelta(hours=24)
 FOCUS_WINDOW = timedelta(minutes=10)
 MAX_BOARD = 60
 MAX_PENDING = 60
-MAX_SEEN = 30
+MAX_SEEN = 60
+TOLD_KEPT = timedelta(days=2)
+TOGETHER = timedelta(minutes=15)  # Lo que Bruno pidió y termina dentro de este rato va en un solo aviso.
 SPOKEN_LIMIT = 320
 RESULT_CONTENT_CHARS = 12000
 # Resultados de otros equipos ya traídos: lo archivado no vuelve a aparecer.
@@ -556,7 +560,7 @@ def delegation_meta_for_session(state_path: str | None, session_id: str | None) 
                 "delegation_id": record.get("id"),
                 "role_id": record.get("role") or DEFAULT_ROLE,
                 "project_name": record.get("project_name"),
-                "automatic": bool(record.get("automatic")),
+                "automatic": bool(record.get("automatic")) and not record.get("asked_by_bruno"),
                 "silent": bool(record.get("silent")),
                 "sent_back": record.get("sent_back"),
             }
@@ -574,8 +578,24 @@ def news_for_push(state_path: str | None, notice_id: str | None) -> dict | None:
         data = json.loads(Path(state_path or "").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return next((n for n in data.get("notices") or []
-                 if n.get("id") == notice_id and n.get("kind") == NEWS and not n.get("seen_at")), None)
+    found = next((n for n in data.get("notices") or [] if n.get("kind") == NEWS and not n.get("seen_at")
+                  and (n.get("id") == notice_id or notice_id in (n.get("joined") or []))), None)
+    return found and found | ((found.get("pushes") or {}).get(notice_id) or {})
+
+
+def asked_results(state_path: str | None, session_id: str | None) -> list[dict]:
+    """El resultado sin ver de ese chat y, después, los otros que pidió Bruno y terminaron casi a la vez y todavía no se contaron."""
+    try:
+        data = json.loads(Path(state_path or "").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    waiting = [n for n in data.get("notices") or [] if not n.get("seen_at") and n.get("session_id")]
+    mine = next((n for n in reversed(waiting) if n["session_id"] == session_id), None)
+    at = _parse((mine or {}).get("created_at"))
+    if not at:
+        return [mine] if mine else []
+    return [mine] + [n for n in waiting if n["session_id"] != session_id and not n.get("automatic") and not n.get("told_at")
+                     and (other := _parse(n.get("created_at"))) and timedelta(0) <= at - other <= TOGETHER]
 
 
 def result_id_for_session(state_path: str | None, session_id: str | None) -> str | None:
@@ -639,6 +659,7 @@ class DelegationService:
         platform_workspace: str | None = None,
         now: Callable[[], datetime] | None = None,
         quick_model: QuickModel | None = None,
+        briefing_model: QuickModel | None = None,
         owners: Owners | None = None,
     ) -> None:
         self._messages = message_service
@@ -652,6 +673,8 @@ class DelegationService:
         self._summary_cache: dict[str, str] = {}
         self._summary_requests: list[tuple[str, dict, str]] | None = None
         # De quién es cada tema (docs/duenos.md). Sin lista propia, decide por la carpeta.
+        self.briefing = Briefing(self, briefing_model or quick_model)
+        self._later: list[Callable[[], object]] = []  # Lo que hay que lanzar recién con el candado suelto.
         self.owners = owners or Owners()
         self.owners.use_folders(lambda: [p.name for p in self.directory().projects])
         # Manda la respuesta de Bruno a una ejecución que corre en otro equipo.
@@ -681,9 +704,12 @@ class DelegationService:
     def _save(self, data: dict) -> None:
         data.pop("_dirty", None)
         data["delegations"] = data["delegations"][-MAX_BOARD:]
-        pending = [n for n in data["notices"] if not n.get("seen_at")][-MAX_PENDING:]
+        # Si no entran, sale primero lo que ya se contó; una decisión sin resolver, nunca antes que otra cosa.
+        pending = sorted((n for n in data["notices"] if not n.get("seen_at")),
+                         key=lambda n: (n.get("kind") == "decision", not n.get("told_at"), n.get("created_at") or ""))[-MAX_PENDING:]
         seen = [n for n in data["notices"] if n.get("seen_at")][-MAX_SEEN:]
-        data["notices"] = sorted(pending + seen, key=lambda n: n.get("created_at", ""))
+        kept = {id(n) for n in pending + seen}
+        data["notices"] = sorted((n for n in data["notices"] if id(n) in kept), key=lambda n: n.get("created_at", ""))
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -692,9 +718,31 @@ class DelegationService:
     def _synced(self) -> dict:
         """Load the board, fold in what the execution chats did, persist changes."""
         data = self._load()
-        if self._refresh(data) or data.get("_dirty"):
+        if self._refresh(data) or self._reopen_decisions(data) or data.get("_dirty"):
             self._save(data)
         return data
+
+    def _reopen_decisions(self, data: dict) -> bool:
+        """Una decisión sigue en Pendientes hasta que se resuelve o Bruno la archiva: haberla visto no alcanza."""
+        unseen = {n.get("delegation_id") for n in data["notices"] if not n.get("seen_at")}
+        changed = False
+        for record in data["delegations"]:
+            if record["status"] != WAITING or record["id"] in unseen or record.get("set_aside") or record.get("origin_host"):
+                continue
+            last = next((n for n in reversed(data["notices"]) if n.get("delegation_id") == record["id"] and n.get("kind") == "decision"), None)
+            if last is not None:
+                last["seen_at"] = None
+            else:
+                at = record.get("updated_at") or _iso(self._now())
+                question = record.get("question") or "Espera tu decisión."
+                data["notices"].append({
+                    "id": uuid4().hex[:12], "delegation_id": record["id"], "session_id": record["session_id"], "project_name": record["project_name"],
+                    "role_id": record.get("role") or DEFAULT_ROLE, "kind": "decision", "done": False, "speech": f"{record['project_name']} necesita que decidas: {question}",
+                    "summary": question, "request": record.get("request") or "", "content": question, "title": self._title(record),
+                    "automatic": bool(record.get("automatic")) and not record.get("asked_by_bruno"),
+                    "created_at": at, "announced_at": at, "seen_at": None, "delivered_at": at})
+            changed = True
+        return changed
 
     def _default_projects(self) -> list[Project]:
         try:
@@ -984,6 +1032,7 @@ class DelegationService:
             record["paused"] = False
             record["question"] = None
             record["waits_for"] = None
+            record["asked_by_bruno"] = True  # Aunque lo haya lanzado el regulador, su final ahora es de algo que pidió él.
             record["updated_at"] = _iso(self._now())
             # Un resultado sin ver de esta ejecución ya quedó viejo (si lo
             # manda su propio rol: desde otro rol no se tocan sus pendientes).
@@ -1155,6 +1204,7 @@ class DelegationService:
             count, summary = notice["count"], notice["summary"]
             content, joined = notice["content"], []
             items, drafts = list(notice.get("items") or []), int(notice.get("drafts") or 0)
+            urgent, told, pushes = notice.get("level") == "urgente", {}, {}
             before = None if notice.get("digest") else next(
                 (n for n in data["notices"] if n.get("kind") == NEWS and not n.get("seen_at")
                  and self._role_of(n) == role and n.get("project_name") == title), None)
@@ -1162,6 +1212,7 @@ class DelegationService:
                 joined = [*(before.get("joined") or []), before["id"]][-500:]
                 count += before.get("count") or 0
                 items, drafts = [*(before.get("items") or []), *items][-200:], drafts + int(before.get("drafts") or 0)
+                urgent, told, pushes = urgent or bool(before.get("urgent")), before.get("told_items") or {}, before.get("pushes") or {}
                 content = f"{content}\n{before.get('marked') or ''}"
                 data["notices"].remove(before)
                 if (data.get("offer") or {}).get("id") == before["id"]:
@@ -1175,7 +1226,9 @@ class DelegationService:
                            else f"Hay {many}: {summary}.") + ready,
                 "summary": summary, "request": "", "content": _NEWS_ID.sub("", content[:RESULT_CONTENT_CHARS]),
                 # Con los identificadores que usa el rol para confirmar o deshacer: Bruno no los ve.
-                "marked": content[:RESULT_CONTENT_CHARS], "count": count, "joined": joined, "urgent": notice.get("level") == "urgente",
+                "marked": content[:RESULT_CONTENT_CHARS], "count": count, "joined": joined, "urgent": urgent, "told_items": told,
+                # Con qué texto salió cada aviso al teléfono: juntarse con otro no lo cambia ni lo cancela.
+                "pushes": dict([*pushes.items(), (notice["id"], {"summary": notice["summary"], "drafts": int(notice.get("drafts") or 0), "urgent": notice.get("level") == "urgente"})][-20:]),
                 "created_at": now, "announced_at": None, "seen_at": None, "delivered_at": None,
             }
             data["notices"].append(saved)
@@ -1441,6 +1494,8 @@ class DelegationService:
             "summary": source.get("summary") or "",
             "request": source.get("request") or "",
             "content": source.get("content") or "",
+            "title": source.get("title") or "",
+            "automatic": bool(source.get("automatic")),
             "created_at": source.get("created_at") or _iso(self._now()),
             "announced_at": announced,
             "seen_at": None,
@@ -1701,6 +1756,7 @@ class DelegationService:
         question = marker_line(content, DECISION_MARKER)
         record["waits_for"] = None
         record["cancelled"] = status == "cancelled"
+        record["set_aside"] = False
         if status != "completed":
             record["status"] = FAILED
             record["summary"] = spoken_excerpt(content, 200) or "El trabajo no pudo terminar."
@@ -1745,7 +1801,8 @@ class DelegationService:
             "speech": speech,
             "summary": record.get("question") or record.get("summary") or "",
             "request": record["request"],
-            "automatic": bool(record.get("automatic")),
+            "automatic": bool(record.get("automatic")) and not record.get("asked_by_bruno"),
+            "title": self._title(record),
             "content": content[-RESULT_CONTENT_CHARS:],
             "created_at": now,
             "announced_at": told,
@@ -1757,6 +1814,23 @@ class DelegationService:
         }
         data["notices"].append(notice)
         return notice
+
+    def _title(self, record: dict) -> str:
+        """De qué se trata, en palabras: nunca la carpeta sola. De un cliente, con su nombre adelante."""
+        title = record.get("request") or ""
+        if not record.get("automatic"):
+            try:
+                session = self._messages.get_session(record["session_id"])
+            except Exception:  # noqa: BLE001
+                session = None
+            title = getattr(session, "title", None) or clean_request_title(title)
+        title = short_request(re.sub(r"^(?:Radar|Corregir)(?=[ :])[: ]*(?:(?:probar|evaluar) )?", "", title).strip() or record["project_name"], 90)
+        client = record.get("kind") != "platform" and record["project_name"]
+        return f"{client}: {title}" if client and normalize(client) not in normalize(title) else title
+
+    def topic_of(self, notice: dict, record: dict) -> str:
+        return notice.get("topic") or notice.get("title") or (self._title(record) if record.get("session_id") and not record.get("origin_host") else "") \
+            or short_request(clean_request_title(notice.get("request") or ""), 90) or notice.get("project_name") or "un tema"
 
     def _spoken_summary(self, content: str, message_id: str | None = None) -> str:
         marked = marker_line(content, SPOKEN_MARKER)
@@ -1800,6 +1874,10 @@ class DelegationService:
             "summary": n.get("summary") or "",
             "request": n.get("request") or "",
             "content": n.get("content") or "",
+            # De qué se trata, para mostrar: la carpeta sola no le dice nada.
+            "title": n.get("topic") or n.get("title") or n.get("project_name") or "",
+            "automatic": bool(n.get("automatic")),
+            "told_at": n.get("told_at"),
             "created_at": n.get("created_at"),
             "announced_at": n.get("announced_at"),
             "seen_at": n.get("seen_at"),
@@ -1811,16 +1889,18 @@ class DelegationService:
     def _role_of(n: dict) -> str:
         return n.get("role_id") or DEFAULT_ROLE
 
-    def results(self, *, include_seen: bool = False, role_id: str | None = None) -> list[dict]:
+    def results(self, *, include_seen: bool = False, role_id: str | None = None, told: bool = False) -> list[dict]:
         """Results of executions, newest first; unseen ones first.
 
         [role_id] keeps only the results of executions launched by that role.
+        [told]: also what the summary told in the last two days (already out of the count).
         """
         with self._lock:
             data = self._synced()
+            since = _iso(self._now() - TOLD_KEPT)
             items = [
                 self._public_result(n) for n in data["notices"]
-                if (include_seen or not n.get("seen_at"))
+                if (include_seen or not n.get("seen_at") or told and (n.get("told_at") or "") > since)
                 and (role_id is None or self._role_of(n) == role_id)
             ]
         unseen = sorted([n for n in items if not n["seen_at"]], key=lambda n: n["created_at"] or "", reverse=True)
@@ -1860,7 +1940,10 @@ class DelegationService:
                 notice["announced_at"] = notice.get("announced_at") or now
 
     def mark_result_seen(self, result_id: str) -> dict | None:
-        """Opened (or archived): it leaves the pending list."""
+        """Archived: it leaves the pending list. The summary itself cannot be archived: what it holds stays pending."""
+        if is_briefing(result_id):
+            self.briefing.decline()
+            return {"id": result_id, "seen_at": None}
         with self._lock:
             data = self._load()
             notice = next((n for n in data["notices"] if n["id"] == result_id), None)
@@ -1870,104 +1953,38 @@ class DelegationService:
             notice["seen_at"] = notice.get("seen_at") or now
             notice["announced_at"] = notice.get("announced_at") or now
             notice["delivered_at"] = notice.get("delivered_at") or now
-            if (data.get("offer") or {}).get("id") == result_id:
-                data.pop("offer", None)
+            if notice.get("kind") == "decision" and (record := self._record(data, notice.get("delegation_id"))) is not None:
+                record["set_aside"] = True  # La sacó Bruno: sigue en el tablero, pero no se le vuelve a preguntar.
             data["focus"] = {"id": notice.get("delegation_id"), "at": now}
             self._save(data)
             return self._public_result(notice)
 
     def next_notice(self, mode: str | None = None, role_id: str | None = None) -> dict | None:
-        """Next result not announced yet, worded for the current notice mode.
+        """What to say now: the single summary of every role, or the next decision of the one being resolved.
 
-        The words say which role it comes from; [role_id] keeps only that role's.
-        """
+        Only the Equipo screen asks for this, every few seconds and when nothing else is going on: asking again after a while means
+        Bruno just opened it. [role_id]: only if that role has something in it."""
+        self.briefing.touch(opening=True)
         with self._lock:
-            data = self._synced()
-            mode = mode or (data.get("notice_mode") if data.get("notice_mode") in NOTICE_MODES else DEFAULT_NOTICE_MODE)
-            fresh = [
-                n for n in data["notices"]
-                if not n.get("seen_at") and not n.get("announced_at")
-                and (role_id is None or self._role_of(n) == role_id)
-                and not (n.get("automatic") and is_quiet(self._now()))
-            ]
-            if mode == "manual" or not fresh:
-                return None
-            notice = next((n for n in fresh if n.get("urgent")), fresh[0])
-            role = self._role_of(notice)
-            pending = [
-                n for n in data["notices"]
-                if not n.get("seen_at") and self._role_of(n) == role
-            ]
-            out = self._public_result(notice)
-            role_name = ROLE_NAMES.get(role, "")
-            out.update({
-                "speech": self._announcement(notice, mode),
-                "mode": mode,
-                "pending": len(pending),
-                "pending_all": sum(1 for n in data["notices"] if not n.get("seen_at")),
-                "role_name": role_name,
-                "role_label": ROLE_LABELS.get(role, ""),
-            })
-            return out
-
-    def _announcement(self, notice: dict, mode: str) -> str:
-        name = notice.get("project_name") or "un proyecto"
-        role_name = ROLE_NAMES.get(self._role_of(notice), "")
-        intro = f"Te habla {role_name}. " if role_name else ""
-        if notice.get("kind") in (NEWS, HANDOFF):
-            return intro + (notice.get("speech") or "Hay novedades.") + (
-                "" if mode != "semi" else " ¿Lo vemos?" if notice.get("kind") == HANDOFF else " ¿Las vemos?")
-        if notice.get("origin_label"):
-            name = f"{name}, de la {notice['origin_label']}"
-        if mode == "semi":
-            what = "una decisión que te pide" if notice.get("kind") == "decision" else "la respuesta de"
-            return f"{intro}Me llegó {what} {name}. ¿Querés que la veamos?"
-        return intro + (notice.get("speech") or f"Llegó la respuesta de {name}.")
+            if mode is None:
+                mode = self._load().get("notice_mode")
+            notice = self.briefing.notice(mode if mode in NOTICE_MODES else DEFAULT_NOTICE_MODE, role_id)
+            jobs, self._later = self._later, []
+        for job in jobs:
+            self.briefing.run(job)
+        return notice
 
     def open_announcements(self) -> list[dict]:
-        """Results Bruno was asked about and has not opened yet (for the chats)."""
-        with self._lock:
-            return [
-                {
-                    "id": n["id"],
-                    "role_id": self._role_of(n),
-                    "announced_at": n["announced_at"],
-                    "speech": self._announcement(n, "semi"),
-                }
-                for n in self._load()["notices"]
-                if n.get("announced_at") and not n.get("seen_at")
-            ]
+        """The question of the summary Bruno has not answered yet (for the chats)."""
+        return self.briefing.announced()
 
     def ack_notice(self, notice_id: str) -> bool:
-        """The phone said (or showed) the announcement of this result."""
-        with self._lock:
-            data = self._load()
-            for notice in data["notices"]:
-                if notice["id"] == notice_id and not notice.get("announced_at"):
-                    now = _iso(self._now())
-                    notice["announced_at"] = now
-                    notice["delivered_at"] = now
-                    mode = data.get("notice_mode") if data.get("notice_mode") in NOTICE_MODES else DEFAULT_NOTICE_MODE
-                    if mode == "semi" and not notice.get("seen_at"):
-                        data["offer"] = {"id": notice["id"], "at": now}
-                    data["focus"] = {"id": notice.get("delegation_id"), "at": now}
-                    self._save(data)
-                    return True
-            return False
+        """The phone said (or showed) the announcement."""
+        return self.briefing.ack(notice_id)
 
     def pending_offer(self, window: timedelta) -> dict | None:
-        """The result Bruno was just asked about («¿querés que la veamos?»)."""
-        with self._lock:
-            data = self._load()
-            offer = data.get("offer") or {}
-            at = _parse(offer.get("at"))
-            if not at or self._now() - at > window:
-                return None
-            notice = next(
-                (n for n in data["notices"] if n["id"] == offer.get("id") and not n.get("seen_at")),
-                None,
-            )
-            return (self._public_result(notice) | {"offered_at": offer["at"]}) if notice else None
+        """What Bruno was just asked («¿te cuento?», «¿la vemos?»)."""
+        return self.briefing.offer(window)
 
     def clear_offer(self) -> None:
         with self._lock:

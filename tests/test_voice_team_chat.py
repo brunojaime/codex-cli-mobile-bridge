@@ -228,7 +228,7 @@ def test_the_answer_to_an_offer_is_not_injected(team, answer) -> None:
     turn = voice.submit_text(answer, forced_role_id="ingeniera", steer=True, own_chat=True)
     assert bridge.steered == [] and not turn.steered
     assert turn.delegation_action == (
-        "result_opened" if answer.startswith("Sí") else "offer_declined"
+        "briefing" if answer.startswith("Sí") else "offer_declined"
     )
 
 
@@ -434,7 +434,7 @@ PNG = (
 def test_attachments_over_the_api(tmp_path: Path) -> None:
     client = _client(tmp_path)
     roles = client.get("/voice/roles").json()
-    assert roles[0]["features"] == ["attachments", "steering", "rich"]
+    assert roles[0]["features"] == ["attachments", "steering", "rich", "heard"]
     data = {"text": "mirá", "role_id": "ingeniera", "output": "read", "rich": "true",
             "client_id": "x1", "steer": "true"}
     files = [("attachments", ("foto.png", PNG, "image/png")),

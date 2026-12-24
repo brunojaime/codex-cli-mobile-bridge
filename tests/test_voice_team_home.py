@@ -173,10 +173,10 @@ def test_pending_from_the_other_machine_shows_once_with_its_origin(h: Home) -> N
     # Sureste es un cliente: allá los tenía la Ingeniera y acá llegan al Encargado.
     assert h.delegation.pending_by_role() == {"encargado": 2, "vendedora": 0, "tesorero": 0, "ingeniera": 0}
     assert "corre en la Lenovo" in h.delegation.board_context("encargado")
-    # Se anuncia sólo lo que Bruno no vio; lo otro queda en la lista.
+    # Un solo aviso para todo, venga de donde venga.
     notice = h.delegation.next_notice()
-    assert notice["id"] == "n-fin" and "de la Lenovo" in notice["speech"]
-    h.delegation.ack_notice("n-fin")
+    assert notice["kind"] == "resumen" and "una decisión" in notice["speech"]
+    h.delegation.ack_notice(notice["id"])
     assert h.delegation.next_notice() is None
     assert h.team.all_asked == 1  # El historial completo se pide sólo cuando falta.
     assert h.team.sent == {}  # Traer no le escribe a ningún chat.

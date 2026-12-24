@@ -196,6 +196,7 @@ from backend.app.api.schemas import (
     VoiceResultOpenRequest,
     VoiceSettingsRequest,
     VoiceHistoryResponse,
+    VoiceHeardRequest,
     VoiceJobResponse,
     VoiceTurnResponse,
     SddActivityResponse,
@@ -8223,6 +8224,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
                 project_aliases=settings.voice_mode_project_aliases,
                 platform_workspace=role_workspaces.get("ingeniera"),
                 quick_model=summary_model,
+                briefing_model=_voice_summary_model(settings, effort="low"),  # Bruno lo está esperando.
                 owners=Owners(lambda: read_news_config(NEWS_CONFIG.expanduser()).get("duenos") or {}),
             )
         team_sync: list[TeamSourceSync] = []
@@ -8280,11 +8282,11 @@ def _mail_desk(settings) -> MailDesk | None:
     return build_mail_desk(config, Path(settings.voice_mode_state_path).parent / "logs" / "correos-enviados.jsonl")
 
 
-def _voice_summary_model(settings):
+def _voice_summary_model(settings, effort: str | None = None):
     model = (settings.voice_mode_summary_model or "").strip()
     if not model:
         return None
-    return ClaudeQuickModel(command=settings.claude_command, model=model).complete
+    return ClaudeQuickModel(command=settings.claude_command, model=model, effort=effort).complete
 
 
 def _start_voice_rotation_loop(service: VoiceModeService) -> None:
@@ -8576,7 +8578,7 @@ async def list_voice_roles(
     service = _voice_mode_service(container)
     roles = await run_in_threadpool(service.roles)
     return [
-        VoiceRoleResponse(**role, features=["attachments", "steering", "rich"])
+        VoiceRoleResponse(**role, features=["attachments", "steering", "rich", "heard"])
         for role in roles
     ]
 
@@ -8829,6 +8831,18 @@ async def get_voice_job(
     return VoiceJobResponse(**view)
 
 
+@router.post("/voice/jobs/{job_id}/heard", status_code=204)
+async def post_voice_job_heard(
+    job_id: str,
+    payload: VoiceHeardRequest,
+    container: AppContainer = Depends(get_container),
+) -> Response:
+    """Hasta dónde escuchó Bruno el resumen: lo que se cortó antes de terminar sigue pendiente."""
+    delegation = _voice_delegation(container)
+    await run_in_threadpool(lambda: delegation.briefing.heard(job_id, payload.letters, done=payload.done))
+    return Response(status_code=204)
+
+
 @router.post("/voice/turn/text", response_model=VoiceTurnResponse, status_code=202)
 async def post_voice_turn_text(
     payload: VoiceTextTurnRequest,
@@ -9062,7 +9076,7 @@ async def answer_novelty(
             return desk.answer_closing(novelty_id, done=action == "confirmar")
         if action == "descartar":
             return desk.discard(novelty_id)
-        _voice_mode_service(container).news_order(payload.role)
+        _voice_mode_service(container).news_order(payload.role, novelty_id if action == "confirmar" else None)
         if action == "deshacer":
             return desk.undo(novelty_id)
         return desk.confirm(novelty_id, start=payload.start, title=payload.title)
@@ -9534,10 +9548,13 @@ async def put_voice_settings(
 @router.get("/voice/results")
 async def list_voice_results(
     all: bool = False,
+    told: bool = False,
     role: str | None = None,
     container: AppContainer = Depends(get_container),
 ) -> dict:
     """Execution results: unseen first (the «pendientes» list).
+
+    [told]: also what the summary already told in the last two days.
 
     Optional [role]: only that role's results. `pending_by_role` always counts
     the unseen results of every role.
@@ -9546,7 +9563,7 @@ async def list_voice_results(
     if role is not None and role not in VOICE_DELEGATION_ROLES:
         raise HTTPException(status_code=422, detail="Rol desconocido.")
     items = await run_in_threadpool(
-        lambda: delegation.results(include_seen=all, role_id=role)
+        lambda: delegation.results(include_seen=all, role_id=role, told=told)
     )
     by_role = await run_in_threadpool(delegation.pending_by_role)
     mode = await run_in_threadpool(delegation.notice_mode)

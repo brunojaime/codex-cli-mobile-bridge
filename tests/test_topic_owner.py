@@ -103,8 +103,8 @@ def test_a_client_order_given_to_the_engineer_is_the_managers(team, project, bri
     delegation.refresh()
     assert delegation.pending_by_role() == {"encargado": 1, "vendedora": 0, "tesorero": 0, "ingeniera": 0}
     assert delegation.next_notice(role_id="ingeniera") is None
-    result = delegation.next_notice(role_id="encargado")
-    assert result["speech"].startswith("Te habla el Encargado.")
+    assert delegation.next_notice(role_id="encargado")["role_id"] == "encargado"
+    [result] = delegation.results(role_id="encargado")
     opened = voice.open_result(result["id"])
     assert opened.role.id == "encargado" and brief in bridge.submitted[-1]["exec"]
 
@@ -138,14 +138,16 @@ def test_the_board_of_each_role_has_only_its_own(team):
 # -- pasarle un tema al otro ----------------------------------------------------------------------
 
 def test_a_handoff_takes_the_talk_and_is_not_an_order(team):
-    voice, delegation, bridge, _ = team
+    voice, delegation, bridge, clock = team
     turn = voice.submit_text("Ingeniera, en Leif quiero que el alumno vea su deuda")
     bridge.finish(turn.session_id, "Se lo paso al Encargado.")
     before = len(bridge.submitted)
     out = voice.hand_over(role_id="ingeniera", project=None, app="Leif", text="Que el alumno vea su deuda en la pantalla de inicio")
     assert out["role"] == "encargado" and len(bridge.submitted) == before and delegation.board() == []  # No lanzó nada.
-    notice = delegation.next_notice(role_id="encargado")
-    assert notice["kind"] == "novedad" and "Leif" in notice["speech"] and delegation.next_notice(role_id="ingeniera") is None
+    clock[0] += timedelta(minutes=11)
+    assert delegation.next_notice(role_id="ingeniera") is None and delegation.next_notice(role_id="encargado")["role_id"] == "encargado"
+    [notice] = delegation.results(role_id="encargado")
+    assert notice["kind"] == "novedad" and "Leif" in notice["speech"]
     opened = voice.open_result(notice["id"])
     told = bridge.submitted[-1]["exec"]
     assert opened.role.id == "encargado" and "quiero que el alumno vea su deuda" in told and "no es una orden" in told
@@ -212,7 +214,7 @@ def test_open_work_moves_to_its_owner_without_stopping_or_telling_twice(tmp_path
     assert delegation.pending_by_role() == {"encargado": 2, "vendedora": 0, "tesorero": 0, "ingeniera": 0}
     # Ni un mensaje, ni un aviso nuevo, ni se vuelve a anunciar lo anunciado.
     after = json.loads((tmp_path / "delegations.json").read_text())
-    assert len(bridge.submitted) == sent and delegation.next_notice() is None
+    assert len(bridge.submitted) == sent
     strip = lambda rows, *keys: [{k: v for k, v in r.items() if k not in keys} for r in rows]  # noqa: E731
     assert strip(after["notices"], "role_id") == strip(before["notices"], "role_id")
     assert strip(after["delegations"], "role", "asked_by") == strip(before["delegations"], "role", "asked_by")
