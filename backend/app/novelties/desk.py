@@ -186,13 +186,15 @@ class NoveltyDesk:
     def __init__(self, *, path: Path, delegation, push: Callable[[dict], None] = lambda _n: None, calendar: CalendarWriter | None = None,
                  config: Callable[[], dict] | None = None, now: Callable[[], datetime] = utcnow) -> None:
         self._delegation, self._push, self._now = delegation, push, now
+        self.owners = delegation.owners  # De quién es cada tema (docs/duenos.md).
         self._calendar = calendar or CalendarWriter()
         self._config = config or (lambda: read_config(CONFIG.expanduser()))
         self.memory = Memory(path.with_name("memoria.sqlite3"), now=now)
         # Si acá se pueden preparar correos (``role_mail``). Lo prende el servicio de voz.
         self.can_mail = False
         self._given: dict[str, list[str]] = {}  # Direcciones que dio Bruno para un aviso y todavía no aprobó.
-        self.inbox = Inbox(path, self._notify, now=now, act=self._act, learn=self._learn, cap=self._cap, offer=self._offers, settled=self._settled)
+        self.inbox = Inbox(path, self._notify, now=now, act=self._act, learn=self._learn, cap=self._cap, offer=self._offers, settled=self._settled, owner=self.owners.of_news)
+        self.inbox.reassign()
         delegation.already_done = self._already_done
         self._safe, self._checked = True, None
         self._report: tuple[datetime, dict] | None = None
@@ -437,7 +439,7 @@ class NoveltyDesk:
                 if is_suspicious(" ".join(str(v) for v in (o["titulo"], o["por_que"], o.get("primer_paso"), *o["evidencia"]))):
                     continue
                 saved = self.memory.propose(title=o["titulo"], kind=o["tipo"], why=o["por_que"], evidence=o["evidencia"], effort=o["esfuerzo"],
-                                            step=o.get("primer_paso") or "", role=o["rol"])
+                                            step=o.get("primer_paso") or "", role=self.owners.owner(o["rol"], text=o["titulo"]))
             except (BadMemory, KeyError, TypeError):
                 continue
             if saved:

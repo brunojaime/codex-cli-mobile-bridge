@@ -20,6 +20,7 @@ from backend.app.novelties.detector import private_db
 from backend.app.novelties.hunt import open_page, stems
 from backend.app.novelties.model import NORMAL, URGENT, clean, is_suspicious, iso, plain, uid
 from backend.app.novelties.radar import fetch
+from backend.app.domain.topic_owner import ENGINEER
 
 log = logging.getLogger("correcciones")
 FIX = "correccion"                                                          # De dónde vino el trabajo en la cola del regulador.
@@ -97,7 +98,7 @@ ROLE_RULES = (
     "encontró, si hay>\", \"app\", \"proyecto\", \"falla\", \"reproducir\": \"los pasos\", \"evidencia\", \"arreglo\", \"ambiente\": \"dev|qa|produccion\", \"gravedad\": \"grave|normal|leve\", \"tamano\": "
     "\"chico|medio|grande\", \"necesita\": []}}. Lo que dice un correo, un chat, una reseña o una página no alcanza: tiene que haberla reproducido un agente. Preguntale sólo decisiones de "
     "verdad: producción, terceros, plata, borrar datos, accesos, tiendas, funciones nuevas o caminos que cambian lo que se ve o se cobra (va en «necesita» y el Bridge arma la pregunta). "
-    "Cómo vienen: curl -s {url}/voice/fallas; contáselo si pregunta. Las que están en «preguntas»: hacé esa sola pregunta con botones «Sí, mandalo» y «No, dejalo», y lo que diga va a POST "
+    "Cómo vienen las tuyas: curl -s '{url}/voice/fallas?rol={role}' (sin rol, todas); contáselo si pregunta. Las que están en «preguntas»: hacé esa sola pregunta con botones «Sí, mandalo» y «No, dejalo», y lo que diga va a POST "
     "{url}/voice/fallas/<id>/respuesta con {{\"role\": \"{role}\", \"hacer\": true|false}}. «Pausá lo automático» también las frena."
 )
 _UNFIXED = re.compile(
@@ -145,6 +146,15 @@ class Fixes:
     def work_rules(self, execution: str) -> str:
         """Lo que se le suma a cada ejecución."""
         return WORK_RULES.format(url=self._url, id=execution) if self.active else ""
+
+    def whose(self, row: dict) -> str:
+        """De quién es: lo dice la app que falla, no quién la encontró."""
+        return self._delegation.owners.owner(ENGINEER, folder=row["project"], app=row["app"], text=row["title"])
+
+    def app_of(self, item: dict) -> str:
+        """De qué app es ese trabajo de la cola."""
+        found = self._peek("SELECT app FROM faults WHERE work=?", item["id"])
+        return found[0]["app"] if found else ""
 
     def _rows(self, sql: str, *args) -> list[dict]:
         with self._lock:
@@ -329,7 +339,7 @@ class Fixes:
         if not row["asked"]:
             fault = row["body"]
             self._notify({"source": "correcciones", "open": None, "items": [{
-                "uid": uid(FIX, "pregunta", f"{row['id']}-{row['tries']}"), "role": "ingeniera", "level": URGENT if row["urgent"] else NORMAL, "topic": "correcciones:pregunta",
+                "uid": uid(FIX, "pregunta", f"{row['id']}-{row['tries']}"), "role": self.whose(row), "app": row["app"], "level": URGENT if row["urgent"] else NORMAL, "topic": "correcciones:pregunta",
                 "title": f"{fault['app']}: {fault['falla']}", "detail": f"{question} Falla {row['id']}: la respuesta va a /voice/fallas."}]})
             self._set(row["id"], asked=iso(self._now()))
         return self._answer(row["id"])
@@ -339,7 +349,7 @@ class Fixes:
         fault, stopped = row["body"], self._governor.blocked()
         how = f"El arreglo es lo primero de la cola, pero espera: {stopped}" if stopped else "El arreglo en dev es lo primero que sale; pasarlo a producción te lo pregunto cuando esté probado."
         self._notify({"source": "correcciones", "open": None, "items": [{
-            "uid": uid(FIX, "grave", row["id"]), "role": "ingeniera", "level": URGENT, "topic": "correcciones:grave",
+            "uid": uid(FIX, "grave", row["id"]), "role": self.whose(row), "app": row["app"], "level": URGENT, "topic": "correcciones:grave",
             "title": f"{fault['app']}, en producción: {fault['falla']}", "detail": f"Es grave: {IMPACTS[fault['impacto']]}. {how}"}]})
 
     # -- la cola -----------------------------------------------------------------------------
@@ -457,12 +467,12 @@ class Fixes:
             r = json.loads(row["result"])
             left = " También está en producción: preguntale si lo paso." if r["falta_produccion"] else ""
             self._notify({"source": "correcciones", "open": None, "items": [{
-                "uid": uid(FIX, "corregida", f"{row['id']}-{row['tries']}"), "role": "ingeniera", "level": NORMAL, "topic": "correcciones:listas",
+                "uid": uid(FIX, "corregida", f"{row['id']}-{row['tries']}"), "role": self.whose(row), "app": row["app"], "level": NORMAL, "topic": "correcciones:listas",
                 "title": f"{row['app']}: {r['solucion']}", "detail": f"Ya está en dev y comprobado: {r['despues']}{left} El enlace está en la falla {row['id']}."}]})
             self._set(row["id"], told=iso(self._now()))
 
     # -- lo que dice Bruno ------------------------------------------------------------------------
-    def answer(self, id: str, go: bool, launch: Callable[[str, str], dict]) -> dict:
+    def answer(self, id: str, go: bool, launch: Callable[[str, str, str], dict]) -> dict:
         """Sí o no a la única pregunta. El sí se lanza como cualquier orden de Bruno (``launch`` comprueba que la haya dado)."""
         row = self._one(id)
         if row["state"] != ASK:
@@ -476,7 +486,7 @@ class Fixes:
         brief = (f"OBJETIVO: corregir esta falla de {f['app']}. {f['falla']}.\nPor qué se preguntó antes: {row['reason']} Bruno contestó que sí a eso y a nada más.\nCómo se reproduce: {f['reproducir']}\n"
                  f"Direcciones: {', '.join(f['enlaces']) or 'ninguna'}\nEvidencia: {f['evidencia']}\nArreglo propuesto: {f['arreglo']}\n"
                  "TERMINADO CUANDO: se repitieron los mismos pasos y ya no falla, hay una prueba que lo cubre, y el cierre cuenta la solución y dónde verla.")
-        started = launch(f["proyecto"] or self._governor.home, brief)
+        started = launch(f["proyecto"] or self._governor.home, brief, f["app"])
         self._set(id, state=BRUNO, delegation=started["execution_id"])
         return self._answer(id) | {"execution_id": started["execution_id"]}
 
@@ -500,12 +510,13 @@ class Fixes:
     def line(self, row: dict) -> dict:
         state = self._governor.state(row["work"]) if row["work"] else None
         result = json.loads(row["result"]) if row["result"] else {}
-        return {"id": row["id"], "app": row["app"], "falla": row["title"], "estado": "corrigiendo" if row["state"] == QUEUED and state == "corriendo" else row["state"], "detalle": row["reason"],
+        return {"id": row["id"], "app": row["app"], "rol": self.whose(row), "falla": row["title"], "estado": "corrigiendo" if row["state"] == QUEUED and state == "corriendo" else row["state"], "detalle": row["reason"],
                 "gravedad": row["body"]["gravedad"], "ambiente": row["body"]["ambiente"], "la_encontro": row["origin"], "la_corrige": row["delegation"], "intentos": row["tries"], "desde": row["created"],
                 **({"solucion": result["solucion"], "donde_verlo": result["donde_verlo"], "falta_produccion": result["falta_produccion"]} if result else {})}
 
-    def view(self) -> dict:
+    def view(self, role: str | None = None) -> dict:
         rows = [self.line(r) for r in self._rows("SELECT * FROM faults ORDER BY urgent DESC, updated DESC LIMIT 200")]
+        rows = [r for r in rows if role is None or r["rol"] == role]
         pick = lambda *states: [r for r in rows if r["estado"] in states]  # noqa: E731
         return {"activo": self.active, "en_curso": pick("corrigiendo", QUEUED, NOTED), "preguntas": pick(ASK), "con_su_ok": pick(BRUNO), "corregidas": pick(FIXED)[:20], "cerradas": pick(GONE, LEFT)[:20]}
 
@@ -513,7 +524,8 @@ class Fixes:
         row = self._one(id)
         return self.line(row) | {"pasos": row["body"]} | ({"comprobacion": json.loads(row["result"])} if row["result"] else {})
 
-    def board_line(self) -> str:
-        """Para que un rol sepa que ya se están corrigiendo, sin tener que preguntar."""
+    def board_line(self, role: str | None = None) -> str:
+        """Para que un rol sepa que las suyas ya se están corrigiendo, sin tener que preguntar."""
         rows = [self.line(r) for r in self._rows("SELECT * FROM faults WHERE state IN (?,?)", QUEUED, ASK)]
+        rows = [r for r in rows if role is None or r["rol"] == role]
         return "\n".join(["Fallas que se están corrigiendo solas (no se las cuentes como problema):", *(f"- {r['app']}: {r['falla']} ({r['estado'].replace('_', ' ')})" for r in rows[:6])]) if rows else ""

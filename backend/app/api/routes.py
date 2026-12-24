@@ -192,6 +192,7 @@ from backend.app.api.schemas import (
     VoiceDelegationReplyResponse,
     VoiceDelegationRequest,
     VoiceExecutionRequest,
+    VoiceHandoffRequest,
     VoiceResultOpenRequest,
     VoiceSettingsRequest,
     VoiceHistoryResponse,
@@ -370,6 +371,8 @@ from backend.app.api import claude_usage_routes
 from backend.app.novelties.factory import Factory
 from backend.app.novelties.hunt import BUILD as HUNT_BUILD, CANNED, CANNED_SUPPORTS, GUIDE as HUNT_GUIDE, IDEA, SEARCH, BadHunt, Hunt
 from backend.app.budget.governor import Governor, restart_waiting
+from backend.app.domain.topic_owner import Owners
+from backend.app.novelties.detector import read_config as read_news_config
 from backend.app.novelties.fixes import FIX, GUIDE as FIX_GUIDE, BadFault, Fixes
 from backend.app.application.services.role_connectors import (
     EXTERNAL_NOTE,
@@ -8220,6 +8223,7 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
                 project_aliases=settings.voice_mode_project_aliases,
                 platform_workspace=role_workspaces.get("ingeniera"),
                 quick_model=summary_model,
+                owners=Owners(lambda: read_news_config(NEWS_CONFIG.expanduser()).get("duenos") or {}),
             )
         team_sync: list[TeamSourceSync] = []
         connectors = build_connectors(
@@ -8253,6 +8257,13 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
         _VOICE_MODE_SERVICES[id(container)] = (container, service)
         _start_voice_rotation_loop(service)
         if delegation is not None:
+            try:
+                moved = delegation.reassign_open()
+            except Exception:
+                logging.getLogger(__name__).exception("no pude repartir lo abierto")
+            else:
+                if moved:
+                    logging.getLogger(__name__).warning("dueños: %s", ", ".join(f"{m['id']} {m['from']}→{m['to']}" for m in moved))
             if NEWS_CONFIG.expanduser().exists():
                 _start_news(container, service, delegation)
             _start_permissions(container, service, delegation)
@@ -8308,6 +8319,10 @@ def _start_voice_delegation_loop(
                 service.compact_pending_sessions()
             except Exception:
                 logging.getLogger(__name__).exception("voice session compaction failed")
+            try:
+                service.separate_carry()
+            except Exception:
+                logging.getLogger(__name__).exception("voice carry split failed")
 
     Thread(target=loop, name="voice-delegations", daemon=True).start()
 
@@ -8362,8 +8377,10 @@ def _start_hunt(container: AppContainer, desk: NoveltyDesk) -> Hunt:
     hunt = Hunt(path=Path(container.settings.voice_mode_state_path).parent / "busqueda.sqlite3", config=desk._config, now=desk._now, governor=budget, memory=desk.memory,
                 notify=desk.inbox.receive, radar_titles=desk.radar.titles, signals=desk.signals, radar_queries=desk.radar.queries, add_source=desk.radar.add_source,
                 home=lambda: Path(container.settings.projects_root) / "nienfos-platform")
+    hunt.owners = desk.owners
     hunt.factory = budget.runners[CANNED] = Factory(host=lambda: str(hunt.rule()["equipo_fabrica"]), brief=hunt.order)
     desk.radar.explored = lambda: hunt.active
+    budget.apps |= {"radar": lambda _i: "plataforma", SEARCH: lambda _i: "plataforma", IDEA: hunt.app_of}
     budget.guides[SEARCH] = HUNT_GUIDE.format(url=url, canned=CANNED_SUPPORTS)
     budget.guides[IDEA] = HUNT_BUILD.format(url=url, excluded=", ".join(hunt.rule()["excluidos"]) or "los clientes")
     budget.silent, budget.holds, budget.seeks = {SEARCH, IDEA, CANNED}, hunt.holds, lambda: hunt.active
@@ -8385,6 +8402,7 @@ def _start_fixes(container: AppContainer, desk: NoveltyDesk, delegation: Delegat
     url, budget = f"http://127.0.0.1:{container.settings.api_port}", desk.budget
     fixes = Fixes(path=Path(container.settings.voice_mode_state_path).parent / "correcciones.sqlite3", config=desk._config, now=desk._now, governor=budget, delegation=delegation,
                   notify=desk.inbox.receive, home=lambda: Path(container.settings.projects_root) / "nienfos-platform", url=url)
+    budget.apps[FIX] = fixes.app_of
     budget.guides[FIX], budget.waits = FIX_GUIDE.format(url=url), fixes.waits
     budget.silent, budget.guarded = {*budget.silent, FIX}, {FIX}
     delegation.work_rules, delegation.unfixed = fixes.work_rules, fixes.unfixed
@@ -9385,9 +9403,11 @@ def _fix_call(run: Callable[[], dict]) -> dict:
 
 
 @router.get("/voice/fallas")
-async def get_faults(container: AppContainer = Depends(get_container)) -> dict:
-    """Clear faults that agents found: being fixed, fixed, and the few that wait for Bruno."""
-    return await run_in_threadpool(_fixes(container).view)
+async def get_faults(rol: str | None = None, container: AppContainer = Depends(get_container)) -> dict:
+    """Clear faults that agents found: being fixed, fixed, and the few that wait for Bruno. [rol]: only the ones that role owns."""
+    if rol is not None and rol not in VOICE_DELEGATION_ROLES:
+        raise HTTPException(status_code=422, detail="Rol desconocido.")
+    return await run_in_threadpool(_fixes(container).view, rol)
 
 
 @router.post("/voice/fallas", status_code=201)
@@ -9414,7 +9434,7 @@ async def answer_fault(fault_id: str, payload: FaultAnswerRequest, container: Ap
     """Bruno's yes or no to the only question. A yes is an order like any other: same 409."""
     service, role = _voice_mode_service(container), payload.role if payload.role in VOICE_DELEGATION_ROLES else None
     return await run_in_threadpool(_fix_call, lambda: _fixes(container).answer(
-        fault_id, payload.hacer, lambda project, brief: service.launch_execution(role_id=role, project=project, brief=brief)))
+        fault_id, payload.hacer, lambda project, brief, app: service.launch_execution(role_id=role, project=project, brief=brief, app=app)))
 
 
 @router.get("/voice/opportunities")
@@ -9601,8 +9621,25 @@ async def post_voice_execution(
     try:
         return await run_in_threadpool(
             lambda: service.launch_execution(
-                role_id=role, project=payload.project, brief=payload.brief
+                role_id=role, project=payload.project, brief=payload.brief, app=payload.app
             )
+        )
+    except (PermissionError, ValueError) as exc:
+        raise _execution_errors(exc) from exc
+
+
+@router.post("/voice/handoffs", status_code=201)
+async def post_voice_handoff(
+    payload: VoiceHandoffRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    """Bruno told a role about something another role owns: it gets the talk. Never launches anything."""
+    service = _voice_mode_service(container)
+    if payload.role not in VOICE_DELEGATION_ROLES:
+        raise HTTPException(status_code=422, detail="Rol desconocido.")
+    try:
+        return await run_in_threadpool(
+            lambda: service.hand_over(role_id=payload.role, project=payload.project, app=payload.app, text=payload.text)
         )
     except (PermissionError, ValueError) as exc:
         raise _execution_errors(exc) from exc
