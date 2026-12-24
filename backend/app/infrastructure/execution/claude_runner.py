@@ -16,6 +16,7 @@ from backend.app.domain.entities.job import JobStatus
 from backend.app.infrastructure.execution.claude_options import translate_options
 from backend.app.infrastructure.execution.activity import activity_item, entry
 from backend.app.infrastructure.execution import claude_interactions
+from backend.app.infrastructure.execution.detached import ORPHAN_ERROR, DetachedProcess, write_line
 from backend.app.application.services import project_permissions
 
 
@@ -43,84 +44,19 @@ def run_claude(
         provider._set_state(job_id, provider_session_id=native_id, **kwargs)
 
     try:
-        option_args, option_context = translate_options(codex_options, workdir=workdir)
-        command = shlex.split(provider._claude_command)
-        if not command:
-            raise ValueError("CLAUDE_COMMAND is empty.")
-        command += [
-            "--print",
-            "--verbose",
-            "--output-format",
-            "stream-json",
-            "--input-format",
-            "stream-json",
-            "--model",
-            model.removeprefix("claude:"),
-            "--effort",
-            provider._claude_effort,
-            "--include-partial-messages",
-            # Echo every user message when Claude consumes it, so steering
-            # instructions sent mid-turn can be tracked until answered.
-            "--replay-user-messages",
-            # Permission prompts, questions and plan approvals reach the
-            # front through the stdio control protocol instead of being
-            # silently denied.
-            "--permission-prompt-tool",
-            "stdio",
-        ]
-        if "--permission-mode" not in option_args:
-            # The project's choice (saved from the front) wins over the server default.
-            command += [
-                "--permission-mode",
-                project_permissions.effective_mode(workdir, provider._claude_permission_mode),
-            ]
-        if provider._claude_chrome and "--tools" not in option_args:
-            # Restricted (read-only / no-tools) runs must not gain browser tools.
-            command.append("--chrome")
-        command += option_args
-        if option_context and not message.lstrip().startswith("/"):
-            # Slash commands (/compact, /cost…) only run when they are the
-            # very first thing in the message, so they never get a prefix.
-            message = option_context + "\n\n" + message
-        command += [
-            "--append-system-prompt",
-            "Follow the project's AGENTS.md instructions: read applicable AGENTS.md "
-            "files in the workspace and its ancestors before working, and nested ones "
-            "before editing their directories. Never print secrets.",
-        ]
-        if native_id:
-            command += ["--resume", native_id.removeprefix("claude:")]
-        # Instructions go to the system prompt so the user's message reaches
-        # Claude untouched (slash commands such as /compact keep working).
-        content = [{"type": "text", "text": message}]
-        for path in image_paths or []:
-            media_type = mimetypes.guess_type(path)[0]
-            if media_type not in {"image/png", "image/jpeg", "image/gif", "image/webp"}:
-                raise ValueError(f"Unsupported Claude image type: {media_type}")
-            content.append(
-                {
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": media_type,
-                        "data": base64.b64encode(Path(path).read_bytes()).decode(
-                            "ascii"
-                        ),
-                    },
-                }
+        process = provider.adopted_process(job_id)
+        adopted = process is not None
+        payload = None
+        if not adopted or "request" not in process.inputs:
+            command, payload = _build_request(
+                provider,
+                message,
+                image_paths=image_paths,
+                native_id=native_id,
+                model=model,
+                codex_options=codex_options,
+                workdir=workdir,
             )
-        payload = (
-            json.dumps(
-                {
-                    "type": "user",
-                    "message": {
-                        "role": "user",
-                        "content": content,
-                    },
-                }
-            )
-            + "\n"
-        )
         update(
             status=JobStatus.RUNNING,
             phase="Starting Claude Code",
@@ -129,30 +65,35 @@ def run_claude(
         with provider._lock:
             if provider._is_cancelled(job_id):
                 return
-            process = subprocess.Popen(
-                command,
-                cwd=workdir,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                start_new_session=True,
-            )
-            provider._processes[job_id] = process
+            if adopted:
+                provider._processes[job_id] = process
+        if not adopted:
+            process = provider.spawn(job_id, command, cwd=workdir)
+            if process is None:
+                return
 
-        live = {"text": "", "prefix": "", "last_push": 0.0}
+        live = {"text": "", "prefix": "", "last_push": 0.0, "held": False}
         compaction: dict = {}
+        requests: dict[str, dict] = {}
         stdin_lock = threading.Lock()
         # uuid -> text of steering messages Claude has not consumed yet.
         pending_steers: dict[str, str] = {}
+        detached = isinstance(process, DetachedProcess)
+        if adopted:
+            # What a previous Bridge sent counts from the start: an answer it is
+            # still owed must not be cut by closing the input too early.
+            pending_steers.update(
+                (steer_id, item["meta"]["text"])
+                for steer_id, item in process.inputs.items()
+                if (item.get("meta") or {}).get("kind") == "steer"
+            )
 
-        def send(obj):
+        def send(obj, *, id=None, meta=None):
             with stdin_lock:
                 if process.stdin is None or process.stdin.closed:
                     raise OSError("Claude input is closed.")
-                process.stdin.write(json.dumps(obj) + "\n")
-                process.stdin.flush()
+                if not write_line(process, json.dumps(obj) + "\n", id=id, meta=meta, ack=detached):
+                    raise OSError("Claude input is closed.")
 
         def close_stdin_locked():
             input_state["closing"] = True
@@ -166,7 +107,7 @@ def run_claude(
             with stdin_lock:
                 close_stdin_locked()
 
-        def steer(text):
+        def steer(text, steer_id=None, display_text=None, message_id=None):
             """Queue a user message on Claude's live input (real steering).
 
             Claude takes it at the next pause between tools; if the turn already
@@ -180,8 +121,13 @@ def run_claude(
                     or process.poll() is not None
                 ):
                     return False
-                steer_id = str(uuid4())
-                process.stdin.write(
+                steer_id = steer_id or str(uuid4())
+                # A message already delivered by a previous Bridge is not owed twice.
+                known = detached and steer_id in process.inputs
+                if not known:
+                    pending_steers[steer_id] = text
+                accepted = write_line(
+                    process,
                     json.dumps(
                         {
                             "type": "user",
@@ -192,11 +138,14 @@ def run_claude(
                             },
                         }
                     )
-                    + "\n"
+                    + "\n",
+                    id=steer_id,
+                    meta={"kind": "steer", "text": text, "display": display_text or text, "message_id": message_id},
+                    ack=True,
                 )
-                process.stdin.flush()
-                pending_steers[steer_id] = text
-                return True
+                if not accepted:
+                    pending_steers.pop(steer_id, None)
+                return accepted
 
         def mark_consumed(event):
             blocks = (event.get("message") or {}).get("content")
@@ -249,6 +198,8 @@ def run_claude(
             if parent := event.get("parent_tool_use_id") or request.get("parent_tool_use_id"):
                 activity["parent_id"] = str(parent)
 
+            requests[request_id] = activity
+
             def respond(decision):
                 payload, label, status = claude_interactions.build_response(
                     request, decision
@@ -261,7 +212,9 @@ def run_claude(
                             "request_id": request_id,
                             "response": payload,
                         },
-                    }
+                    },
+                    id=f"control-{request_id}",
+                    meta={"kind": "control", "request_id": request_id, "label": label, "status": status},
                 )
                 provider._record_activity(
                     job_id, {**activity, "status": status, "resolution": label}
@@ -280,9 +233,39 @@ def run_claude(
                 latest_activity=activity["title"],
             )
 
+        def on_input(item, delivered):
+            """Something a previous Bridge sent, at its exact place in the conversation."""
+            meta = item.get("meta") or {}
+            if item.get("op") == "stop" and item.get("why") == "cancel":
+                provider.mark_cancelled(job_id)
+            elif meta.get("kind") == "steer":
+                if not delivered:
+                    with stdin_lock:
+                        pending_steers.pop(item["id"], None)
+                    return
+                provider.record_steer(job_id, item["id"], meta)
+            elif meta.get("kind") == "control":
+                provider.drop_interaction(job_id, meta["request_id"])
+                activity = requests.get(meta["request_id"])
+                if activity is not None:
+                    provider._record_activity(
+                        job_id, {**activity, "status": meta["status"], "resolution": meta["label"]}
+                    )
+                    update(status=JobStatus.RUNNING, phase="Claude working", latest_activity=meta["label"])
+
+        def on_live():
+            if live["held"]:
+                push_live(force=True)  # Re-reading goes faster than the live pace.
+            provider.replay_done(job_id)
+
+        if detached:
+            process.on_input = on_input
+            process.on_live = on_live
+
         def push_live(force=False):
             now = time.monotonic()
-            if not force and now - live["last_push"] < 0.08:
+            live["held"] = not force and now - live["last_push"] < 0.08
+            if live["held"]:
                 return
             live["last_push"] = now
             update(
@@ -311,7 +294,7 @@ def run_claude(
                     if kind == "control_cancel_request":
                         request_id = str(event.get("request_id") or "")
                         if provider.drop_interaction(job_id, request_id):
-                            snapshot = provider.get_snapshot(job_id)
+                            snapshot = provider.live_snapshot(job_id)
                             previous = next(
                                 (
                                     item
@@ -361,6 +344,7 @@ def run_claude(
                         ):
                             if not isinstance(block, dict):
                                 continue
+                            live["held"] = False
                             if block.get("type") == "text":
                                 provider._record_activity(
                                     job_id,
@@ -414,7 +398,7 @@ def run_claude(
                             if not isinstance(block, dict) or block.get("type") != "tool_result":
                                 continue
                             tool_id = block.get("tool_use_id")
-                            snapshot = provider.get_snapshot(job_id)
+                            snapshot = provider.live_snapshot(job_id)
                             previous = next(
                                 (
                                     item
@@ -476,22 +460,27 @@ def run_claude(
         for reader in readers:
             reader.start()
         try:
-            with stdin_lock:
-                process.stdin.write(payload)
-                process.stdin.flush()
+            if payload is not None:
+                with stdin_lock:
+                    write_line(process, payload, id="request")
         except OSError:
             pass  # Early startup/auth failures are reported through stdout/stderr.
         # Steering opens only after the request itself is on Claude's input.
         with provider._lock:
             provider._claude_steerers[job_id] = steer
         timeout = provider._timeout_seconds
-        return_code = process.wait(timeout=timeout if timeout and timeout > 0 else None)
+        # A detached agent carries its own deadline, which a restart does not extend.
+        return_code = process.wait(timeout=timeout if timeout and timeout > 0 and not detached else None)
         for reader in readers:
             reader.join(timeout=2)
         if provider._is_cancelled(job_id):
             return
+        if detached and process.timed_out:
+            raise subprocess.TimeoutExpired("claude", timeout or 0)
         if reader_errors:
             raise RuntimeError("Invalid Claude stream: " + reader_errors[0])
+        if result is None and detached and process.why == "huerfano":
+            raise RuntimeError(ORPHAN_ERROR)
         if result is None:
             raise RuntimeError(
                 "Claude did not return a final result. " + "\n".join(errors)
@@ -504,6 +493,9 @@ def run_claude(
         ) or (result.get("result") or "")
         if len(results) > 1:
             result = _merge_results(results)
+        if detached and process.why == "terminado":
+            # The turn had finished; only the Bridge that closes the input was missing.
+            return_code = 0
         if return_code or result.get("is_error"):
             raise RuntimeError(
                 response
@@ -588,6 +580,91 @@ def run_claude(
             provider._processes.pop(job_id, None)
         provider.clear_interactions(job_id)
         provider._cleanup_paths(cleanup_paths)
+
+
+def _build_request(
+    provider, message, *, image_paths, native_id, model, codex_options, workdir
+) -> tuple[list[str], str]:
+    """The Claude command line and the first line of its input."""
+    option_args, option_context = translate_options(codex_options, workdir=workdir)
+    command = shlex.split(provider._claude_command)
+    if not command:
+        raise ValueError("CLAUDE_COMMAND is empty.")
+    command += [
+        "--print",
+        "--verbose",
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--model",
+        model.removeprefix("claude:"),
+        "--effort",
+        provider._claude_effort,
+        "--include-partial-messages",
+        # Echo every user message when Claude consumes it, so steering
+        # instructions sent mid-turn can be tracked until answered.
+        "--replay-user-messages",
+        # Permission prompts, questions and plan approvals reach the
+        # front through the stdio control protocol instead of being
+        # silently denied.
+        "--permission-prompt-tool",
+        "stdio",
+    ]
+    if "--permission-mode" not in option_args:
+        # The project's choice (saved from the front) wins over the server default.
+        command += [
+            "--permission-mode",
+            project_permissions.effective_mode(workdir, provider._claude_permission_mode),
+        ]
+    if provider._claude_chrome and "--tools" not in option_args:
+        # Restricted (read-only / no-tools) runs must not gain browser tools.
+        command.append("--chrome")
+    command += option_args
+    if option_context and not message.lstrip().startswith("/"):
+        # Slash commands (/compact, /cost…) only run when they are the
+        # very first thing in the message, so they never get a prefix.
+        message = option_context + "\n\n" + message
+    command += [
+        "--append-system-prompt",
+        "Follow the project's AGENTS.md instructions: read applicable AGENTS.md "
+        "files in the workspace and its ancestors before working, and nested ones "
+        "before editing their directories. Never print secrets.",
+    ]
+    if native_id:
+        command += ["--resume", native_id.removeprefix("claude:")]
+    # Instructions go to the system prompt so the user's message reaches
+    # Claude untouched (slash commands such as /compact keep working).
+    content = [{"type": "text", "text": message}]
+    for path in image_paths or []:
+        media_type = mimetypes.guess_type(path)[0]
+        if media_type not in {"image/png", "image/jpeg", "image/gif", "image/webp"}:
+            raise ValueError(f"Unsupported Claude image type: {media_type}")
+        content.append(
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type,
+                    "data": base64.b64encode(Path(path).read_bytes()).decode(
+                        "ascii"
+                    ),
+                },
+            }
+        )
+    payload = (
+        json.dumps(
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": content,
+                },
+            }
+        )
+        + "\n"
+    )
+    return command, payload
 
 
 def _merge_results(results: list[dict]) -> dict:
