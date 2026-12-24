@@ -36,6 +36,8 @@ extra, reinicio pendiente).
 - **«Tiene»:** archivo y cita textual; el Bridge abre el archivo y busca la cita. Un documento o una dependencia instalada no alcanzan.
 - **«Falta»:** qué palabras se buscaron; el Bridge las vuelve a buscar. Si aparecen, no se da vuelta: queda «no se pudo comprobar».
 - **Fuentes:** se abre cada enlace. El que no existe no cuenta; el que bloquea a los programas cuenta sólo si otro se pudo leer.
+  Un corte pasajero (5xx, 429, red) no es una página que no existe: se reintenta dos veces y, si sigue, vale lo leído en el ensayo de esa misma búsqueda. Si
+  eso es lo único que le falta a una idea, queda en `espera_pagina`: se vuelve a mirar cada hora, con los mismos controles, y al día se descarta. Un 404 nunca cuenta.
 - **Exploración:** ver abajo. Si no cumple, se rechaza la entrega entera.
 - Lo que intenta dar órdenes no entra.
 
@@ -105,7 +107,7 @@ En `~/.config/codex-bridge/novedades.json`, sin reiniciar:
 
 ```
 GET  /voice/busqueda                          para ver, armando, diferencias, matriz, proyectos sin leer   (?todo=1: evidencia, ideas, búsquedas hechas)
-POST /voice/busqueda/entrega                  la búsqueda entera; con "ensayo": true comprueba y no guarda   ┐ sólo desde
+POST /voice/busqueda/entrega                  la búsqueda entera; con "ensayo": true comprueba y no entrega  ┐ sólo desde
 POST /voice/busqueda/ideas/{id}               {"estado": "lista|descartada", "que_es", "para_quien", "como_verlo", "resultado"} ┘ esta máquina
 POST /voice/busqueda/ideas/{id}/respuesta     {"role", "sirve", "motivo"}   409 si Bruno no lo dijo
 ```
