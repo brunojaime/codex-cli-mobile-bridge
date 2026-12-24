@@ -118,4 +118,27 @@ void main() {
     await _close(tester, controller);
   });
 
+  testWidgets('si el envío falla con otro chat abierto, el texto espera en su chat',
+      (tester) async {
+    final gate = Completer<http.Response>();
+    final bridge = _Bridge()..onMessage = (_) => gate.future;
+    final controller = ChatController(
+        apiClient: ApiClient(
+            baseUrl: 'http://bridge.test', client: MockClient(bridge.answer)));
+    await _open(tester, controller);
+    await _write(tester, 'un mensaje largo');
+    unawaited(controller.selectSession('b'));
+    await _settle(tester);
+    gate.complete(http.Response('caido', 502));
+    await _settle(tester);
+    String box() => tester
+        .widget<TextField>(find.byType(TextField).last)
+        .controller!
+        .text;
+    expect(box(), isEmpty);
+    unawaited(controller.selectSession('a'));
+    await _settle(tester);
+    expect(box(), 'un mensaje largo');
+    await _close(tester, controller);
+  });
 }

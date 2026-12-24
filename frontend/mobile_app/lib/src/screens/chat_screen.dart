@@ -2186,6 +2186,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Future<bool> _handleSend() async {
     final submittedText = _textController.text;
     final sessionIdBeforeSend = _chatController.selectedSessionId;
+    final draftKey = _draftKeyForSelectedSession();
     if (submittedText.trim().isEmpty) return _sendComposerText(submittedText);
     _textController.clear();
     final didSend = await _sendComposerText(submittedText);
@@ -2195,6 +2196,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _textController.text = submittedText;
       _textController.selection =
           TextSelection.collapsed(offset: submittedText.length);
+    }
+    if (!didSend && mounted && !sameChat) {
+      // Another chat is open: the text waits as the draft of its own chat.
+      final draft = _sessionDrafts[draftKey] ?? const ComposerDraft();
+      if (draft.text.trim().isEmpty) {
+        setState(() => _sessionDrafts[draftKey] = ComposerDraft(
+            text: submittedText,
+            attachments: draft.attachments,
+            codexRunOptions: draft.codexRunOptions));
+      }
     }
     return didSend;
   }
