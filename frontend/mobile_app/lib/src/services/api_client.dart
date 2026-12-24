@@ -2243,8 +2243,10 @@ class ApiClient {
     final request = http.MultipartRequest('POST', Uri.parse('$baseUrl/message-outbox/$id'));
     request.fields['payload_json'] = jsonEncode(payload);
     if (audio != null) request.files.add(await _multipartFileFromXFile('audio', audio));
-    final response = await http.Response.fromStream(await _client.send(request))
-        .timeout(const Duration(minutes: 2));
+    // The limit covers the upload too: a hung server must not hold the lane.
+    // Repeating is safe, the queue asks for the receipt first.
+    final response = await _client.send(request).then(http.Response.fromStream)
+        .timeout(Duration(minutes: audio == null ? 2 : 10));
     return _outboxResponse(response);
   }
 
