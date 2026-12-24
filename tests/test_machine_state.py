@@ -1,6 +1,7 @@
 """Medición, avisos y lista de lo que ocupa una computadora (docs/estado-equipos.md)."""
 from __future__ import annotations
 
+import os
 import json
 import shutil
 import sys
@@ -298,3 +299,12 @@ def test_measuring_is_cached_between_requests():
     machine = Machine(None, probe=lambda: calls.append(1) or sample(time.time()))
     machine.status(), machine.status()
     assert len(calls) == 1
+
+
+def test_la_memoria_es_la_propia_y_no_la_residente():
+    """La suma de residentes daba 17 GB de simulador en una Mac de 16."""
+    from backend.app.machine import occupants
+
+    mine = occupants._own_kb(os.getpid(), 1)
+    assert mine == 1 if not occupants.MAC else 5_000 < mine < 4_000_000
+    assert occupants._own_kb(2 ** 30, 123) == 123  # Ya no está, o no se puede leer: vale la residente.

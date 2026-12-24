@@ -341,12 +341,13 @@ class _Metric extends StatelessWidget {
             Icon(critical ? Icons.warning_amber_rounded : icon,
                 size: 18, color: critical ? _amber : _muted),
             const SizedBox(width: 8),
-            Flexible(
+            Expanded(
+                flex: 3,
                 child: Text(label,
                     style: const TextStyle(color: _muted, fontSize: 14.5))),
-            const SizedBox(width: 12),
+            const SizedBox(width: 8),
             Expanded(
-              flex: 2,
+              flex: 7,
               child: Text.rich(
                 TextSpan(children: <InlineSpan>[
                   TextSpan(
@@ -426,7 +427,7 @@ class _OccupantRow extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 12),
-          Flexible(child: Column(crossAxisAlignment: CrossAxisAlignment.end, children: <Widget>[
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.end, children: <Widget>[
             if (item.ramGb != null)
               Text('${formatGb(item.ramGb!)} GB',
                   semanticsLabel: '${formatGb(item.ramGb!)} GB de memoria',

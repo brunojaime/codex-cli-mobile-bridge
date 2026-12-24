@@ -4,6 +4,7 @@ Los argumentos de un proceso pueden traer claves: se leen acá adentro para reco
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import platform
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 MAC = platform.system() == "Darwin"
+_LIBC = ctypes.CDLL(None)
 TURNS = Path.home() / ".local/state/equipos-prueba/turnos.json"
 SHOWN = 6
 MIN_RAM, MIN_CPU = 2.0, 3.0  # Porcentaje de la computadora: menos que esto no se nombra.
@@ -71,6 +73,21 @@ def _jiffies() -> dict[int, int]:
     return out
 
 
+def _own_kb(pid: int, resident: int) -> int:
+    """Memoria propia del proceso. Sumar la residente cuenta lo compartido una vez por proceso: el simulador de iPhone daba más que toda la Mac."""
+    try:
+        if MAC:  # La misma cifra que muestra el Monitor de Actividad.
+            usage = (ctypes.c_uint64 * 12)()  # rusage_info_v0: uuid (16 bytes) y diez contadores; el octavo es la memoria propia.
+            return usage[9] // 1024 if _LIBC.proc_pid_rusage(pid, 0, ctypes.byref(usage)) == 0 and usage[9] else resident
+        if resident > 20_000:
+            for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+                if line.startswith("Pss:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, AttributeError):
+        pass
+    return resident
+
+
 def processes() -> list[Proc]:
     import time
 
@@ -85,7 +102,7 @@ def processes() -> list[Proc]:
         if len(row) < 4:
             continue
         cpu = float(row[2]) if MAC else max(0, after.get(pid, 0) - before.get(pid, after.get(pid, 0))) * scale
-        out.append(Proc(pid, int(row[0]), int(row[1]), cpu, row[3], (args.get(pid) or [""])[0], "" if MAC else _unit(pid)))
+        out.append(Proc(pid, int(row[0]), _own_kb(pid, int(row[1])), cpu, row[3], (args.get(pid) or [""])[0], "" if MAC else _unit(pid)))
     return out
 
 
