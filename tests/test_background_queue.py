@@ -257,6 +257,25 @@ def test_the_brake_is_part_of_what_must_match(tmp_path):
     assert not _same_command(command(guarded=True), command())
 
 
+def test_the_owner_does_not_end_an_agent_with_background_tasks(monkeypatch, tmp_path):
+    """Con el Bridge caído más de un minuto y medio, un agente que esperaba lo de fondo se cortaba como si hubiera terminado."""
+    from backend.app.infrastructure.execution.detached import Spool
+
+    host = tmp_path / "agent_host.py"
+    source = (ROOT / "backend/app/infrastructure/execution/agent_host.py").read_text()
+    host.write_text(source.replace("IDLE_CLOSE = 30.0", "IDLE_CLOSE = 1.0").replace("IDLE_KILL = 90.0", "IDLE_KILL = 2.0").replace("TICK = 2.0", "TICK = 0.2"))
+    monkeypatch.setattr("backend.app.infrastructure.execution.detached.HOST", host)
+    said = ("import json,sys,time\ndef e(**k): print(json.dumps(k), flush=True)\n"
+            "e(type='system', subtype='background_tasks_changed', tasks=[{'task_id': 'a'}]); e(type='result', result='ya')\n"
+            "time.sleep(5); e(type='system', subtype='background_tasks_changed', tasks=[]); e(type='result', result='fin')\n"
+            "sys.stdin.read()")
+    spool = Spool(tmp_path / "agentes")
+    spool.create("trabajo", {})
+    process = spool.launch("trabajo", [sys.executable, "-c", said], cwd=None)
+    spool.close()  # El Bridge se fue.
+    assert '"fin"' in "".join(process.stdout) and process.wait(20) == 0
+
+
 def test_an_older_claude_that_does_not_report_tasks_closes_as_always(tmp_path):
     from tests.test_enter_steering import start_claude, wait_done
     from backend.app.infrastructure.execution.local_provider import LocalExecutionProvider
