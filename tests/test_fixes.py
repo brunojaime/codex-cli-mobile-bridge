@@ -158,7 +158,7 @@ def test_ordinary_faults_are_not_asked(shop, change):
 
 def test_a_yes_from_bruno_is_the_same_explicit_order_as_always(shop):
     id = shop.report(necesita=["plata"])["id"]
-    launch = lambda project, brief: shop.voice.launch_execution(role_id="ingeniera", project=project, brief=brief)  # noqa: E731
+    launch = lambda project, brief, app: shop.voice.launch_execution(role_id="ingeniera", project=project, brief=brief, app=app)  # noqa: E731
     turn = shop.voice.submit_text("Ingeniera, ¿qué opinás de eso?")
     shop.bridge.finish(turn.session_id, "Te cuento.")
     with pytest.raises(PermissionError):

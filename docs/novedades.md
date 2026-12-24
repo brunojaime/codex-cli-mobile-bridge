@@ -116,3 +116,7 @@ queda apagado.
 
 **Límite:** Equipo vive en la Mac. Si la Mac se apaga, nadie cuenta novedades hasta que vuelva; ahí se recupera lo que pasó. Que se
 apagó lo avisa el Vigía desde la Lenovo.
+
+## A qué rol le toca
+
+Cada fuente propone un rol y la bandeja lo corrige según la app o el cliente (`app` en la entrega; si no viene, el título). Ver [duenos.md](duenos.md).

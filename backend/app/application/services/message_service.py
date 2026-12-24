@@ -908,6 +908,13 @@ class MessageService:
         self._repository.save_session(session)
         return session
 
+    def set_session_origin_role(self, session_id: str, origin_role: str) -> None:
+        """De qué rol es ese chat de ejecución. No cuenta como actividad: no lo mueve en la lista."""
+        session = self.get_session(session_id)
+        if session is not None and session.origin_role != origin_role:
+            session.origin_role = origin_role
+            self._repository.save_session(session)
+
     def generate_session_title(
         self,
         *,

@@ -228,7 +228,7 @@ class Detector:
         if state["told"]:
             name = getattr(self._connectors[id], "name", id)
             rows.append(self._row(id, Item(f"volvio:{state['failing_since']}", f"Volvió {name}", "ingeniera", level=LOG, topic=f"fuente:{id}")))
-        opened = [{"key": uid(id, o.key, ""), "title": o.title, "role": o.role, "kind": o.kind, "due": o.due} for o in poll.open]
+        opened = [{"key": uid(id, o.key, ""), "title": o.title, "role": o.role, "kind": o.kind, "due": o.due, "app": o.app} for o in poll.open]
         # Con una lectura a medias no se sabe qué dejó de faltar: se conserva lo anterior.
         # El aviso de un acceso por vencer no cuenta como lectura completa.
         self._send(id, rows, None if poll.partial and not [o for o in poll.open if o.key != "acceso"] else opened)
@@ -299,7 +299,7 @@ class Detector:
         return {"uid": uid(id, i.key, i.state), "members": members, "source": id, "role": i.role, "level": i.level, "topic": i.topic or id,
                 "title": i.title, "detail": i.detail, "at": i.at, "fact": i.fact if i.fact in FACTS else None, "verified": bool(i.verified),
                 "proposal": i.proposal, "suspicious": i.suspicious, "about": uid(id, i.about, "") if i.about else None,
-                "person": i.person, "origin": i.origin, "people": i.people, "commitments": [] if i.suspicious else i.commitments,
+                "app": i.app, "person": i.person, "origin": i.origin, "people": i.people, "commitments": [] if i.suspicious else i.commitments,
                 "fulfilled": [] if i.suspicious else i.fulfilled}
 
     def _send(self, id: str, rows: list[dict], opened: list[dict] | None) -> None:

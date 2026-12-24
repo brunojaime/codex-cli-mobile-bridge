@@ -35,7 +35,7 @@ las reglas en el servidor; el 409 de abajo no cambia. Ver [correcciones.md](corr
 - El chat de ejecución lleva un título corto y real de lo pedido (primero el
   pedido limpio de muletillas como «Pedido de Bruno (por voz):»; enseguida el
   modelo de resúmenes lo reemplaza por 3–6 palabras, salvo que Bruno ya lo
-  haya renombrado). El rol que lo lanzó queda en `origin_role` de la sesión
+  haya renombrado). El rol dueño del tema ([duenos.md](duenos.md)) queda en `origin_role` de la sesión
   y la lista de chats lo muestra chiquito en la línea «Inicio» («vía
   Ingeniera»); los chats abiertos a mano no muestran nada. El push y los
   botones Escuchar/Leer reconocen la ejecución por ese metadato. Los chats
@@ -85,7 +85,8 @@ por defecto `semi`), elegible en la pantalla Equipo.
 
 ### Pendientes por rol (20/12/2026, app 1.0.0+207)
 
-- Cada resultado guarda el rol que lanzó la ejecución (`role_id`). La lista y
+- Cada resultado guarda el rol dueño del tema (`role_id`), que desde el 24/12/2026
+  lo decide el proyecto y no quién lo lanzó: ver [duenos.md](duenos.md). La lista y
   los avisos se separan por rol: `GET /voice/results?role=ingeniera` devuelve
   sólo los de ese rol (sin `role`, todos, como antes; rol desconocido → 422).
   La respuesta trae siempre `pending_by_role` con el contador de cada rol.

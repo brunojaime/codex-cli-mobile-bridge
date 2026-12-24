@@ -53,6 +53,8 @@ class Item:
     # Lo que encontró el modelo, ya validado contra el texto: compromisos nuevos y los que se cumplieron.
     commitments: list[dict] = field(default_factory=list)
     fulfilled: list[dict] = field(default_factory=list)
+    # De qué app o cliente es, si la fuente lo dice: con eso la bandeja decide de quién es.
+    app: str = ""
     # Había que leerlo con el modelo y no se pudo (sin cupo o falló): quien lo entrega decide si espera.
     unread: bool = False
 
@@ -66,6 +68,7 @@ class Open:
     role: str
     kind: str = MISSING
     due: str | None = None
+    app: str = ""
 
 
 @dataclass(slots=True)

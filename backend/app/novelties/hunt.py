@@ -24,6 +24,7 @@ from typing import Callable
 from backend.app.novelties.dates import ART
 from backend.app.novelties.detector import private_db
 from backend.app.novelties.memory import BadMemory, Memory, words
+from backend.app.domain.topic_owner import ENGINEER, MANAGER, Owners
 from backend.app.novelties.model import NORMAL, clean, is_suspicious, iso, plain, uid
 from backend.app.novelties.radar import FREE, IN_QUEUE, SEED, fetch
 from backend.app.novelties.ux import reviewed, study
@@ -270,6 +271,7 @@ class Hunt:
         self._config, self._now, self._governor, self._memory, self._notify = config, now, governor, memory, notify
         self._radar_titles, self._signals, self.projects, self._get = radar_titles, signals, projects or Projects(), get
         self._radar_queries, self._add_source, self._home = radar_queries, add_source, home
+        self.owners = Owners()  # De quién es cada tema (docs/duenos.md).
         self.factory = None  # La fábrica de enlatados, si está conectada.
         self._db, self._lock, self._ticking = private_db(path, SCHEMA), threading.RLock(), threading.Lock()
         if "ground" not in {c["name"] for c in self._db.execute("PRAGMA table_info(searches)")}:
@@ -681,7 +683,7 @@ class Hunt:
                 proof += card["senales"][:2]
                 try:
                     saved = self._memory.propose(title=card["titulo"], kind="robustez" if "robustez" in plain(card["tipo"]) else "capacidad", why=card["por_que"], evidence=proof,
-                                                 effort="grande" if canned else card["esfuerzo"], step=card["primer_paso"], role="ingeniera", state="en_cola")
+                                                 effort="grande" if canned else card["esfuerzo"], step=card["primer_paso"], role=self._whose(card), state="en_cola")
                 except BadMemory as exc:
                     saved, row["reason"] = None, str(exc)
                 if saved is None:
@@ -695,6 +697,17 @@ class Hunt:
                     self._meta("enlatados", str(int(self._meta("enlatados") or 0) + 1))
                 entered += 1
         return entered
+
+    def app_of(self, item: dict) -> str:
+        """Para el regulador: lo que se arma en el SDK es de la plataforma, diga lo que diga el título."""
+        rows = self._rows("SELECT body FROM ideas WHERE id=?", item["id"])
+        return "plataforma" if rows and json.loads(rows[0]["body"]).get("donde") == SDK else ""
+
+    def _whose(self, card: dict) -> str:
+        """La búsqueda es de la Ingeniera, y también lo que arma para la plataforma. Un enlatado, o algo de un cliente, es del Encargado."""
+        if card.get("donde") == CANNED:
+            return MANAGER
+        return ENGINEER if card.get("donde") == SDK else self.owners.owner(ENGINEER, text=card.get("titulo"))
 
     def _canned_wait(self) -> str:
         """Por qué un enlatado no puede empezar ahora: uno por vez, y sólo los que Bruno habilitó."""
@@ -758,7 +771,7 @@ class Hunt:
         rows = []
         for idea in ready:
             r = json.loads(idea["result"])
-            rows.append({"uid": uid("busqueda", "lista", idea["id"]), "role": "ingeniera", "level": NORMAL, "topic": "busqueda:listo", "title": f"Listo para ver: {idea['title']}",
+            rows.append({"uid": uid("busqueda", "lista", idea["id"]), "role": self._whose(json.loads(idea["body"])), "level": NORMAL, "topic": "busqueda:listo", "title": f"Listo para ver: {idea['title']}",
                          "detail": f"{r['que_es']} Para {r['para_quien']}. Se abre en {r['como_verlo']} · Idea {idea['id']}: pasale el enlace y preguntale si sirve o no sirve."})
         self._notify({"source": "busqueda", "open": None, "items": rows})
         for idea in ready:

@@ -165,7 +165,7 @@ def test_failed_and_cancelled_turns_say_so(setup) -> None:
 
 
 def _result(bridge, delegation, role: str) -> str:
-    launched = delegation.launch("patsa", "Arreglá el ingreso de la app", role=role)
+    launched = delegation.launch("nienfos-platform", "Arreglá el ingreso de la app", role=role)
     bridge.submitted.clear()
     for message in bridge.messages[launched.session_id]:
         message.updated_at = "2026-12-22T10:00:00"

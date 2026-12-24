@@ -121,6 +121,7 @@ class Governor:
         self.holds: Callable[[str], bool] = lambda _source: False  # Lo que está en la cola pero apagado.
         self.waits: Callable[[dict], str] = lambda _item: ""        # Por qué un trabajo todavía no puede salir (otro está sobre la misma app).
         self.seeks: Callable[[], bool] = lambda: False             # Si con la cola vacía sale solo a buscar.
+        self.apps: dict[str, Callable[[dict], str]] = {}  # De qué app es un trabajo según de dónde vino: con eso se sabe a qué rol le toca.
         self.runners: dict[str, object] = {}  # Lo que no es un chat de este Bridge (la fábrica): se lanza, frena y mide igual.
         self._rows: dict[str, tuple[datetime, list]] = {}
         self._budget = Budget(False, "Recién arranco: todavía no leí el uso.")
@@ -443,7 +444,9 @@ class Governor:
                 self._set(item["id"], state=RUNNING, delegation=runner.launch(item), started=now, launched=now)
                 return
             brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points) + self.guides.get(item["source"], "")
-            launched = self._delegation.launch(item["project"], brief, role="ingeniera", automatic=item["title"], **({"silent": True} if item["source"] in self.silent else {}),
+            # Lo automático lo pide la Ingeniera; si es de un cliente o un enlatado, queda del Encargado (docs/duenos.md).
+            app = self.apps.get(item["source"], lambda _i: "")(item)
+            launched = self._delegation.launch(item["project"], brief, role="ingeniera", app=app, automatic=item["title"], **({"silent": True} if item["source"] in self.silent else {}),
                                               **({"guarded": True} if item["source"] in self.guarded else {}))
             self._set(item["id"], state=RUNNING, delegation=launched.delegation_id, chat=launched.session_id, started=now, launched=now)
         except Exception as exc:  # noqa: BLE001 - un trabajo que no arranca no frena a los demás.

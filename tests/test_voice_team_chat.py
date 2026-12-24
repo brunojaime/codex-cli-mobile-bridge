@@ -206,7 +206,7 @@ def test_naming_another_role_never_joins_this_ones_task(team) -> None:
 def _offer(voice, bridge, delegation):
     """A finished execution of the engineer, offered to Bruno."""
     talk = voice.submit_text("dale, mandalo a ejecutar a patsa", forced_role_id="ingeniera")
-    out = voice.launch_execution(role_id="ingeniera", project="patsa", brief=BRIEF)
+    out = voice.launch_execution(role_id="ingeniera", project="nienfos-platform", brief=BRIEF)
     bridge.finish(talk.session_id, "Lo lancé.")
     bridge.finish(out["session_id"], "Hecho.\nEJECUCIÓN: TERMINADA")
     delegation.refresh()

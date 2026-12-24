@@ -246,7 +246,7 @@ def test_model_title_replaces_the_clean_one_unless_renamed(tmp_path: Path) -> No
     delegation._refine_title_later = lambda *args: None  # sin hilos en la prueba
     out = delegation.launch("patsa", "Pedido de Bruno: cambiar el login a azul", role="ingeniera")
     session = bridge.sessions[out.session_id]
-    assert session.title == "Cambiar el login a azul" and session.origin_role == "ingeniera"
+    assert session.title == "Cambiar el login a azul" and session.origin_role == "encargado"  # PATSA es un cliente
     assert delegation._refine_title(session.id, session.title, "x") == "Login en azul de PATSA"
     assert session.title == "Login en azul de PATSA"
     # Si Bruno lo renombró, no se pisa.
@@ -715,6 +715,13 @@ def test_execution_api_against_the_app(tmp_path: Path) -> None:
         json={"role": "encargado", "project": "demo-encargo", "brief": "Agregar una línea al README"},
     )
     assert refused.status_code == 409
+    # Pasarle a otro rol lo que ya es suyo no tiene sentido, y nunca lanza nada.
+    handoff = {"role": "encargado", "project": "demo-encargo", "text": "Agregar una línea al README"}
+    assert client.post("/voice/handoffs", json=handoff).status_code == 422
+    passed = client.post("/voice/handoffs", json=handoff | {"project": None, "app": "Bridge"})
+    assert passed.status_code == 201 and passed.json()["role"] == "ingeniera"
+    assert client.get("/voice/board").json() == {"items": []}
+    assert client.post(f"/voice/results/{passed.json()['id']}/seen").status_code < 300
 
     order = client.post("/voice/turn/text", json={"text": "listo, mandalo a ejecutar"}).json()
     wait_job(order["job_id"])
@@ -851,7 +858,7 @@ def test_pending_results_are_kept_per_role(tmp_path: Path) -> None:
     clock[0] += timedelta(minutes=1)
     sdk = _launch(voice, bridge, "nienfos-platform", "Separar los pendientes por rol", role="Ingeniera")
     clock[0] += timedelta(minutes=1)
-    sureste = _launch(voice, bridge, "sureste", "Subir la portada de Sureste", role="Ingeniera")
+    sureste = _launch(voice, bridge, "nienfos-platform", "Ordenar los avisos del Bridge", role="Ingeniera")
     for child in (patsa, sdk, sureste):
         bridge.finish(child, "Listo.\nEJECUCIÓN: TERMINADA")
     delegation.refresh()

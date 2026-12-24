@@ -89,3 +89,7 @@ POST /voice/fallas/{id}/respuesta     {"role", "hacer": true|false}   409 si Bru
 ```
 
 Datos en `.data/correcciones.sqlite3`. Código: `backend/app/novelties/fixes.py`, `backend/app/infrastructure/execution/execution_guard.py`.
+
+## De quién es cada falla
+
+De la app que falla, no de quién la encontró: la pregunta, el aviso y la línea del tablero van a ese rol. `GET /voice/fallas?rol=encargado` trae sólo las suyas. Ver [duenos.md](duenos.md).
