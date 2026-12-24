@@ -64,6 +64,11 @@ class Settings(BaseSettings):
     projects_root: str = str(Path.cwd().parent)
     chat_store_backend: Literal["sqlite", "memory"] = "sqlite"
     chat_store_path: str = str(Path.cwd() / ".data" / "chat_store.sqlite3")
+    # Los agentes corren aparte y siguen trabajando mientras el Bridge se reinicia (docs/ejecutor.md).
+    # Apagado, los nuevos vuelven a ser hijos del Bridge; los que ya corren aparte se retoman igual.
+    agent_executor: bool = False
+    agent_executor_dir: str | None = None
+    agent_executor_orphan_minutes: float = Field(default=60, gt=0)
     feedback_queue_path: str = str(Path.cwd() / ".data" / "feedback_queue.json")
     feedback_image_dir: str = str(Path.cwd() / ".data" / "feedback_images")
     feedback_audio_dir: str = str(Path.cwd() / ".data" / "feedback_audio")

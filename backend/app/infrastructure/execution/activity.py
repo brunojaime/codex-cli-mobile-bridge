@@ -3,7 +3,22 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime, timezone
+
+
+class _RecordTime(threading.local):
+    """La hora real de lo que se está releyendo de un diario; ``None`` en vivo."""
+
+    at: float | None = None
+
+
+record_time = _RecordTime()
+
+
+def _now() -> str:
+    at = record_time.at
+    return (datetime.fromtimestamp(at, timezone.utc) if at else datetime.now(timezone.utc)).isoformat()
 
 
 def activity_item(item: dict, *, completed: bool) -> dict[str, str] | None:
@@ -134,7 +149,7 @@ def entry(
         "title": title[:12000],
         "detail": detail[:16000],
         "status": status,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": _now(),
     }
     if parent_id:
         result["parent_id"] = str(parent_id)

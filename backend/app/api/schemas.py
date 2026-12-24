@@ -3537,6 +3537,9 @@ class BackendDrainStatusResponse(BaseModel):
     project_factory_job_ids: list[str] = Field(default_factory=list)
     domain_factory_job_ids: list[str] = Field(default_factory=list)
     unknown_blockers: list[str] = Field(default_factory=list)
+    # Agentes que corren aparte: siguen trabajando durante el reinicio y no lo frenan.
+    detached_job_count: int = 0
+    executor: str = ""
     requested_at: datetime | None = None
 
     @classmethod
@@ -3556,6 +3559,8 @@ class BackendDrainStatusResponse(BaseModel):
             project_factory_job_ids=status.project_factory_job_ids or [],
             domain_factory_job_ids=status.domain_factory_job_ids or [],
             unknown_blockers=status.unknown_blockers or [],
+            detached_job_count=status.detached_job_count,
+            executor=status.executor,
             requested_at=status.requested_at,
         )
 
