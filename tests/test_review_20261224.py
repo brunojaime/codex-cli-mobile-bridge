@@ -264,8 +264,10 @@ def test_the_warning_of_one_role_that_fails_does_not_silence_the_others(tmp_path
 
     inbox = Inbox(tmp_path / "b.sqlite3", notify, now=lambda: clock[0])
     give(inbox, row("a", role="encargado", level="urgente", title="Uno"), row("b", role="tesorero", level="urgente", title="Dos"))
-    for _ in range(3):
+    with pytest.raises(RuntimeError):
         inbox.tick()
+    inbox.tick()
+    inbox.tick()
     assert sorted(n["summary"] for n in sent) == ["Dos", "Uno"]
 
 
