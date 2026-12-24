@@ -133,6 +133,8 @@ class DetachedProcess:
         self._wake = threading.Event()
         self.inputs: dict[str, dict] = {}
         self._load_inputs()
+        if self.inputs:
+            self._ring()                              # Un Bridge pudo morir después de escribir y antes de tocar el timbre.
         self.stdout, self.stderr, self.stdin = _Lines(self, True), _Lines(self, False), _Input(self)
         self.stdin.closed = "close" in self.inputs
         self._tail = threading.Thread(target=self._follow, name=f"agente-{folder.name[:8]}", daemon=True)
@@ -172,6 +174,10 @@ class DetachedProcess:
                     f.truncate(end)
                     raise
             self.inputs[item["id"]] = {k: v for k, v in item.items() if k != "data"}
+        self._ring()
+        self._wake.set()
+
+    def _ring(self) -> None:
         try:
             bell = os.open(self.folder / "timbre", os.O_WRONLY | os.O_NONBLOCK)
             try:
@@ -180,7 +186,6 @@ class DetachedProcess:
                 os.close(bell)
         except OSError:
             pass                                      # Ya terminó, o el timbre está lleno y va a leer igual.
-        self._wake.set()
 
     def send(self, line: str, *, id: str | None = None, meta: dict | None = None, ack: bool = False) -> bool:
         id = id or uuid4().hex
