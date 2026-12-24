@@ -2238,13 +2238,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final runningJobId = sessionIdBeforeSend == null
         ? null
         : originController.runningJobIdForSession(sessionIdBeforeSend);
+    String? submissionId;
     if (runningJobId != null && !_isNativeAgentCommand(submittedText)) {
       if (!mounted) return false;
+      // The queue reuses it: if only the answer was lost, it is not said twice.
+      submissionId = MessageOutbox.newSubmissionId();
       final messenger = ScaffoldMessenger.maybeOf(context);
       if (await originController.steerJob(
         runningJobId,
         submittedText.trim(),
         sessionId: sessionIdBeforeSend,
+        submissionId: submissionId,
       )) {
         if (mounted && _chatController.selectedSessionId == sessionIdBeforeSend) {
           _updateStickToBottom(true);
@@ -2264,6 +2268,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       sessionIdOverride: sessionIdBeforeSend,
       workspacePathOverride: workspacePathBeforeSend,
       codexRunOptions: codexRunOptions.isEmpty ? null : codexRunOptions,
+      submissionId: submissionId,
     );
     final sameChat = sessionIdBeforeSend == null ||
         _chatController.selectedSessionId == sessionIdBeforeSend;

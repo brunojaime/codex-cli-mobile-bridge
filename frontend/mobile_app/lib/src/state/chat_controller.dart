@@ -1085,14 +1085,14 @@ class ChatController extends ChangeNotifier {
 
   Future<bool> enqueueMessage(String text, {
     String? sessionIdOverride, String? workspacePathOverride,
-    CodexRunOptions? codexRunOptions,
+    CodexRunOptions? codexRunOptions, String? submissionId,
   }) async {
     if (_outbox == null || !await _canUseOutbox()) {
       return _sendMessageDirect(text, sessionIdOverride: sessionIdOverride, workspacePathOverride: workspacePathOverride, codexRunOptions: codexRunOptions);
     }
     if (text.trim().isEmpty) return false;
     return _enqueueOutgoing('text', text.trim(), sessionIdOverride,
-        workspacePathOverride, codexRunOptions);
+        workspacePathOverride, codexRunOptions, submissionId: submissionId);
   }
 
   Future<bool> enqueueAudio(XFile file, {String? message,
@@ -1107,7 +1107,7 @@ class ChatController extends ChangeNotifier {
   }
 
   Future<bool> _enqueueOutgoing(String kind, String text, String? sessionId,
-      String? workspace, CodexRunOptions? options, {XFile? audio, String? language}) async {
+      String? workspace, CodexRunOptions? options, {XFile? audio, String? language, String? submissionId}) async {
     final destination = sessionId ?? _selectedSessionId;
     if (destination == null) {
       _errorText = 'Abrí un chat antes de enviar mensajes.';
@@ -1125,7 +1125,7 @@ class ChatController extends ChangeNotifier {
         if (audio != null) 'content_type': audio.mimeType,
         if (language != null) 'language': language,
         if (options != null && !options.isEmpty) 'codex_options': options.toJson(),
-      }, audio: audio);
+      }, audio: audio, id: submissionId);
       _errorText = null;
       notifyListeners();
       return true;
@@ -1452,10 +1452,12 @@ class ChatController extends ChangeNotifier {
 
   /// Injects [message] into the running job (real steering). On success the
   /// persisted user message is loaded into the open transcript.
-  Future<bool> steerJob(String jobId, String message, {String? sessionId}) async {
+  Future<bool> steerJob(String jobId, String message,
+      {String? sessionId, String? submissionId}) async {
     final bool steered;
     try {
-      steered = await _apiClient.steerJob(jobId, message);
+      steered = await _apiClient.steerJob(jobId, message,
+          submissionId: submissionId);
     } catch (_) {
       return false;
     }
