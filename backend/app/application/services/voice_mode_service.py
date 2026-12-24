@@ -38,6 +38,8 @@ from uuid import uuid4
 DEFAULT_ROLE_ID = "encargado"
 CONTINUITY_WINDOW = timedelta(minutes=15)
 IDLE_ROTATION = timedelta(hours=2)
+# Lo que escribe el programa a nombre de Bruno cuando abre algo: no son palabras suyas.
+OPENED = re.compile(r"Ver: |Veamos: |Ver la pregunta que me hiciste en la |Ver el tema de |Ver novedades$|Ver resultado de ")
 # Una continuación sólo une turnos recientes (un corte en una pausa).
 CONTINUATION_MAX_SECONDS = 90
 logger = logging.getLogger(__name__)
@@ -615,7 +617,10 @@ class VoiceModeService:
     def _load_state(self) -> dict:
         try:
             return json.loads(self._state_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
+            return {}
+        except ValueError:
+            keep_damaged(self._state_path)
             return {}
 
     def _save_state(self, state: dict) -> None:
@@ -1846,8 +1851,9 @@ class VoiceModeService:
         for message in reversed(messages):
             role = str(getattr(getattr(message, "role", ""), "value", getattr(message, "role", "")))
             if role == "user":
-                # Un archivo llamado «mandalo.pdf» no es una orden.
-                return voice_chat_history.bruno_words(getattr(message, "content", ""))
+                # Un archivo llamado «mandalo.pdf» no es una orden, y abrir un resultado que se llama «Publica dos veces», tampoco.
+                said = voice_chat_history.bruno_words(getattr(message, "content", ""))
+                return "" if OPENED.match(said) else said
         return ""
 
     def _last_bruno_mark(self, session_id: str) -> str:
@@ -1859,6 +1865,14 @@ class VoiceModeService:
         except Exception:
             return ""
         return next((str(getattr(m, "id", "")) for m in reversed(messages) if str(getattr(getattr(m, "role", ""), "value", getattr(m, "role", ""))) == "user"), "")
+
+    def _order_key(self, session_id: str | None, *what: str | None) -> str | None:
+        """Qué orden es: el mensaje de Bruno y lo pedido. Un agente que repite el pedido (se cortó, no vio la respuesta) no lo lanza dos veces."""
+        mark = self._last_bruno_mark(session_id) if session_id else ""
+        return hashlib.sha256("\n".join([session_id, mark, *(" ".join((w or "").split()) for w in what)]).encode()).hexdigest()[:24] if mark else None
+
+    def is_role_chat(self, session_id: str | None) -> bool:
+        return bool(session_id) and session_id in (self._load_state().get("sessions") or {}).values()
 
     def _role_session_for(self, role_id: str | None) -> tuple[VoiceRole, str | None]:
         role = role_by_id(role_id) or role_by_id(DEFAULT_ROLE_ID)
@@ -1916,6 +1930,7 @@ class VoiceModeService:
             transcript=[line[:900] for line in transcript],
             origin_session_id=session_id,
             app=app,
+            key=self._order_key(session_id, project, app, brief),
         )
         if launched.role != role.id:
             with self._lock:
@@ -1957,7 +1972,7 @@ class VoiceModeService:
         self._check_order(session_id, force=force)
         if not force:
             self._check_yes(f"d:{execution_id}", session_id, role.id)
-        sent = self._delegation.forward(execution_id, text, by_role=role.id)
+        sent = self._delegation.forward(execution_id, text, by_role=role.id, key=self._order_key(session_id, execution_id, text))
         if session_id:
             self._schedule_compaction(role, session_id, execution_id)
         return {

@@ -343,7 +343,7 @@ from backend.app.domain.entities.agent_configuration import (
     TurnBudgetMode,
 )
 from backend.app.domain.entities.job import Job, JobStatus
-from backend.app.container import AppContainer
+from backend.app.container import AppContainer, agents_folder
 from backend.app.infrastructure.codex_tooling import (
     inspect_codex_mcp_server_selection,
     inspect_codex_tooling,
@@ -395,7 +395,7 @@ from backend.app.application.services.voice_stream_service import (
     VoiceStreamService,
 )
 from backend.app.application.services.voice_chat_history import session_title
-from backend.app.api.owner_device import from_owner_phone
+from backend.app.api.owner_device import CALLER, agent_behind, from_owner_phone
 from backend.app.application.services.role_mail import MailDesk, MailRejected, build_mail_desk
 from backend.app.application.services.voice_mode_service import (
     VOICE_ROLES,
@@ -4492,12 +4492,29 @@ async def persistence_integrity(
     )
 
 
+async def not_an_agent(container: AppContainer) -> None:
+    """Lo que sólo puede hacer Bruno: dar un permiso o hablarle a un rol. Un agente que lo intente por la terminal no pasa."""
+    if await run_in_threadpool(agent_behind, CALLER.get(), str(agents_folder(container.settings))):
+        raise HTTPException(status_code=403, detail="Eso lo decide Bruno desde su teléfono: un agente no puede darse permisos ni hablar en su nombre.")
+
+
+async def not_an_agent_to_a_role(container: AppContainer, session_id: str | None) -> None:
+    """Lo que se escribe en el chat de un rol vale como dicho por Bruno."""
+    if session_id and container.settings.voice_mode_enabled and _voice_mode_service(container).is_role_chat(session_id):
+        await not_an_agent(container)
+
+
+async def only_bruno(container: AppContainer = Depends(get_container)) -> None:
+    await not_an_agent(container)
+
+
 @router.post("/message", response_model=MessageAcceptedResponse, status_code=202)
 async def post_message(
     payload: MessageRequest,
     service: MessageService = Depends(get_message_service),
     container: AppContainer = Depends(get_container),
 ) -> MessageAcceptedResponse:
+    await not_an_agent_to_a_role(container, payload.session_id)
     codex_options = await _validate_codex_options(
         payload.codex_options.to_domain()
         if payload.codex_options is not None
@@ -6268,6 +6285,7 @@ async def post_audio_message(
     codex_options_json: str | None = Form(default=None),
     container: AppContainer = Depends(get_container),
 ) -> AudioMessageAcceptedResponse:
+    await not_an_agent_to_a_role(container, session_id)
     temp_path = await _store_uploaded_audio(
         audio,
         max_bytes=container.settings.audio_max_upload_bytes,
@@ -6316,6 +6334,7 @@ async def post_image_message(
     codex_options_json: str | None = Form(default=None),
     container: AppContainer = Depends(get_container),
 ) -> ImageMessageAcceptedResponse:
+    await not_an_agent_to_a_role(container, session_id)
     temp_path = await _store_uploaded_file(
         image,
         max_bytes=container.settings.image_max_upload_bytes,
@@ -6367,6 +6386,7 @@ async def post_document_message(
     codex_options_json: str | None = Form(default=None),
     container: AppContainer = Depends(get_container),
 ) -> DocumentMessageAcceptedResponse:
+    await not_an_agent_to_a_role(container, session_id)
     temp_path = await _store_uploaded_file(
         document,
         max_bytes=container.settings.document_max_upload_bytes,
@@ -6426,6 +6446,7 @@ async def post_attachment_message(
     codex_options_json: str | None = Form(default=None),
     container: AppContainer = Depends(get_container),
 ) -> MessageAcceptedResponse:
+    await not_an_agent_to_a_role(container, session_id)
     stored_files = await _store_uploaded_files(
         attachments,
         max_bytes=container.settings.document_max_upload_bytes,
@@ -6835,6 +6856,7 @@ async def post_session_message(
     service: MessageService = Depends(get_message_service),
     container: AppContainer = Depends(get_container),
 ) -> MessageAcceptedResponse:
+    await not_an_agent_to_a_role(container, session_id)
     codex_options = await _validate_codex_options(
         payload.codex_options.to_domain()
         if payload.codex_options is not None
@@ -7255,7 +7277,7 @@ class PermissionModeRequest(BaseModel):
     mode: Literal["bypassPermissions", "acceptEdits", "default", "auto", "plan"] | None = None
 
 
-@router.post("/sessions/{session_id}/permissions/mode")
+@router.post("/sessions/{session_id}/permissions/mode", dependencies=[Depends(only_bruno)])
 async def set_session_permission_mode(
     session_id: str,
     payload: PermissionModeRequest,
@@ -7425,6 +7447,7 @@ async def steer_job(
     job_id: str,
     payload: SteerJobRequest,
     service: MessageService = Depends(get_message_service),
+    container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     """Inject an instruction into a running job without stopping it.
 
@@ -7432,6 +7455,8 @@ async def steer_job(
     ``turn/steer`` (app-server). 409 means the caller must send it as the
     next turn instead: the running work is never cancelled here.
     """
+    job = await run_in_threadpool(service.get_job, job_id)
+    await not_an_agent_to_a_role(container, job.session_id if job else None)
     try:
         steered = await run_in_threadpool(
             lambda: service.steer_job(
@@ -7466,7 +7491,7 @@ class InteractionDecisionRequest(BaseModel):
     interrupt: bool = False
 
 
-@router.post("/jobs/{job_id}/interactions/{request_id}")
+@router.post("/jobs/{job_id}/interactions/{request_id}", dependencies=[Depends(only_bruno)])
 async def respond_job_interaction(
     job_id: str,
     request_id: str,
@@ -8182,7 +8207,7 @@ async def _validate_codex_options(
 
 
 from backend.app.api.message_outbox_routes import build_message_outbox_router
-router.include_router(build_message_outbox_router(get_container, _validate_codex_options))
+router.include_router(build_message_outbox_router(get_container, _validate_codex_options, not_an_agent_to_a_role))
 
 
 # With its container: while it is held here, its id() is not reused by another.
@@ -8523,7 +8548,7 @@ async def list_permissions(container: AppContainer = Depends(get_container)) -> 
     return await run_in_threadpool(_permission_desk(container).view)
 
 
-@router.post("/voice/permissions/{ask_id}")
+@router.post("/voice/permissions/{ask_id}", dependencies=[Depends(only_bruno)])
 async def answer_permission(ask_id: str, payload: InteractionDecisionRequest, container: AppContainer = Depends(get_container)) -> dict:
     """Bruno's tap, delivered to the machine where the agent runs."""
     desk = _permission_desk(container)
@@ -8625,7 +8650,7 @@ async def get_voice_history(
     return VoiceHistoryResponse(roles=chats)
 
 
-@router.post("/voice/turn", response_model=VoiceTurnResponse, status_code=202)
+@router.post("/voice/turn", response_model=VoiceTurnResponse, status_code=202, dependencies=[Depends(only_bruno)])
 async def post_voice_turn(
     audio: UploadFile = File(...),
     role_id: str | None = Form(default=None),
@@ -8667,7 +8692,8 @@ async def post_voice_turn(
 
 
 @router.post(
-    "/voice/turn/attachments", response_model=VoiceTurnResponse, status_code=202
+    "/voice/turn/attachments", response_model=VoiceTurnResponse, status_code=202,
+    dependencies=[Depends(only_bruno)],
 )
 async def post_voice_turn_attachments(
     attachments: list[UploadFile] = File(default=[]),
@@ -8797,6 +8823,7 @@ async def append_voice_stream(
     "/voice/stream/{stream_id}/finish",
     response_model=VoiceTurnResponse,
     status_code=202,
+    dependencies=[Depends(only_bruno)],
 )
 async def finish_voice_stream(
     stream_id: str,
@@ -8870,7 +8897,7 @@ async def post_voice_job_heard(
     return Response(status_code=204)
 
 
-@router.post("/voice/turn/text", response_model=VoiceTurnResponse, status_code=202)
+@router.post("/voice/turn/text", response_model=VoiceTurnResponse, status_code=202, dependencies=[Depends(only_bruno)])
 async def post_voice_turn_text(
     payload: VoiceTextTurnRequest,
     request: Request,
@@ -9616,6 +9643,7 @@ async def list_voice_results(
     "/voice/results/{result_id}/open",
     response_model=VoiceTurnResponse,
     status_code=202,
+    dependencies=[Depends(only_bruno)],
 )
 async def open_voice_result(
     result_id: str,

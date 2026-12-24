@@ -673,6 +673,10 @@ class MessageService:
             self._drain_requested_at = utc_now() if requested else None
         return self.backend_drain_status()
 
+    def job_survives_restart(self, job_id: str) -> bool:
+        """Corre aparte del Bridge: reiniciarlo no lo corta."""
+        return self._execution_provider.survives_restart(job_id)
+
     def backend_drain_status(self) -> BackendDrainStatus:
         with self._maintenance_lock:
             requested = self._drain_requested
