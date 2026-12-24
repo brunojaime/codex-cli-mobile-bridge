@@ -16,8 +16,8 @@ pedido más la charla textual de la que salió, y guarda un *pin* en el tablero.
   según el modo de avisos que elige Bruno en la app: automático (el rol lo
   cuenta enseguida), semiautomático (pregunta «¿lo vemos?») o manual (sólo la
   lista de pendientes). Un resultado sigue pendiente hasta que se abre.
-- Abrir un resultado lo lleva a la sesión del rol que lanzó la ejecución, que
-  es quien tiene el contexto.
+- Cada ejecución es del dueño del tema (``topic_owner.py``), aunque la haya
+  pedido otro rol: abrir un resultado lo lleva a la sesión de ese dueño.
 """
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ from uuid import uuid4
 from backend.app.novelties.dates import ART
 from backend.app.novelties.model import FACTS
 from backend.app.domain.entities.codex_options import CodexRunOptions
+from backend.app.domain.topic_owner import MANAGER, Owners
 from backend.app.domain.execution_origin import (
     LEGACY_EXECUTION_PREFIX,
     clean_request_title,
@@ -85,6 +86,8 @@ MAX_REMOTE_KNOWN = 600
 QUESTION_MAX_AGE = timedelta(days=7)
 QUESTION = "question"
 NEWS = "novedad"
+# Lo que un rol le pasa al dueño del tema. La app lo muestra como una novedad.
+HANDOFF = "traspaso"
 _NEWS_ID = re.compile(r" \[[0-9a-f]{24}\]")
 OPENED_RESULT_PREFIX = "Ver resultado de "
 
@@ -595,6 +598,7 @@ class LaunchResult:
     speech: str
     session_id: str
     delegation_id: str
+    role: str = DEFAULT_ROLE
 
 
 # -- servicio ------------------------------------------------------------------
@@ -635,6 +639,7 @@ class DelegationService:
         platform_workspace: str | None = None,
         now: Callable[[], datetime] | None = None,
         quick_model: QuickModel | None = None,
+        owners: Owners | None = None,
     ) -> None:
         self._messages = message_service
         self._path = Path(state_path)
@@ -646,6 +651,9 @@ class DelegationService:
         self._lock = threading.RLock()
         self._summary_cache: dict[str, str] = {}
         self._summary_requests: list[tuple[str, dict, str]] | None = None
+        # De quién es cada tema (docs/duenos.md). Sin lista propia, decide por la carpeta.
+        self.owners = owners or Owners()
+        self.owners.use_folders(lambda: [p.name for p in self.directory().projects])
         # Manda la respuesta de Bruno a una ejecución que corre en otro equipo.
         self._remote_sender: Callable[[dict, str, str], None] | None = None
         # La prueba de que lo que preguntaba una ejecución ya está hecho, si la hay (novelties/closing.py).
@@ -704,7 +712,10 @@ class DelegationService:
     def is_project_sentence(self, text: str) -> bool:
         directory = self.directory()
         project = directory.match(text)
-        return project is not None and not directory.is_platform(project)
+        if project is not None and not directory.is_platform(project):
+            return True
+        # Muchos clientes y enlatados no tienen carpeta propia: los conoce la lista de dueños.
+        return project is None and self.owners.of_text(text) == MANAGER
 
     def project_lines(self, limit: int = 120) -> list[str]:
         """«carpeta: ruta» of every project a role can investigate."""
@@ -741,6 +752,8 @@ class DelegationService:
             "project_name": d["project_name"],
             "kind": d.get("kind", "project"),
             "role": d.get("role") or DEFAULT_ROLE,
+            "asked_by": d.get("asked_by"),
+            "app": d.get("app"),
             "request": d["request"],
             "automatic": bool(d.get("automatic")),
             "cancelled": bool(d.get("cancelled")) and d["status"] == FAILED,
@@ -793,12 +806,14 @@ class DelegationService:
         if recent_mine:
             lines.append("Tus ejecuciones recientes:")
             lines += [line(d) for d in recent_mine]
-        if others:
-            lines.append("Ejecuciones de otros roles:")
-            lines += [
-                line(d) + f" (de {ROLE_NAMES.get(d['role'], d['role'])})"
-                for d in others[:6]
+        # Lo ajeno, en una línea: cada rol cuenta lo suyo.
+        busy = [d for d in others if d["status"] in {WORKING, WAITING}]
+        if busy:
+            by_role = [
+                f"{ROLE_NAMES[r]}, " + ", ".join(dict.fromkeys(d.get("app") or d["project_name"] for d in busy if d["role"] == r))
+                for r in ROLE_NAMES if any(d["role"] == r for d in busy)
             ]
+            lines.append("De otros roles, abierto (lo cuentan ellos; no lo traigas vos): " + "; ".join(by_role) + ".")
         if not lines:
             return "No hay ejecuciones lanzadas."
         return "\n".join(lines)
@@ -815,10 +830,12 @@ class DelegationService:
         automatic: str | None = None,
         silent: bool = False,
         guarded: bool = False,
+        app: str | None = None,
     ) -> LaunchResult:
         """``automatic``: el título de un trabajo que lanzó el regulador, no Bruno. Lleva su propio encargo y no avisa de noche.
         ``silent``: tampoco avisa al terminar, porque su resultado se cuenta en otro lado. Si pide una decisión, avisa igual.
-        ``guarded``: el servidor le frena producción, terceros y plata."""
+        ``guarded``: el servidor le frena producción, terceros y plata.
+        ``role`` es quien la pide; queda a nombre del dueño del tema (``app``: el cliente, el enlatado o «plataforma», si se sabe)."""
         brief = (brief or "").strip()
         if len(brief) < 10:
             raise ValueError("El pedido de la ejecución está vacío: armalo con todo lo acordado.")
@@ -830,13 +847,15 @@ class DelegationService:
             project = Project(name=Path(self._platform_workspace).name, path=self._platform_workspace)
         if project is None:
             raise ValueError(f"No encuentro el proyecto «{project_name}».")
-        role = role if role in ROLE_NAMES else DEFAULT_ROLE
+        asker = role if role in ROLE_NAMES else DEFAULT_ROLE
+        app = " ".join((app or "").split())[:60] or None
+        role = self.owners.owner(asker, folder=project.name, app=app, text=automatic or brief)
         kind = "platform" if directory.is_platform(project) else "project"
         lines = [line for line in (transcript or []) if line.strip()]
         execution_id = uuid4().hex[:12]
         rules = EXECUTION_RULES.format(extra=(PLATFORM_EXTRA if kind == "platform" else "") + ROLE_EXTRA.get(role, "") + self.work_rules(execution_id))
         execution = f"{brief}\n\n{rules}" if automatic else EXECUTION_BRIEF.format(
-            role_name=ROLE_NAMES[role],
+            role_name=ROLE_NAMES[asker],
             project=project.display,
             brief=brief,
             transcript=TRANSCRIPT_BLOCK.format(lines="\n".join(lines)) if lines else "",
@@ -863,6 +882,8 @@ class DelegationService:
                 "workspace_path": project.path,
                 "kind": kind,
                 "role": role,
+                "asked_by": asker if asker != role else None,
+                "app": app,
                 "request": automatic or brief,
                 "automatic": bool(automatic),
                 "silent": bool(automatic and silent),
@@ -884,9 +905,11 @@ class DelegationService:
             self._refine_title_later(session.id, title, brief)
         return LaunchResult(
             "launched",
-            f"Lancé la ejecución en {project.display}. Te aviso cuando termine.",
+            f"Lancé la ejecución en {project.display}. Te aviso cuando termine." if role == asker else
+            f"Lancé la ejecución en {project.display}. Es {ROLE_FROM[role]}: el resultado te lo cuenta {ROLE_NAMES[role]}.",
             session.id,
             record["id"],
+            role,
         )
 
     @staticmethod
@@ -1159,6 +1182,77 @@ class DelegationService:
             self._save(data)
             return dict(saved)
 
+    # -- de quién es ------------------------------------------------------------------
+    def _give(self, record: dict) -> bool:
+        """Lo pasa al dueño de su tema. ``asked_by`` guarda de quién era: sirve para volver atrás."""
+        role = record.get("role") or DEFAULT_ROLE
+        owner = self.owners.owner(role, folder=record.get("project"), app=record.get("app"), text=record.get("request"))
+        if owner == role:
+            return False
+        record["role"] = owner
+        record["asked_by"] = record.get("asked_by") or role
+        return True
+
+    def reassign_open(self) -> list[dict]:
+        """Lo que sigue abierto (corre, espera a Bruno, espera un hecho o tiene un resultado sin ver) pasa a su dueño.
+
+        Se corre al arrancar. No toca los chats, no crea avisos ni vuelve a anunciar los que hay, y lo ya visto queda como estaba."""
+        moved: list[dict] = []
+        with self._lock:
+            data = self._load()
+            unseen = {n.get("delegation_id") for n in data["notices"] if not n.get("seen_at")}
+            for record in data["delegations"]:
+                if not (record["status"] in {WORKING, WAITING} or record.get("waits_for") or record["id"] in unseen):
+                    continue
+                before = record.get("role") or DEFAULT_ROLE
+                if not self._give(record):
+                    continue
+                for notice in data["notices"]:
+                    if notice.get("delegation_id") == record["id"] and not notice.get("seen_at"):
+                        notice["role_id"] = record["role"]
+                moved.append({"id": record["id"], "project_name": record["project_name"], "session_id": record["session_id"],
+                              "from": before, "to": record["role"], "remote": bool(record.get("origin_host"))})
+            if moved:
+                self._save(data)
+        for item in moved:
+            # La línea «vía …» de la lista de chats. Un chat de otro equipo no está acá.
+            if not item["remote"] and hasattr(self._messages, "set_session_origin_role"):
+                try:
+                    self._messages.set_session_origin_role(item["session_id"], item["to"])
+                except Exception:  # noqa: BLE001 - es sólo la etiqueta.
+                    logging.getLogger(__name__).exception("etiqueta de %s", item["id"])
+        return moved
+
+    def hand_over(self, *, role: str, project: str | None, app: str | None, text: str, lines: list[str]) -> dict:
+        """Un rol le pasa a su dueño algo que Bruno le habló a él, con la charla. No lanza nada ni vale como orden."""
+        text = " ".join((text or "").split())
+        if len(text) < 10:
+            raise ValueError("Falta «text»: qué quiere Bruno, con lo que ya hablaron.")
+        directory = self.directory()
+        found = directory.by_name(project) if project else None
+        if project and found is None and normalize(project) not in {"plataforma", "sdk"}:
+            raise ValueError(f"No encuentro el proyecto «{project}».")
+        app = " ".join((app or "").split())[:60] or None
+        owner = self.owners.owner(role, folder=found.name if found else None, app=app, text=text)
+        if owner == role:
+            raise ValueError("Eso no es de otro rol, o no está claro de quién es: seguilo vos.")
+        name = app or (found.display if found and not directory.is_platform(found) else "Un tema que hablaron")
+        now = _iso(self._now())
+        with self._lock:
+            data = self._load()
+            for old in data["notices"]:  # Siguió hablando de lo mismo: queda una sola, con lo último.
+                if old.get("kind") == HANDOFF and not old.get("seen_at") and (old.get("handoff_from"), old.get("project_name")) == (role, name):
+                    self._close_notice(old)
+            notice = {
+                "id": "t" + uuid4().hex[:11], "delegation_id": None, "session_id": None, "project_name": name, "role_id": owner, "kind": HANDOFF,
+                "handoff_from": role, "done": True, "speech": f"{ROLE_NAMES[role][0].upper()}{ROLE_NAMES[role][1:]} me pasó lo de {name}.",
+                "summary": spoken_excerpt(text), "request": text[:4000], "content": "\n".join(lines)[-RESULT_CONTENT_CHARS:],
+                "created_at": now, "announced_at": None, "seen_at": None, "delivered_at": None,
+            }
+            data["notices"].append(notice)
+            self._save(data)
+        return {"id": notice["id"], "role": owner, "role_name": ROLE_NAMES[owner], "project_name": name}
+
     # -- ejecuciones de otros equipos ----------------------------------------------
     # Corren y terminan donde se lanzaron. Acá se guarda el pin y el resultado con
     # el mismo id de allá, así un aviso del otro equipo abre el mismo pendiente.
@@ -1257,6 +1351,7 @@ class DelegationService:
                         "seen_message_id": None, "origin_host": host, "origin_label": label,
                         "remote_updated_at": item["updated_at"],
                     }
+                    self._give(record)
                     data["delegations"].append(record)
                     known.append(f"{host}:{item['id']}")
                     continue
@@ -1307,7 +1402,7 @@ class DelegationService:
                     continue
                 self._mark_seen(data, record["id"])
                 data["notices"].append(self._remote_notice(
-                    host, label, remote,
+                    host, label, remote | {"role_id": record["role"]},
                     # Lo que ya le habían contado allá no se vuelve a anunciar.
                     announced=_iso(self._now()) if remote.get("seen_at") else None,
                 ))
@@ -1698,7 +1793,8 @@ class DelegationService:
             "session_id": n.get("session_id"),
             "project_name": n.get("project_name"),
             "role_id": n.get("role_id") or DEFAULT_ROLE,
-            "kind": n.get("kind") or "finished",
+            "kind": NEWS if n.get("kind") == HANDOFF else n.get("kind") or "finished",
+            "handoff_from": n.get("handoff_from"),
             "done": bool(n.get("done", n.get("kind") == "finished")),
             "speech": n.get("speech") or "",
             "summary": n.get("summary") or "",
@@ -1818,9 +1914,9 @@ class DelegationService:
         name = notice.get("project_name") or "un proyecto"
         role_name = ROLE_NAMES.get(self._role_of(notice), "")
         intro = f"Te habla {role_name}. " if role_name else ""
-        if notice.get("kind") == NEWS:
+        if notice.get("kind") in (NEWS, HANDOFF):
             return intro + (notice.get("speech") or "Hay novedades.") + (
-                " ¿Las vemos?" if mode == "semi" else "")
+                "" if mode != "semi" else " ¿Lo vemos?" if notice.get("kind") == HANDOFF else " ¿Las vemos?")
         if notice.get("origin_label"):
             name = f"{name}, de la {notice['origin_label']}"
         if mode == "semi":
