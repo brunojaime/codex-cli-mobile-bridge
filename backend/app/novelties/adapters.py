@@ -367,10 +367,10 @@ class Apps(Adapter):
             what = f"{a['servicio']}|{_same(a['que'])}"
             prod = a["ambiente"] == "prod" and (a["gravedad"] == "crítica" or "lento" not in a["que"])
             title = f"{clean(a['app'], 40)}{'' if a['ambiente'] == 'prod' else ' (' + str(a['ambiente'] or 'sin ambiente') + ')'}: {clean(a['que'], 110)}"
-            poll.items.append(Item(f"{what}|{a['desde']}", title, self.role, at=a["desde"], topic=f"apps:{a['app']}", about=what,
+            poll.items.append(Item(f"{what}|{a['desde']}", title, self.role, at=a["desde"], topic=f"apps:{a['app']}", about=what, app=str(a["app"] or ""),
                                    level=LOG if not prod else URGENT if a["gravedad"] == "crítica" and "lento" not in a["que"] else NORMAL))
             if prod:
-                poll.open.append(Open(what, title, self.role))
+                poll.open.append(Open(what, title, self.role, app=str(a["app"] or "")))
         return poll
 
 
@@ -401,13 +401,13 @@ class GitHub(Adapter):
                 old = run in red
                 red.add(run)
                 if old and main and not fixed and not any(o.key == what for o in poll.open):
-                    poll.open.append(Open(what, f"Sigue fallando una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}", self.role))
+                    poll.open.append(Open(what, f"Sigue fallando una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}", self.role, app=str(repo["repo"])))
                 key = str(f.get("enlace") or f"{repo['repo']}|{branch}|{f.get('hora')}")
-                poll.items.append(Item(key, f"Falló una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}", self.role,
+                poll.items.append(Item(key, f"Falló una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}", self.role, app=str(repo["repo"]),
                                        level=NORMAL if main and not old else LOG, about=what, thread=f"{repo['repo']}|{branch}", topic=f"github:{repo['repo']}", at=f.get("hora")))
         for p in data.get("pr_abiertos") or []:
             poll.items.append(Item(f"pr:{p.get('repo')}:{p.get('numero')}", f"Cambio para revisar en {p.get('repo')}: {clean(p.get('titulo'), 80)}",
-                                   self.role, level=LOG, topic=f"github:{p.get('repo')}"))
+                                   self.role, level=LOG, topic=f"github:{p.get('repo')}", app=str(p.get("repo") or "")))
         return poll
 
 
@@ -420,7 +420,7 @@ class Cloudflare(Adapter):
     def items(self, data, now, memo):
         # Las publicaciones las hacemos nosotros: quedan en el registro para poder preguntar.
         return Poll([Item(p["servicio"], f"Se publicó {p['servicio']}", self.role, state=str(p["ultima"].get("hora")), level=LOG,
-                          topic="cloudflare:publicaciones", at=p["ultima"].get("hora")) for p in data["publicaron"]])
+                          topic="cloudflare:publicaciones", app=str(p["servicio"]), at=p["ultima"].get("hora")) for p in data["publicaron"]])
 
 
 class Services(Adapter):
@@ -484,9 +484,9 @@ class Stores(Adapter):
             bad, good = "RECHAZADA" in state, state.startswith(("aprobada", "publicada"))
             poll.items.append(Item(f"{store}|{app}|{version}", f"{store}: {clean(app, 40)} {clean(str(version), 20)} está {state.lower()}", self.role,
                                    state=state, level=URGENT if bad else NORMAL if good or "falta" in state else LOG, topic=f"tiendas:{app}", about=f"{store}|{app}|{version}",
-                                   fact=fact if good else None, verified=good))
+                                   fact=fact if good else None, verified=good, app=str(app)))
             if bad or "falta" in state:
-                poll.open.append(Open(f"{store}|{app}|{version}", f"{store}: {clean(app, 40)}, {state.lower()}", self.role))
+                poll.open.append(Open(f"{store}|{app}|{version}", f"{store}: {clean(app, 40)}, {state.lower()}", self.role, app=str(app)))
         return poll
 
 
@@ -514,7 +514,7 @@ class Meta(Adapter):
         for n in data["numeros"]:
             bad = not n["conectado"] or n["calidad"] in {"media", "mala"}
             out.append(Item(f"numero:{str(n['numero'])[-4:]}", f"El WhatsApp «{clean(n['nombre'], 30)}» está {'conectado' if n['conectado'] else 'desconectado'}, calidad {n['calidad']}",
-                            "ingeniera", state=f"{n['conectado']}|{n['calidad']}", level=URGENT if bad else LOG, topic="meta:numero"))
+                            "ingeniera", state=f"{n['conectado']}|{n['calidad']}", level=URGENT if bad else LOG, topic="meta:numero", app=str(n["nombre"] or "")))
         return out
 
     def _instagram(self, data: dict) -> list[Item]:
@@ -655,8 +655,8 @@ class Domains(Adapter):
             if step is not None:
                 title = f"El dominio {d['dominio']} " + (f"vence en {days} días" if days > 0 else "venció")
                 poll.items.append(Item(d["dominio"], title, self.role, state=f"{due.date()}|{step}", level=URGENT if step <= 7 else NORMAL,
-                                       topic="dominios:vencimientos", timed=True, about=d["dominio"]))
-                poll.open.append(Open(d["dominio"], title, self.role, due=d["vence"]))
+                                       topic="dominios:vencimientos", timed=True, about=d["dominio"], app=d["dominio"]))
+                poll.open.append(Open(d["dominio"], title, self.role, due=d["vence"], app=d["dominio"]))
         return poll
 
 
@@ -675,7 +675,7 @@ class Expo(Adapter):
 
     def items(self, data, now, memo):
         return Poll([Item(b["id"], f"Compilación de {clean(b['app'], 40)} para {b['plataforma']}: {b['estado']}", self.role, state=b["estado"], at=b["hora"],
-                          level=NORMAL if b["estado"] == "falló" else LOG, topic="expo:compilaciones") for b in data["compilaciones"]])
+                          level=NORMAL if b["estado"] == "falló" else LOG, topic="expo:compilaciones", app=str(b["app"] or "")) for b in data["compilaciones"]])
 
 
 # -- esperan permiso: se encienden solas al configurar su conector ---------------------------------------
@@ -687,7 +687,7 @@ class SearchConsole(Adapter):
         # Un sitio sin verificar no se puede leer: no es «sin errores».
         return Poll([Item(s["sitio"], f"Google encontró {s['errores']} errores en el mapa de {clean(s['sitio'].split('//')[-1].strip('/'), 60)}"
                           if s["errores"] else "Un sitio sin errores en Google", self.role, state=str(s["errores"]),
-                          level=NORMAL if s["errores"] else LOG, topic="searchconsole:errores") for s in data["sitios"] if s["verificado"]])
+                          level=NORMAL if s["errores"] else LOG, topic="searchconsole:errores", app=s["sitio"].split(":", 1)[-1]) for s in data["sitios"] if s["verificado"]])
 
 
 class GoogleCloud(Adapter):
@@ -703,7 +703,7 @@ class ZeptoMail(Adapter):
 
     def items(self, data, now, memo):
         poll = Poll([Item(b["id"], f"Rebotó un correo de {clean(b['app'] or 'una app', 40)}", self.role, at=b["hora"], thread=f"rebotes:{b['app']}",
-                          level=LOG if b["tipo"] == "rebote pasajero" else NORMAL, topic="zeptomail:rebotes") for b in data["rebotes"]])
+                          level=LOG if b["tipo"] == "rebote pasajero" else NORMAL, topic="zeptomail:rebotes", app=str(b["app"] or "")) for b in data["rebotes"]])
         credit = data["credito"]
         if credit is None:
             poll.partial.append("No sé cuánto crédito queda en ZeptoMail.")

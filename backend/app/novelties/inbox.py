@@ -52,7 +52,10 @@ class Inbox:
     def __init__(self, path: Path, notify: Callable[[dict], None], *, now: Callable[[], datetime] = utcnow,
                  act: Callable[[dict], dict | None] = lambda _item: None,
                  learn: Callable[[str, dict], dict | None] = lambda _source, _row: None, cap: Callable[[], int] = lambda: DAILY_CAP,
-                 offer: Callable[[dict], bool] = lambda _proposal: True, settled: Callable[[], set[tuple[str, str]]] = set) -> None:
+                 offer: Callable[[dict], bool] = lambda _proposal: True, settled: Callable[[], set[tuple[str, str]]] = set,
+                 owner: Callable[..., str] = lambda role, **_: role) -> None:
+        # ``owner``: de quién es el tema (docs/duenos.md). Quien entrega propone un rol según la fuente; manda la app o el cliente.
+        self._owner = owner
         # ``offer``: si esta máquina puede ofrecer esa propuesta (un correo, sólo donde se pueden preparar correos).
         # ``settled``: pendientes (clave, título) que ya se comprobó que están: no se listan. Si el pendiente cambia, vuelve solo.
         self._settled = settled
@@ -102,7 +105,7 @@ class Inbox:
         if learned.get("level") in LEVELS and pref != NEVER:
             level = learned["level"]
         item = {
-            "uid": str(row["uid"])[:64], "source": source, "role": row["role"], "level": level, "topic": topic, "title": _text(row["title"], 200),
+            "uid": str(row["uid"])[:64], "source": source, "role": self._whose(row, source), "level": level, "topic": topic, "title": _text(row["title"], 200),
             "detail": _text(" ".join(t for t in (row.get("detail"), learned.get("detail")) if isinstance(t, str) and t), 420), "at": row.get("at") if isinstance(row.get("at"), str) else None, "created": now,
             "always": int(pref == ALWAYS), "fact": row.get("fact") if row.get("fact") in FACTS else None, "verified": int(row.get("verified") is True),
             "suspicious": int(bool(row.get("suspicious"))), "proposal": json.dumps(proposal, ensure_ascii=False) if proposal else None,
@@ -125,6 +128,22 @@ class Inbox:
                               json.dumps(done, ensure_ascii=False), LOG, NORMAL, item["uid"]))
         return 1
 
+    def _whose(self, row: dict, source: str) -> str:
+        if source == "bridge":
+            return row["role"]  # Una ejecución ya viene con su dueño.
+        return self._owner(row["role"], app=_text(row.get("app"), 80) or None, title=_text(row.get("title"), 200))
+
+    def reassign(self) -> int:
+        """Lo que todavía no se contó y los pendientes abiertos pasan a su dueño. Nada se vuelve a contar."""
+        moved = 0
+        with self._lock:
+            for table, key, where in (("items", "uid", "told_at IS NULL"), ("open", "key", "1")):
+                for r in self._db.execute(f"SELECT {key} AS id, source, role, title FROM {table} WHERE {where}").fetchall():
+                    if (role := self._whose(dict(r), r["source"])) != r["role"]:
+                        self._db.execute(f"UPDATE {table} SET role=? WHERE {key}=?", (role, r["id"]))
+                        moved += 1
+        return moved
+
     def _replace_open(self, source: str, rows: list[dict]) -> None:
         now, keys = iso(self._now()), []
         for o in rows:
@@ -133,7 +152,7 @@ class Inbox:
             keys.append(str(o["key"])[:64])
             self._db.execute("INSERT INTO open VALUES(?,?,?,?,?,?,?,NULL) ON CONFLICT(key) DO UPDATE SET title=excluded.title, due=excluded.due, "
                              "role=excluded.role, kind=excluded.kind",
-                             (keys[-1], source, o["role"], o["kind"], _text(o.get("title"), 200), o.get("due") if isinstance(o.get("due"), str) else None, now))
+                             (keys[-1], source, self._whose(o, source), o["kind"], _text(o.get("title"), 200), o.get("due") if isinstance(o.get("due"), str) else None, now))
         marks = ",".join("?" * len(keys))
         self._db.execute(f"DELETE FROM open WHERE source=? AND key NOT IN ({marks})", (source, *keys))
 

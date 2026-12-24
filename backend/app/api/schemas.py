@@ -4073,6 +4073,15 @@ class VoiceExecutionRequest(BaseModel):
     role: str | None = None
     project: str
     brief: str
+    # El cliente, el enlatado o «plataforma»: decide de quién es (docs/duenos.md).
+    app: str | None = Field(default=None, max_length=60)
+
+
+class VoiceHandoffRequest(BaseModel):
+    role: str
+    project: str | None = Field(default=None, max_length=120)
+    app: str | None = Field(default=None, max_length=60)
+    text: str = Field(min_length=1, max_length=8000)
 
 
 class VoiceResultOpenRequest(BaseModel):
