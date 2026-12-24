@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, Literal
 from uuid import NAMESPACE_OID, uuid4, uuid5
@@ -165,6 +165,7 @@ class LocalExecutionProvider(ExecutionProvider):
         workdir: str | None = None,
         timeout_seconds: int | None = None,
         spool: Spool | None = None,
+        claude_background_seconds: float = 86400.0,
     ) -> None:
         # Agents that outlive this process; None keeps every agent as a child.
         self._spool = spool
@@ -200,6 +201,13 @@ class LocalExecutionProvider(ExecutionProvider):
         # job_id -> callable that injects a user message into a running Claude
         # process; returns False once the process can no longer take input.
         self._claude_steerers: dict[str, Callable[[str], bool]] = {}
+        # How long a Claude that already answered keeps listening while its
+        # background tasks go on and nothing else happens.
+        self._claude_background_seconds = claude_background_seconds
+        # job_id -> callable that hands the next queued message to that Claude.
+        self._inviters: dict[str, Callable[[], None]] = {}
+        # job answered inside another job's Claude -> (that job, stop this answer).
+        self._aboard: dict[str, tuple[str, Callable[[], None]]] = {}
         # request id -> [event, error message or None] for in-flight turn/steer.
         self._pending_steer_requests: dict[str, list] = {}
         self._interactions: dict[str, dict[str, Callable[[dict], None]]] = {}
@@ -306,6 +314,7 @@ class LocalExecutionProvider(ExecutionProvider):
         if self._spool is None or not self._spool.owner:
             return set()
         found: set[str] = set()
+        ready: list[str] = []
         for job_id, request in self._spool.entries():
             token = request.get("submission_token")
             seed = stored.get(job_id)
@@ -334,13 +343,15 @@ class LocalExecutionProvider(ExecutionProvider):
                     waits = False
                 found.add(job_id)
                 if not waits:
-                    self._start_execution(job_id)
+                    ready.append(job_id)
             except Exception:
                 log.exception("no pude retomar %s", job_id)
                 self._durable.discard(job_id)
                 self._states.pop(job_id, None)
                 found.discard(job_id)
                 self._discard(job_id)
+        for job_id in ready:  # Once all are known: a journal may name a job that was queued behind it.
+            self._start_execution(job_id)
         return found
 
     def _discard(self, job_id: str) -> None:
@@ -359,6 +370,53 @@ class LocalExecutionProvider(ExecutionProvider):
         waiter = self._unsaved.pop(job_id, None)
         if waiter is not None:
             waiter.set()
+        with self._lock:
+            invite = self._inviters.get(self._serial_predecessors.get(job_id, ""))
+        if invite is not None:
+            threading.Thread(target=invite, daemon=True).start()
+
+    # -- a queued message answered by the Claude that waits for its background tasks ---
+    def next_in_line(self, job_id: str) -> _QueuedExecution | None:
+        """The message queued behind this job, if its Claude could take it."""
+        with self._lock:
+            queued = self._serial_successors.get(job_id)
+            execution = self._queued_executions.get(queued) if queued else None
+            if (
+                execution is None
+                or queued in self._unsaved
+                or not is_claude_model(execution.model)
+                # Native commands only work as the start of a turn.
+                or _SLASH_COMMAND.fullmatch(execution.message.strip())
+            ):
+                return None
+        return replace(
+            execution,
+            message=_message_with_mobile_file_context(execution.message),
+            workdir=execution.workdir or self._workdir,
+        )
+
+    def board(
+        self, job_id: str, queued: str, *, steer: Callable[..., bool], interrupt: Callable[[], None]
+    ) -> bool:
+        """The Claude of ``job_id`` took this queued message: it leaves the queue. False if it was no longer there."""
+        with self._lock:
+            state = self._states.get(job_id)
+            if (
+                self._serial_predecessors.get(queued) != job_id
+                or state is None
+                or state.status.is_terminal
+            ):
+                return False
+            self._remove_queued_job(queued)
+            self._aboard[queued] = (job_id, interrupt)
+            self._claude_steerers[queued] = steer
+            return True
+
+    def leave(self, job_id: str | None) -> None:
+        with self._lock:
+            if self._aboard.pop(job_id, None) is not None:
+                self._claude_steerers.pop(job_id, None)
+                self._interactions.pop(job_id, None)
 
     def release_job(self, job_id: str) -> None:
         with self._lock:
@@ -577,7 +635,7 @@ class LocalExecutionProvider(ExecutionProvider):
             return False
         with self._lock:
             current = self._states.get(job_id)
-            process = self._processes.get(job_id)
+            process = self._processes.get(self._aboard.get(job_id, (job_id,))[0])
             target = self._steer_targets.get(job_id)
             claude_steerer = self._claude_steerers.get(job_id)
         # The same message always gets the same id: a retry after a restart is
@@ -710,9 +768,15 @@ class LocalExecutionProvider(ExecutionProvider):
         with self._lock:
             current = self._states.get(job_id)
             process = self._processes.get(job_id)
+            aboard = self._aboard.get(job_id)
 
         if current is None or current.status.is_terminal:
             return False
+
+        if aboard is not None:
+            aboard[1]()  # Only this answer: the process belongs to another job and its background tasks go on.
+            self.mark_cancelled(job_id)
+            return True
 
         if isinstance(process, DetachedProcess):
             process.stop(why="cancel")  # On disk first: it holds even if the Bridge dies now.
