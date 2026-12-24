@@ -80,6 +80,13 @@ class ApiClient {
   final String baseUrl;
   final http.Client _client;
 
+  /// Following the chats must never wait forever: a Bridge that takes the
+  /// connection and goes silent would leave old data until a restart.
+  Future<http.Response> _read(Future<http.Response> answer) =>
+      answer.timeout(const Duration(seconds: 90),
+          onTimeout: () => throw http.ClientException(
+              'El servidor no respondió a tiempo.'));
+
   Uri sessionFileUri(
     String sessionId,
     String path, {
@@ -342,24 +349,24 @@ class ApiClient {
       final isPage = !_historyInitialized || more;
       http.Response response;
       if (_legacyHistory) {
-        response = await _client.get(Uri.parse('$baseUrl/sessions?compact=true'));
+        response = await _read(_client.get(Uri.parse('$baseUrl/sessions?compact=true')));
       } else if (isPage) {
-        response = await _client.get(Uri.parse('$baseUrl/sessions/page').replace(
+        response = await _read(_client.get(Uri.parse('$baseUrl/sessions/page').replace(
           queryParameters: {
             'limit': '40', 'archived': '$_historyArchived',
             if (_historySearch.isNotEmpty) 'search': _historySearch,
             if (more) 'before': _historyCursor!,
           },
-        ));
+        )));
         if (response.statusCode == 404 || response.statusCode == 405) {
           _legacyHistory = true;
-          response = await _client.get(Uri.parse('$baseUrl/sessions?compact=true'));
+          response = await _read(_client.get(Uri.parse('$baseUrl/sessions?compact=true')));
         }
       } else {
-        response = await _client.post(Uri.parse('$baseUrl/sessions/changes'),
+        response = await _read(_client.post(Uri.parse('$baseUrl/sessions/changes'),
           headers: {'Content-Type': 'application/json'},
           body: jsonEncode({'known': _historyRevisions,
-            'archived': _historyArchived, 'search': _historySearch, 'limit': 40}));
+            'archived': _historyArchived, 'search': _historySearch, 'limit': 40})));
       }
       if (response.statusCode != 200) {
         throw Exception('Failed to list sessions: ${response.statusCode}');
@@ -404,9 +411,9 @@ class ApiClient {
       if (!_legacyHistory) {
         final missing = _trackedSessionIds.where((id) => !_historyCards.containsKey(id)).toList();
         if (missing.isNotEmpty) {
-          final tracked = await _client.post(Uri.parse('$baseUrl/sessions/cards'),
+          final tracked = await _read(_client.post(Uri.parse('$baseUrl/sessions/cards'),
             headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'ids': missing}));
+            body: jsonEncode({'ids': missing})));
           if (tracked.statusCode != 200) throw Exception('Failed to refresh running chats');
           if (generation != _historyGeneration) return _historyCards.values.toList();
           final items = (jsonDecode(tracked.body) as Map<String, dynamic>)['items'] as List;
@@ -1921,7 +1928,7 @@ class ApiClient {
     final uri = Uri.parse(
       '$baseUrl/sessions/$sessionId',
     ).replace(queryParameters: query.isEmpty ? null : query);
-    final response = await _client.get(uri);
+    final response = await _read(_client.get(uri));
 
     if (response.statusCode != 200) {
       throw Exception('Failed to fetch session: ${response.body}');
@@ -2898,7 +2905,7 @@ class ApiClient {
   }
 
   Future<JobStatusResponse> getJob(String jobId) async {
-    final response = await _client.get(Uri.parse('$baseUrl/response/$jobId'));
+    final response = await _read(_client.get(Uri.parse('$baseUrl/response/$jobId')));
 
     if (response.statusCode != 200) {
       throw Exception('Failed to fetch job: ${response.body}');
