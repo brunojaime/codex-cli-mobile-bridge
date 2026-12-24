@@ -59,3 +59,33 @@ Teléfono real (llamada y Equipo) y auto (Android Auto con ruido de motor). En e
 emulador no hay micrófono real (la Mac mini no tiene) ni Android Auto (DHU no anda).
 Si corta en medio de una pausa larga al pensar, subir `voiceEndSilence`; si tarda en
 cortar, bajarlo (`VoiceVadSettings`).
+
+## Smart Turn, medido y descartado (24/12/2026)
+
+[Smart Turn v3.2](https://github.com/pipecat-ai/smart-turn) (8,7 MB, BSD-2) escucha la entonación y dice si la persona
+terminó. Se midió con 72 notas de voz reales: mismo Silero y mismas reglas que la app, y Smart Turn consultado a los 0,55 s
+de silencio, con tope de 2 s si dice «sigue». Un corte equivocado es una pausa de la nota donde el turno se habría mandado.
+
+| Qué decide | 15 pausas al pensar | 91 pausas a mitad de frase | Las 175 pausas | Demora media agregada |
+|---|---|---|---|---|
+| Hoy: Silero 0,55 s | 15 | 91 | 175 | — |
+| Smart Turn (umbral 0,5) | 7 | 49 | 122 | +72 ms (+33 ms en los 15 finales) |
+| Silero 0,65 s, sin modelo | 8 | 69 | 126 | +100 ms |
+| Silero 0,70 s, sin modelo | 7 | 66 | 119 | +150 ms |
+
+- **En los 30 audios pedidos cumple justo** (15 → 7), **pero no se sostiene** en todas las pausas: baja 30 % (entre 23 % y
+  38 %). Elegir el umbral con unas notas y probarlo en otras llega a 36 %, con +105 ms.
+- **Casi lo mismo da esperar 0,1 s más.** Smart Turn sólo se destaca en frases cortadas al medio. Si la frase quedó
+  completa y Bruno sigue con otra, no ayuda: 33 de 39 cortadas igual.
+- **La app ya repara la mayoría**: si Bruno sigue hablando dentro de los 3 s y la respuesta no empezó, une las dos partes
+  (`continueWithin`). Por duración, 170 de las 175 pausas entran en ese margen. Es una cuenta, no una prueba en el teléfono.
+- **Consultarlo a los 0,2 s** (respuesta más rápida) empeora: 434 cortes, porque también corta pausas mínimas.
+- La versión grande (32 MB) da 110 cortes; tampoco llega a la mitad.
+- Costo de cálculo: 33 ms por consulta en la Mac, un núcleo. No se midió en un teléfono.
+
+Límites: son notas dictadas, no charlas con el Equipo, y casi todas de una sola persona. En 34 de los 72 finales la grabación
+termina casi con la voz, y el silencio se completó con ruido de fondo de la misma nota. Las etiquetas las puso el agente
+leyendo la transcripción.
+
+No se cambió nada de la app ni la pausa de 0,55 s. **Volver a mirar** si sale una versión con precisión publicada en español.
+Para repetirlo: `frontend/mobile_app/tool/turn_end/`.
