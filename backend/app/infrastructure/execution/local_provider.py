@@ -592,6 +592,10 @@ class LocalExecutionProvider(ExecutionProvider):
         with self._lock:
             self._interactions.setdefault(job_id, {})[request_id] = responder
 
+    def waits_for_user(self, *job_ids: str | None) -> bool:
+        with self._lock:
+            return any(self._interactions.get(job_id) for job_id in job_ids if job_id)
+
     def drop_interaction(self, job_id: str, request_id: str) -> bool:
         with self._lock:
             pending = self._interactions.get(job_id, {})
