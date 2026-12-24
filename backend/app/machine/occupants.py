@@ -144,7 +144,7 @@ SYSTEM = re.compile(r"^(/System/|/usr/libexec/|/usr/sbin/|/sbin/|/Library/Apple/
 def classify(proc: Proc) -> tuple[str, str, str]:
     """(clave, nombre, tipo) de lo que no cuelga de un trabajo."""
     exe, args = proc.exe, proc.args
-    if re.search(r"backend\.app\.|/BridgeProd/|codex-bridge-runtime|codex-mobile-(bridge|control)|codex-bridge", f"{args} {proc.unit}"):
+    if re.search(r"backend\.app\.|/BridgeProd/|/codex-cli-mobile-bridge/|codex-bridge-runtime|codex-mobile-(bridge|control)|codex-bridge", f"{args} {proc.unit}"):
         return "bridge", "Bridge", "bridge"
     for pattern, name in SERVICES:
         if re.search(pattern, f"{exe} {args[:600]} {proc.unit}"):
