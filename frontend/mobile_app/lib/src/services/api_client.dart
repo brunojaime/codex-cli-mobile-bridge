@@ -2760,7 +2760,8 @@ class ApiClient {
       String? continues,
       int? voicedMs,
       bool ownChat = false,
-      bool rich = false}) async {
+      bool rich = false,
+      String? clientId}) async {
     final query = <String, String>{
       if (roleId != null) 'role_id': roleId,
       if (output != null) 'output': output,
@@ -2768,6 +2769,7 @@ class ApiClient {
       if (voicedMs != null) 'voiced_ms': '$voicedMs',
       if (ownChat) 'own_chat': 'true',
       if (rich) 'rich': 'true',
+      if (clientId != null) 'client_id': clientId,
     };
     final uri = Uri.parse(
             '$baseUrl/voice/stream/${Uri.encodeComponent(streamId)}/finish')
@@ -2866,7 +2868,8 @@ class ApiClient {
       String? continues,
       int? voicedMs,
       bool ownChat = false,
-      bool rich = false}) async {
+      bool rich = false,
+      String? clientId}) async {
     final request = http.MultipartRequest(
       'POST',
       Uri.parse('$baseUrl/voice/turn'),
@@ -2875,6 +2878,7 @@ class ApiClient {
     if (voicedMs != null) request.fields['voiced_ms'] = '$voicedMs';
     if (ownChat) request.fields['own_chat'] = 'true';
     if (rich) request.fields['rich'] = 'true';
+    if (clientId != null) request.fields['client_id'] = clientId;
     if (roleId != null) {
       request.fields['role_id'] = roleId;
     }

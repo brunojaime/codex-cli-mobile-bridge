@@ -8659,6 +8659,7 @@ async def post_voice_turn(
     voiced_ms: int | None = Form(default=None),
     own_chat: bool = Form(default=False),
     rich: bool = Form(default=False),
+    client_id: str | None = Form(default=None, max_length=200),
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     service = _voice_mode_service(container)
@@ -8678,6 +8679,7 @@ async def post_voice_turn(
             client_voiced_ms=voiced_ms,
             own_chat=own_chat,
             rich=rich,
+            client_id=client_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -8834,6 +8836,7 @@ async def finish_voice_stream(
     voiced_ms: int | None = None,
     own_chat: bool = False,
     rich: bool = False,
+    client_id: str | None = Query(default=None, max_length=200),
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     voice = _voice_mode_service(container)
@@ -8846,7 +8849,7 @@ async def finish_voice_stream(
         turn = await run_in_threadpool(
             lambda: voice.submit_text(
                 transcript, forced_role_id=role_id, output=output, continues=continues,
-                own_chat=own_chat, rich=rich,
+                own_chat=own_chat, rich=rich, client_id=client_id,
             )
         )
     except KeyError as exc:

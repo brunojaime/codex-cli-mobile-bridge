@@ -183,12 +183,15 @@ abstract class VoiceBackend {
   /// [voicedMs]: human voice the phone measured (only a metric).
   /// [ownChat]: Bruno only sees the chat of [roleId]: his words never answer
   /// a question another role left open in its own chat.
+  /// [clientId]: the same for every attempt of one recording, so the Bridge
+  /// answers with the turn it already has instead of a second one.
   Future<VoiceTurn> sendTurn(XFile audio,
       {String? roleId,
       String? output,
       String? continues,
       int? voicedMs,
-      bool ownChat = false});
+      bool ownChat = false,
+      String? clientId});
 
   /// A typed message: same roles, sessions and delegation as a spoken one.
   Future<VoiceTurn> sendText(String text,
@@ -228,7 +231,8 @@ abstract class VoiceBackend {
           String? output,
           String? continues,
           int? voicedMs,
-          bool ownChat = false}) =>
+          bool ownChat = false,
+          String? clientId}) =>
       Future<VoiceTurn>.error(UnsupportedError('voice stream'));
   Future<void> cancelStream(String streamId) async {}
 
@@ -1135,10 +1139,10 @@ class VoiceModeController extends ChangeNotifier {
   final Map<String, String> _unsent = <String, String>{};
   final math.Random _random = math.Random();
 
-  String _clientId(String what) => _unsent.putIfAbsent(
-      what,
-      () => 'equipo-${DateTime.now().microsecondsSinceEpoch}-'
-          '${_random.nextInt(1 << 32)}');
+  String _clientId(String what) => _unsent.putIfAbsent(what, _newClientId);
+
+  String _newClientId() => 'equipo-${DateTime.now().microsecondsSinceEpoch}-'
+      '${_random.nextInt(1 << 32)}';
 
   /// One automatic retry when this Bridge recognises a repeated submission.
   Future<VoiceTurn> _deliver(VoiceMessage message) async {
@@ -1782,7 +1786,10 @@ class VoiceModeController extends ChangeNotifier {
 
   /// Send the turn: the end of the live stream, or the whole file.
   Future<VoiceTurn> _submit(XFile file, Uint8List tail, _LiveStream? stream,
-      {String? roleId, String? continues, int? voicedMs}) async {
+      {String? roleId,
+      String? continues,
+      int? voicedMs,
+      String? clientId}) async {
     final id = stream?.opening == null ? null : await stream!.opening;
     if (stream != null) await stream.upload;
     if (id != null && stream != null && !stream.failed) {
@@ -1799,7 +1806,8 @@ class VoiceModeController extends ChangeNotifier {
             output: _output,
             continues: continues,
             voicedMs: voicedMs,
-            ownChat: _ownChat(roleId));
+            ownChat: _ownChat(roleId),
+            clientId: clientId);
       } on VoiceNothingHeard {
         rethrow; // The whole file would only be noise too.
       } catch (_) {
@@ -1813,7 +1821,8 @@ class VoiceModeController extends ChangeNotifier {
         output: _output,
         continues: continues,
         voicedMs: voicedMs,
-        ownChat: _ownChat(roleId));
+        ownChat: _ownChat(roleId),
+        clientId: clientId);
   }
 
   /// Reading, Bruno only knows what is on screen. Listening, he may be
@@ -1893,13 +1902,17 @@ class VoiceModeController extends ChangeNotifier {
     String? continuesJob;
     // The role on screen when he stopped talking, even if he changes it now.
     final from = selectedRoleId;
+    final clientId = _newClientId();
     try {
       if (previous != null) continuesJob = (await previous)?.jobId;
       _heardNothing = false;
       VoiceTurn turn;
       try {
         turn = await _submit(file, tail, stream,
-            roleId: from, continues: continuesJob, voicedMs: voicedMs);
+            roleId: from,
+            continues: continuesJob,
+            voicedMs: voicedMs,
+            clientId: clientId);
       } on VoiceNothingHeard {
         rethrow;
       } catch (_) {
@@ -1912,7 +1925,8 @@ class VoiceModeController extends ChangeNotifier {
             output: _output,
             continues: continuesJob,
             voicedMs: voicedMs,
-            ownChat: _ownChat(from));
+            ownChat: _ownChat(from),
+            clientId: clientId);
       }
       if (_disposed) return turn;
       final replaced = turn.replacesJobId;
