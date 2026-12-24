@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -36,6 +37,22 @@ void main() {
     final api = ApiClient(baseUrl: 'http://bridge', client: client);
     await api.sendVoiceTurn(wav);
     expect(body, contains('name="audio"; filename="voice-turn.wav"'));
+  });
+
+  testWidgets('un Bridge colgado no deja el turno en «Mandando…» para siempre',
+      (tester) async {
+    final client = MockClient((_) => Completer<http.Response>().future);
+    final backend = ApiVoiceBackend(ApiClient(baseUrl: 'http://bridge', client: client));
+    final gaveUp = <String>[];
+    void watch(String what, Future<Object?> Function() call) =>
+        unawaited(call().then<void>((_) {}, onError: (_) => gaveUp.add(what)));
+    watch('abrir', backend.openStream);
+    watch('subir', () => backend.appendStream('s', Uint8List(2)));
+    watch('terminar', () => backend.finishStream('s', Uint8List(2)));
+    watch('grabación', () => backend.sendTurn(wav));
+    await tester.pump(const Duration(milliseconds: 10));
+    await tester.pump(const Duration(minutes: 4));
+    expect(gaveUp, unorderedEquals(['abrir', 'subir', 'terminar', 'grabación']));
   });
 
   test('«only noise» from the Bridge becomes nothing heard', () async {
