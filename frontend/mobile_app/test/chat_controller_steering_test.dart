@@ -125,7 +125,8 @@ class _SteeringApiClient extends ApiClient {
   }
 
   @override
-  Future<bool> steerJob(String jobId, String message) async {
+  Future<bool> steerJob(String jobId, String message,
+      {String? submissionId}) async {
     if (!steerAccepted) return false;
     steered.add('$jobId:$message');
     return true;

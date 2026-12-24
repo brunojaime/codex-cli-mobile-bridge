@@ -167,6 +167,37 @@ def test_service_steers_running_claude_turn_and_persists_the_message(tmp_path):
     assert latest.content == "hacé la tarea"
 
 
+def test_a_steer_whose_answer_was_lost_is_not_sent_again_by_the_queue(tmp_path):
+    from backend.app.application.services.message_outbox_service import MessageOutboxService
+
+    provider = steer_provider()
+    service, repository, _, session = _service(tmp_path, provider)
+    job = service.submit_message("hacé la tarea", session_id=session.id)
+    wait_until(lambda: job.id in provider._claude_steerers)
+    submission = "envio-perdido-0001"
+    assert service.steer_job(job.id, "usá SQLite", client_submission_id=submission)
+
+    # The phone never saw the 200 and leaves the same message in its queue.
+    queue = MessageOutboxService(
+        database_path=":memory:", message_service=service, transcriber=None
+    )
+    try:
+        queue.accept(
+            submission,
+            {"kind": "text", "message": "usá SQLite", "session_id": session.id,
+             "conversation_key": session.id},
+            None,
+        )
+        wait_until(lambda: queue.get(submission)["state"] == "accepted")
+        assert queue.get(submission)["job"]["job_id"] == job.id
+    finally:
+        queue.close()
+    wait_done(provider, job.id)
+    said = [m.content for m in repository.list_messages(session.id)
+            if m.role == ChatMessageRole.USER]
+    assert said.count("usá SQLite") == 1
+
+
 def test_service_does_not_persist_when_the_agent_cannot_take_it(tmp_path):
     provider = steer_provider()
     service, repository, _, session = _service(tmp_path, provider)
