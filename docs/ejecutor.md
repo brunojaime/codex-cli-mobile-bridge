@@ -52,6 +52,8 @@ Un Claude que ya contestó pero tiene comandos o subagentes en segundo plano sig
   mensaje recibe su propia respuesta. Sólo si correría igual: misma carpeta, modelo, permisos y freno de correcciones. Si algo
   difiere, o es un comando como `/compact`, espera su turno.
 - Detener uno de esos mensajes interrumpe sólo su respuesta. Detener el trabajo principal detiene todo, también lo de fondo.
+  Una interrupción de Claude no toca los comandos de fondo, pero sí mata a los subagentes (medido con la 2.1.355). Si hay alguno vivo, en vez
+  de interrumpir se le pide a Claude con una nota que deje ese mensaje: para en la próxima pausa entre herramientas, no en el acto.
 - Deja de escuchar `CLAUDE_BACKGROUND_LISTEN_HOURS` (24) después de lo último que pasó; desde ahí, lo nuevo espera en la cola, como
   antes. Los comandos de fondo siguen hasta terminar. A subagentes y vigilancias (Monitor) los corta Claude a los 10 minutos de cerrada
   la entrada: mientras escucha no les corre ese tope. Las tareas propias de Claude (`ambient`) no cuentan.
