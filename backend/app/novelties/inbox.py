@@ -53,7 +53,7 @@ class Inbox:
                  act: Callable[[dict], dict | None] = lambda _item: None,
                  learn: Callable[[str, dict], dict | None] = lambda _source, _row: None, cap: Callable[[], int] = lambda: DAILY_CAP,
                  offer: Callable[[dict], bool] = lambda _proposal: True, settled: Callable[[], set[tuple[str, str]]] = set,
-                 owner: Callable[..., str] = lambda role, **_: role) -> None:
+                 owner: Callable[..., str] = lambda role, **_: role, lock: threading.RLock | None = None) -> None:
         # ``owner``: de quién es el tema (docs/duenos.md). Quien entrega propone un rol según la fuente; manda la app o el cliente.
         self._owner = owner
         # ``offer``: si esta máquina puede ofrecer esa propuesta (un correo, sólo donde se pueden preparar correos).
@@ -64,7 +64,9 @@ class Inbox:
         self._db = private_db(path, SCHEMA)
         # ``learn``: la memoria mira cada novedad nueva; puede sumarle una línea («detail») o cambiar si se avisa («level»).
         self._notify, self._now, self._act, self._learn = notify, now, act, learn
-        self._lock = threading.RLock()
+        # ``lock``: el del tablero, si lo hay. Avisar escribe en el tablero y el tablero lee la bandeja: con dos candados se
+        # esperaban para siempre y Equipo dejaba de contestar (Mac, 24/12/2026).
+        self._lock = lock or threading.RLock()
 
     # -- entra ------------------------------------------------------------------
     def receive(self, body: dict) -> dict:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from datetime import timedelta
 
@@ -490,3 +491,32 @@ def test_push_goes_to_the_existing_queue_once(tmp_path):
     push_event(path, lambda: None)({"id": "n2"})
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT kind,session_id,message_id FROM bridge_push_events").fetchall() == [("novelty", "s1", "n1")]
+
+
+def test_telling_news_while_the_screen_asks_does_not_lock_both(tmp_path):
+    """Mac, 24/12/2026: el aviso tenía la bandeja y pedía el tablero; Equipo tenía el tablero y pedía la bandeja. Nadie siguió."""
+    team = Team(tmp_path)
+    team.desk.inbox.receive({"source": "gmail", "items": [row("a", title="Uno")]})
+    team.clock[0] += timedelta(minutes=11)
+    team.desk.tick()
+    team.desk.inbox.receive({"source": "gmail", "items": [row("b", title="Dos")]})
+    team.clock[0] += timedelta(minutes=11)
+    telling, asking = threading.Event(), threading.Event()
+    notify, rows = team.desk.inbox._notify, team.desk.inbox.rows
+
+    def slow_notify(notice):
+        telling.set()
+        asking.wait(0.5)  # Con la bandeja tomada, le da tiempo a la pantalla a tomar el tablero.
+        notify(notice)
+
+    def slow_rows(uids):
+        asking.set()
+        return rows(uids)
+    team.desk.inbox._notify, team.desk.inbox.rows = slow_notify, slow_rows
+    tick = threading.Thread(target=team.desk.tick, daemon=True)
+    tick.start()
+    assert telling.wait(5)
+    screen = threading.Thread(target=team.delegation.next_notice, daemon=True)
+    screen.start()
+    tick.join(5), screen.join(5)
+    assert not tick.is_alive() and not screen.is_alive()
