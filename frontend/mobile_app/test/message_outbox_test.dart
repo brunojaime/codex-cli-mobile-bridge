@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:codex_mobile_frontend/src/models/outbox_entry.dart';
@@ -313,6 +314,41 @@ void main() {
     await until(() => api.submissions.length == 2);
     expect(api.submissions.last['session_id'], 'b');
     expect(queue.entries.where((e) => e.sessionId == 'a').last.state, 'queued');
+  });
+  testWidgets('un servidor que no contesta el envío no traba la cola',
+      (tester) async {
+    var hung = true;
+    final posts = <String>[];
+    final api = ApiClient(
+        baseUrl: 'http://queue.test',
+        client: MockClient((request) async {
+          if (request.method == 'GET') return http.Response('{}', 404);
+          posts.add(request.url.path);
+          if (hung) return Completer<http.Response>().future;
+          return http.Response(
+              jsonEncode({
+                'id': 'x',
+                'state': 'accepted',
+                'job': {'job_id': 'j', 'session_id': 'a', 'status': 'pending'}
+              }),
+              202);
+        }));
+    final queue = MessageOutbox(api: api, store: MemoryStore());
+    addTearDown(queue.dispose);
+    await queue.enqueue(payload('a', 0));
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(posts.length, 1);
+    hung = false;
+    await tester.pump(const Duration(minutes: 2, seconds: 1));
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(queue.entries.single.state, 'accepted');
+    expect(posts.toSet().length, 1, reason: 'mismo identificador');
   });
   test('API uses durable endpoint, stable ID and exact audio bytes', () async {
     final seen = <http.Request>[];
