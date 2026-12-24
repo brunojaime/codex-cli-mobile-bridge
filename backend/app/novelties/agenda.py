@@ -171,6 +171,7 @@ class PendingCalendar:
         self._token: tuple[datetime, str, str] | None = None  # Hasta cuándo, clave y de qué permiso salió.
         self._seen, self._checked, self._next = "", None, None
         self._fails, self._since, self._told = 0, None, ""  # «» es «no sé»: al arrancar, la primera vuelta buena limpia lo que haya quedado.
+        self._permitted = 0
         self._status: dict = {"estado": "sin_probar", "motivo": None}
         self._lock = threading.Lock()
 
@@ -189,7 +190,9 @@ class PendingCalendar:
             if not self.active:
                 return None
             wanted, now = self._wanted(), self._now()
-            changed = _print(wanted) != self._seen
+            changed, permit = _print(wanted) != self._seen, self._permit()
+            if permit != self._permitted:  # Llegó un permiso nuevo: la espera de los intentos anteriores ya no corre.
+                self._permitted, self._next = permit, None
             if self._next and now < self._next or not self._next and not changed and self._checked and now - self._checked < RECHECK:
                 return None
             try:
@@ -201,6 +204,12 @@ class PendingCalendar:
             self._status = {"estado": "funciona", "motivo": None, "eventos": len(wanted)}
             self._tell(None)
             return done
+
+    def _permit(self) -> int:
+        try:
+            return Path(self._access).expanduser().stat().st_mtime_ns
+        except OSError:
+            return 0
 
     def _wanted(self) -> dict[str, dict]:
         clients = self._config().get("duenos")
