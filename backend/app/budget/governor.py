@@ -242,9 +242,9 @@ class Governor:
         return self._budget.auto_today + self._budget.released
 
     def _fits(self, item: dict, room: float) -> bool:
-        """Entra en lo que queda. Lo que no entraría ni con el día entero arranca con casi todo el día libre, se frena al terminarse y sigue mañana."""
+        """Entra en lo que queda. Lo que no entraría ni con el día entero arranca con media jornada libre, se frena al terminarse y sigue mañana."""
         need = self.estimate(item)
-        return need <= room or need > self._day() and room >= max(1.0, .75 * self._day())
+        return need <= room or need > self._day() and room >= max(1.0, self._share(item))
 
     def change(self, id: str, action: str) -> dict:
         with self._lock:
