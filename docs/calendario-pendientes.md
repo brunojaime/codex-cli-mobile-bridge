@@ -31,6 +31,14 @@ memoria.sqlite3 ──(cada 20 s: ¿cambió algo?)──→ agenda.py ──comp
 lo puede ni leer. Se da desde `nienfos-conectores autorizar` y queda en `~/.private/nienfos-conectores/calendario-pendientes.json`. Comparte cliente de
 Google con Drive, Gmail y Search Console: **no revocarlo suelto en Google**. Para apagarlo alcanza la configuración.
 
+## Quién lo ve
+
+Lo tiene bjaime@nienfos.com y está compartido sólo con la cuenta personal de Bruno (la del teléfono), con «Ver todos los detalles del evento»: no edita ni
+administra, y no es público. Se compartió a mano desde Google Calendar en la web porque el permiso del programa no alcanza para compartir. En la cuenta
+personal está en «Otros calendarios», en naranja; el color es de cada cuenta. Si se crea otro calendario, hay que volver a compartirlo y ponerle color.
+
+En el teléfono: Google Calendar → ☰ → tildar «Nienfos pendientes». Si no está: ☰ → Configuración → «Nienfos pendientes» (o «Mostrar más») → Sincronización.
+
 ## Encender, apagar y mirar
 
 En `~/.config/codex-bridge/novedades.json`: `"calendario_pendientes": {"activo": true}`. Sin eso no existe. Se relee solo; apagarlo deja el calendario como
