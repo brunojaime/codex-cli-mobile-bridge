@@ -624,6 +624,19 @@ def test_a_full_factory_is_a_wait_that_does_not_stop_the_searches(tmp_path):
     assert d.item(id)["state"] == RUNNING and "van de a uno" in d.hunt.status()["enlatados"]["espera"]
 
 
+def test_what_the_factory_already_took_is_picked_up_even_when_it_is_full(tmp_path):
+    """Pasó el 24/12: lo tomó, la respuesta no se entendió y la fábrica quedó llena con ese mismo."""
+    d = Night(tmp_path, used=40, started=40)
+    shop = Workshop(d)
+    d.hunt.deliver(delivery(d.search(), canned()))
+    id = d.hunt._rows("SELECT id FROM ideas")[0]["id"]
+    shop.busy, shop.ideas["idea-20261224-0001"] = True, {"id": "idea-20261224-0001", "clave": id, "status": "researching", "sesiones": []}
+    run = shop.run
+    shop.run = d.hunt.factory._run = lambda host, command, feed="": json.dumps({"id": "idea-20261224-0001"}) if command == "pedir" else run(host, command, feed)
+    d.tick(), d.tick()
+    assert d.item(id)["state"] == RUNNING and d.item(id)["delegation"] == "idea-20261224-0001" and len(shop.ideas) == 1
+
+
 def test_a_factory_that_fills_up_at_the_last_moment_is_not_a_failure(tmp_path):
     d = Night(tmp_path, used=40, started=40)
     shop = Workshop(d)
