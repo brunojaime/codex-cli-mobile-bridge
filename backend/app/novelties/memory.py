@@ -169,6 +169,12 @@ class Memory:
         return [dict(r) | {"mine": bool(r["mine"])} for r in rows
                 if not said or said & (words(r["who"]) | words(r["to_whom"]) | words(r["what"]) | words(r["origin"]))]
 
+    def dated(self) -> list[dict]:
+        """Todo lo que tiene fecha, abierto o cumplido, sin límite de antigüedad: es lo que muestra el calendario (agenda.py)."""
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM commitments WHERE due IS NOT NULL AND state IN (?,?) ORDER BY due, created", (OPEN, DONE)).fetchall()
+        return [dict(r) | {"mine": bool(r["mine"])} for r in rows]
+
     def concerning(self, names: list[str]) -> list[dict]:
         """Los compromisos abiertos con esas personas o de esa reunión. Por el nombre de la persona o por de dónde salió, nunca por
         palabras que están en todos lados («WhatsApp», «web») ni por los nombres del equipo: así no se mezclan clientes."""

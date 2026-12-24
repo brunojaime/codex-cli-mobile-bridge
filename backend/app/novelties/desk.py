@@ -25,6 +25,7 @@ from typing import Callable
 from backend.app.application.services.role_connectors import ConnectorError, parse_at, read_access
 from backend.app.application.services.voice_delegation_service import WORKING
 from backend.app.budget.governor import RULES as BUDGET_RULES
+from backend.app.novelties.agenda import RULES as AGENDA_RULES
 from backend.app.novelties.hunt import RULES as HUNT_RULES
 from backend.app.novelties.radar import RULES as RADAR_RULES
 from backend.app.novelties.dates import ART, friendly
@@ -202,6 +203,7 @@ class NoveltyDesk:
         self.radar = None  # El radar tecnológico, si está configurado.
         self.hunt = None  # La búsqueda propia (hunt.py), si está configurada.
         self.fixes = None  # Las fallas que se corrigen solas (fixes.py), si está configurado.
+        self.agenda = None  # Los compromisos con fecha en Google Calendar (agenda.py), si está configurado.
         self.budget = None  # El regulador (backend/app/budget), si está configurado.
         self._scout: tuple[datetime | None, dict] = (None, {})
 
@@ -256,6 +258,7 @@ class NoveltyDesk:
 
     def rules(self, url: str, role: str) -> str:
         return RULES.format(url=url, role=role) + "\n" + MEMORY_RULES.format(url=url, role=role) + (
+            "\n" + AGENDA_RULES.format(url=url) if self.agenda is not None and self.agenda.active else "") + (
             "\n" + BUDGET_RULES.format(url=url, role=role) if self.budget is not None and self.budget.active else "") + (
             "\n" + RADAR_RULES.format(url=url, role=role) if self.radar is not None and self.radar.active else "") + (
             "\n" + HUNT_RULES.format(url=url, role=role) if self.hunt is not None and self.hunt.active else "") + (

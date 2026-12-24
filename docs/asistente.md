@@ -37,6 +37,8 @@ Reglas que no dependen del modelo:
 - Corregir, cerrar, reabrir y borrar piden que lo último que dijo Bruno en esa charla lo pida con palabras de esa acción
   (409 si no). Un «sí, dale» suelto no alcanza: el rol tiene que pedirle que lo diga.
 
+Lo que tiene fecha se ve además en el Google Calendar de Bruno: [calendario-pendientes.md](calendario-pendientes.md).
+
 ## Lo que ya está hecho
 
 Una pasada por día (`closing.py`, sin modelo, a la mañana) cruza cada compromiso abierto y cada decisión que espera a
