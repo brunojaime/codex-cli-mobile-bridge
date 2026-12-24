@@ -34,7 +34,7 @@ Google con Drive, Gmail y Search Console: **no revocarlo suelto en Google**. Par
 ## Encender, apagar y mirar
 
 En `~/.config/codex-bridge/novedades.json`: `"calendario_pendientes": {"activo": true}`. Sin eso no existe. Se relee solo; apagarlo deja el calendario como
-estaba. `GET /voice/commitments/calendario` dice si está al día.
+estaba. Un permiso nuevo se usa en el momento. El color lo pone Google (contesta 401 al cambiarlo con este permiso): se cambia desde Google Calendar. `GET /voice/commitments/calendario` dice si está al día.
 
 Qué calendario es quedó en `calendario-pendientes.json`, al lado de la memoria. Si dice `creando`, se cortó justo al crearlo: mirar en Google si «Nienfos
 pendientes» existe; si no, vaciar el archivo (`{}`) y se crea; si existe, poner `{"id": "<ID del calendario>"}`. Vaciarlo también sirve para volver a
