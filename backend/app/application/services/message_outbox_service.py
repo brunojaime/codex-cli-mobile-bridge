@@ -15,6 +15,8 @@ import sqlite3
 import threading
 from typing import Any
 
+from backend.app.application.services.message_service import MaintenanceModeError
+from backend.app.bridge_work import track
 from backend.app.domain.entities.codex_options import CodexRunOptions
 
 
@@ -190,11 +192,16 @@ class MessageOutboxService:
                 )
                 self._db.commit()
                 self._active += 1
-                self._pool.submit(self._process, dict(row))
+                self._pool.submit(self._deliver, dict(row))
+
+    def _deliver(self, row):
+        with track("entrega de un mensaje"):
+            self._process(row)
 
     def _process(self, row):
         submission_id = row["id"]
         submitting = False
+        delay = 0.0
         try:
             payload = json.loads(row["payload"])
             self._validate(payload)
@@ -243,6 +250,15 @@ class MessageOutboxService:
             with self._lock:
                 self._complete(submission_id, job)
                 self._db.commit()
+        except MaintenanceModeError:
+            # El Bridge está por reiniciarse y no llegó a tomarlo: sigue en la fila.
+            delay = 2.0
+            with self._lock:
+                self._db.execute(
+                    "UPDATE message_intake SET state='queued' WHERE id=?",
+                    (submission_id,),
+                )
+                self._db.commit()
         except Exception as exc:
             # Before submission, retrying is safe. After it began, reconcile or
             # stop rather than risk duplicate execution after an ambiguous error.
@@ -263,7 +279,12 @@ class MessageOutboxService:
         finally:
             with self._lock:
                 self._active -= 1
-            self.wake()
+            if delay:
+                timer = threading.Timer(delay, self.wake)
+                timer.daemon = True
+                timer.start()
+            else:
+                self.wake()
 
     def _recover_submission(self, submission_id):
         try:

@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.api.routes import ensure_dev_stage_chat_run, get_container, router
+from backend.app.bridge_work import BridgeWorkMiddleware
 from backend.app.api.objective_team_routes import router as objective_team_router
 from backend.app.api.quality_routes import router as quality_router
 from backend.app.api.relevo_routes import router as relevo_router
@@ -86,6 +87,7 @@ def _configure_middleware(app: FastAPI, container: AppContainer) -> None:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(BridgeWorkMiddleware)
 
 
 def _configure_exception_handlers(app: FastAPI) -> None:
@@ -189,6 +191,10 @@ def _configure_background_workers(app: FastAPI, container: AppContainer) -> None
             work_task.cancel()
             with suppress(asyncio.CancelledError):
                 await work_task
+
+    @app.on_event("startup")
+    async def resume_agents() -> None:
+        await asyncio.to_thread(container.message_service.resume_jobs)
 
     @app.on_event("startup")
     async def resume_message_outbox() -> None:

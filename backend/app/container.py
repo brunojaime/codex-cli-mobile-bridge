@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from dataclasses import dataclass
@@ -55,8 +56,10 @@ from backend.app.domain.repositories.chat_repository import (
     PersistenceDiagnosticIssue,
 )
 from backend.app.infrastructure.config.settings import Settings
-from backend.app.infrastructure.execution.base import ExecutionProvider
+from backend.app.domain.entities.job import JobStatus
+from backend.app.infrastructure.execution.base import ExecutionProvider, ExecutionSnapshot
 from backend.app.infrastructure.execution.lambda_provider import LambdaExecutionProvider
+from backend.app.infrastructure.execution.detached import Spool
 from backend.app.infrastructure.execution.local_provider import LocalExecutionProvider
 from backend.app.domain.ai_runtime import AiRuntimePolicy
 from backend.app.infrastructure.execution.agent_cli import AgentCli
@@ -166,6 +169,8 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         persistence_startup_issue = _persistence_startup_issue_from_exception(exc)
         repository = UnavailableChatRepository(persistence_startup_issue)
     provider = _build_execution_provider(resolved_settings)
+    if persistence_startup_issue is None:
+        _recover_agents(provider, repository)
     audio_transcriber = _build_audio_transcriber(resolved_settings)
     speech_synthesizer = _build_speech_synthesizer(resolved_settings)
     message_service = MessageService(
@@ -407,6 +412,34 @@ def _agent_cli(settings: Settings) -> AgentCli:
     return AgentCli(_ai_policy(settings), settings.codex_command, settings.claude_command, settings.claude_permission_mode)
 
 
+def _build_spool(settings: Settings) -> Spool | None:
+    """Las carpetas de los agentes que corren aparte; también con la opción apagada si quedó alguno."""
+    if settings.effective_backend_mode == "lambda" or settings.chat_store_backend != "sqlite":
+        return None
+    root = Path(settings.agent_executor_dir or Path(settings.chat_store_path).parent / "agentes").expanduser().resolve()
+    if not settings.agent_executor and not root.exists():
+        return None
+    return Spool(root, launching=settings.agent_executor, orphan_seconds=settings.agent_executor_orphan_minutes * 60)
+
+
+def _recover_agents(provider: ExecutionProvider, repository: ChatRepository) -> None:
+    """Antes que nadie pregunte por un trabajo: el que no se retoma figura como perdido."""
+    active = {JobStatus.PENDING, JobStatus.RUNNING}
+    try:
+        stored = {
+            job.id: ExecutionSnapshot(
+                job_id=job.id, status=job.status, response=job.response, error=job.error,
+                provider_session_id=job.provider_session_id, phase=job.phase,
+                latest_activity=job.latest_activity, activities=list(job.activities or []),
+            )
+            for job in repository.list_jobs(statuses=active)
+        }
+    except Exception:
+        logging.getLogger("ejecutor").exception("no pude leer los trabajos guardados: no se retoma ninguno")
+        return
+    provider.recover(stored)
+
+
 def _build_execution_provider(settings: Settings) -> ExecutionProvider:
     policy = _ai_policy(settings)
     if settings.effective_backend_mode == "lambda":
@@ -431,6 +464,7 @@ def _build_execution_provider(settings: Settings) -> ExecutionProvider:
         default_reasoning_effort=(policy.effort if settings.ai_provider != "auto" else settings.codex_reasoning_effort),
         workdir=settings.codex_workdir,
         timeout_seconds=settings.execution_timeout_seconds,
+        spool=_build_spool(settings),
     )
 
 
