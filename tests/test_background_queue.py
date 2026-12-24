@@ -416,3 +416,18 @@ def test_an_answer_already_given_is_kept_if_claude_dies(direct):
     direct.provider._processes[job].kill()
     done = direct.done(guest)
     assert done.status.value == "completed" and done.response.startswith("extra: uno")
+
+
+@pytest.mark.parametrize("wait", ["DEMORA=60", "PIDE"], ids=["trabajando", "pidiendo-permiso"])
+def test_stopping_a_message_does_not_kill_the_subagents(bridge, wait):
+    """Una interrupción corta también a los subagentes de fondo (visto con Claude real): se le pide que lo deje."""
+    bridge.start()
+    job = bridge.say(script(bridge, "SUBAGENTE TOOL=0.1 BG=6"))
+    bridge.until(lambda: "herramienta lista" in (bridge.job(job["job_id"])["response"] or ""), what="la primera respuesta")
+    guest = queue(bridge, job["session_id"], f"me arrepentí {wait}")
+    bridge.until(lambda: bridge.job(guest)["status"] == "running", what="que lo tome")
+    time.sleep(.3)
+    assert bridge.post(f"/jobs/{guest}/cancel")["status"] == "cancelled"
+    assert bridge.finished(queue(bridge, job["session_id"], "mejor esto"), 4)["response"] == "extra: mejor esto"
+    assert bridge.finished(job["job_id"])["response"] == "herramienta lista\n\nterminó lo de fondo"
+    assert "FONDO CORTADO" not in heard(bridge) and bridge.job(guest)["status"] == "cancelled"

@@ -23,6 +23,10 @@ ANSWER_SECONDS = 180.0  # Claude answers queued input right after a result: long
 NOTICE_SECONDS = 20.0   # The last background task ended: Claude normally opens a turn to tell what happened.
 RETRY_SECONDS = 30.0     # A queued message could not be written.
 SILENCE_SECONDS = 1800.0  # A later turn that says nothing at all for this long is not a turn: tools report every 30 s.
+STOP_NOTE = (
+    "El usuario detuvo este pedido: «{asked}». No sigas con él ni deshagas nada. Las tareas de fondo siguen como están. "
+    "Si después agregó otra cosa, atendé eso; si no, contestá sólo: Detenido."
+)
 
 
 class _Turn:
@@ -59,6 +63,7 @@ def run_claude(
     process = None
     main = _Turn(job_id)
     guest: _Guest | None = None
+    hush: _Turn | None = None  # Claude is only answering a stop note: that is for nobody.
     input_state = {"closing": False, "timer": None}
     errors = []
     reader_errors = []
@@ -103,11 +108,13 @@ def run_claude(
         pipe_lock = threading.Lock()
         # uuid -> text of steering messages Claude has not consumed yet.
         pending_steers: dict[str, str] = {}
-        # Of those, the ones the journal being re-read has not reached yet.
+        # Notes that ask Claude to drop a stopped message; what it says about them is for nobody.
+        stop_notes: set[str] = set()
+        # Of those steers, the ones the journal being re-read has not reached yet.
         ahead: set[str] = set()
         # What decides if the input stays open: is Claude in a turn, did it answer the
         # request, which background tasks are alive and since when nothing happens.
-        flow = {"busy": True, "taken": False, "answered": False, "tasks": 0, "notice": False, "since": time.time(), "heard": time.monotonic()}
+        flow = {"busy": True, "taken": False, "answered": False, "tasks": 0, "agents": False, "steered": False, "notice": False, "since": time.time(), "heard": time.monotonic()}
         detached = isinstance(process, DetachedProcess)
         if adopted:
             # What a previous Bridge sent counts from the start: an answer it is
@@ -125,7 +132,7 @@ def run_claude(
 
         def speaker():
             """The job Claude is answering right now."""
-            return guest if guest is not None and guest.seen else main
+            return guest if guest is not None and guest.seen else hush or main
 
         def owner(event):
             """The job an event belongs to: what a subagent does stays with whoever launched it."""
@@ -198,6 +205,16 @@ def run_claude(
                     pending_steers.pop(steer_id, None)
                 return accepted
 
+        def steer_taken(steer_id):
+            nonlocal guest, hush
+            pending_steers.pop(steer_id, None)
+            flow["steered"] = True
+            hush = None
+            if guest is not None and guest.seen and (guest.job_id is None or provider._is_cancelled(guest.job_id)):
+                # What was added to a stopped message is answered in the main job, not where nobody reads.
+                provider.leave(guest.job_id)
+                guest = None
+
         def mark_consumed(event):
             """Claude took one of the messages it had waiting."""
             blocks = (event.get("message") or {}).get("content")
@@ -206,10 +223,16 @@ def run_claude(
                 for block in (blocks if isinstance(blocks, list) else [])
                 if isinstance(block, dict) and block.get("type") == "text"
             ]
+            nonlocal guest, hush
             boarded = None
             with stdin_lock:
+                if event.get("uuid") in stop_notes:
+                    stop_notes.discard(event["uuid"])
+                    if not flow["steered"] and speaker() is main:  # The stopped answer ended first: this is a turn of its own.
+                        hush = _Turn(None)
+                    return
                 if event.get("uuid") in pending_steers:
-                    pending_steers.pop(event["uuid"], None)
+                    steer_taken(event["uuid"])
                     return
                 if guest is not None and not guest.seen and (
                     event.get("uuid") == guest.input_id or guest.text in texts
@@ -219,7 +242,7 @@ def run_claude(
                 else:
                     for steer_id, text in list(pending_steers.items()):
                         if text in texts:
-                            pending_steers.pop(steer_id, None)
+                            steer_taken(steer_id)
                             return
             if boarded is None:
                 if event.get("isReplay"):
@@ -240,21 +263,41 @@ def run_claude(
         def interrupt(queued):
             """Stop only the answer in progress: the process and its background tasks go on."""
             interrupt_id = f"interrupt-{queued}"
+            meta = {"kind": "interrupt", "job_id": queued}
+            note = flow["agents"]
+            if note:
+                # A real interrupt also kills the background subagents (measured with 2.1.355), but not the
+                # commands. With subagents alive Claude is asked to drop it, at its next pause between tools.
+                note_id = str(uuid5(NAMESPACE_OID, interrupt_id))
+                stopped = guest
+                asked = stopped.text.split("User message:\n")[-1].split("\n\nBridge handoff context")[0].strip() if stopped is not None else ""
+                text = STOP_NOTE.format(asked=asked[:200])
+                meta["note"] = note_id
+                order = {
+                    "type": "user",
+                    "uuid": note_id,
+                    "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+                }
+            else:
+                order = {"type": "control_request", "request_id": interrupt_id, "request": {"subtype": "interrupt"}}
             try:
                 with stdin_lock:
                     if guest is None or guest.queued != queued:
                         return  # Already answered: what Claude is doing now is something else.
-                    write(
-                        json.dumps({"type": "control_request", "request_id": interrupt_id, "request": {"subtype": "interrupt"}}) + "\n",
-                        id=interrupt_id,
-                        meta={"kind": "interrupt", "job_id": queued},
-                    )
+                    if note and not (detached and interrupt_id in process.inputs):
+                        stop_notes.add(note_id)
+                    write(json.dumps(order) + "\n", id=interrupt_id, meta=meta)
             except (OSError, ValueError):
                 pass
+            if note:
+                provider.deny_interactions(queued)  # Waiting for a permission it would not read the note.
 
         def take_result(event):
-            nonlocal guest
+            nonlocal guest, hush
             turn = speaker()
+            if turn is hush and (event.get("origin") or {}).get("kind") == "task-notification":
+                turn = main  # The note came in while it was telling what the background did.
+            hush = None
             turn.results.append(event)
             if str(event.get("result") or "").strip():
                 turn.live["prefix"] += str(event["result"]).strip() + "\n\n"
@@ -263,8 +306,8 @@ def run_claude(
                 # A resumed chat first closes the tasks its last process left behind,
                 # with an empty result that does not answer the request.
                 flow["answered"] = True
-            quiet(busy=False)
-            if turn is main:
+            quiet(busy=False, steered=False)
+            if turn is not guest:
                 return
             with stdin_lock:
                 if any(steer_id not in ahead for steer_id in pending_steers) and not (
@@ -475,6 +518,9 @@ def run_claude(
                     if delivered and (guest is None or guest.input_id != item["id"]):
                         guest = _Guest(meta["job_id"], item["id"], meta["text"])
             elif meta.get("kind") == "interrupt":
+                if meta.get("note") and delivered:
+                    with stdin_lock:
+                        stop_notes.add(meta["note"])
                 if provider.has_job(meta["job_id"]):
                     provider.mark_cancelled(meta["job_id"])
             elif meta.get("kind") == "control":
@@ -641,7 +687,7 @@ def run_claude(
                                     ),
                                 )
                     elif kind == "user":
-                        if event.get("isReplay") or pending_steers or guest is not None:
+                        if event.get("isReplay") or pending_steers or stop_notes or guest is not None:
                             mark_consumed(event)
                         turn = owner(event)
                         blocks = (event.get("message") or {}).get("content")
@@ -695,7 +741,9 @@ def run_claude(
                     elif kind == "system" and event.get("subtype") == "background_tasks_changed":
                         # The whole list of what is alive in the background, each time it changes.
                         # Ambient ones are Claude's own housekeeping and never end.
-                        alive = sum(not task.get("ambient") for task in event.get("tasks") or [])
+                        tasks = [task for task in event.get("tasks") or [] if not task.get("ambient")]
+                        alive = len(tasks)
+                        flow["agents"] = any(task.get("task_type") != "local_bash" for task in tasks)
                         quiet(tasks=alive, notice=not alive and bool(flow["tasks"]) and not flow["busy"])
                         settle()
                     elif kind == "system":
