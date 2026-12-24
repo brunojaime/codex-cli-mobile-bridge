@@ -36,15 +36,23 @@ opción y después reiniciar con `scripts/restart_when_idle.sh … --wait-detach
 
 Un agente aparte nunca queda suelto: se detiene al vencer su límite de tiempo, a los 60 minutos sin Bridge, y
 a los 90 segundos si terminó su turno y nadie lo recoge. Detener, permisos, preguntas y mensajes agregados en
-marcha funcionan igual.
+marcha funcionan igual. Con el disco lleno también se los puede detener, aunque la base no conteste.
+
+Un agente no puede darse un permiso, cambiar el modo de permisos ni hablarle a un rol como si fuera Bruno: si el pedido sale de un
+proceso que desciende de un agente de este Bridge, contesta 403 (`api/owner_device.py`, `agent_behind`). Agrega unos 50 ms a esos
+pedidos. No reconoce a un proceso que el agente haya soltado del todo ni a uno que entre por la red privada: es un cinturón más, no
+una pared.
 
 ## Reinicios
 
 `GET /maintenance/drain` informa por separado:
 
 - `active_job_count`: lo que un reinicio cortaría. Es lo único que esperan los scripts y los instaladores.
-- `detached_job_count`: los que siguen solos.
+- `detached_job_count`: los que siguen solos. Tampoco los pausa el regulador mientras se espera el reinicio.
 - `unknown_blockers`: lo que todavía pasa dentro del Bridge (un pedido a medio atender, un título, una entrega).
+
+Con el disco lleno el Bridge no llega a arrancar: launchd insiste y vuelve solo cuando hay lugar. Los agentes aparte siguen hasta
+`AGENT_EXECUTOR_ORPHAN_MINUTES`.
 
 ## Pruebas
 

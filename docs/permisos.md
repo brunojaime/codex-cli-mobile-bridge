@@ -12,7 +12,7 @@ Un agente que pide algo queda parado hasta la respuesta. El Bridge que tiene a E
 El texto es la descripción que mandó el agente más marcas por reglas fijas («borra archivos», «publica», «producción»…). Las marcas
 orientan; no deciden nada.
 
-**Nada se concede solo.** Si nadie contesta el permiso de un trabajo mandado a ejecutar, a los 10 minutos el agente sigue con otra
+**Nada se concede solo**, tampoco si lo pide un agente por la terminal: contesta 403 ([ejecutor](ejecutor.md)). Si nadie contesta el permiso de un trabajo mandado a ejecutar, a los 10 minutos el agente sigue con otra
 parte sin ese permiso («Siguió sin tu respuesta», 24 horas en Pendientes). En un chat que abrió Bruno, espera.
 
 ```

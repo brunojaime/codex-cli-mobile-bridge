@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,6 +20,7 @@ from backend.app.novelties.detector import private_db, utcnow
 from backend.app.novelties.drafts import MAIL
 from backend.app.novelties.model import COMING, FACTS, LEVELS, LOG, MISSING, NORMAL, URGENT, clean, iso
 
+log = logging.getLogger("novedades")
 ROLES = ("encargado", "vendedora", "tesorero", "ingeniera")
 NEVER, ALWAYS, USUAL = "nunca", "siempre", "normal"
 GATHER = timedelta(minutes=10)
@@ -187,17 +189,24 @@ class Inbox:
         with self._lock:
             now = self._now()
             here = now.astimezone(ART)
-            out = [self._tell(role, self._untold(role, URGENT), URGENT, now) for role in ROLES]
+            out = [self._try(role, self._untold(role, URGENT), URGENT, now) for role in ROLES]
             for role in ROLES:
                 rows = self._untold(role, NORMAL)
                 rings = any(r["always"] for r in rows) and WAKE <= here.hour < SLEEP and self._count(here) < self._cap()
                 if rings or rows and now - datetime.fromisoformat(rows[0]["created"]) >= GATHER:
-                    out.append(self._tell(role, rows, NORMAL, now, rings=rings))
+                    out.append(self._try(role, rows, NORMAL, now, rings=rings))
             self._clean(now)
             return [n for n in out if n]
 
     def _untold(self, role: str, level: str) -> list:
         return self._db.execute("SELECT * FROM items WHERE told_at IS NULL AND role=? AND level=? ORDER BY created, rowid", (role, level)).fetchall()
+
+    def _try(self, role: str, rows: list, level: str, now: datetime, **more) -> dict | None:
+        try:
+            return self._tell(role, rows, level, now, **more)
+        except Exception:  # noqa: BLE001 - lo de un rol no calla a los demás; queda para la próxima.
+            log.exception("aviso de %s", role)
+            return None
 
     def _tell(self, role: str, rows: list, level: str, now: datetime, *, rings: bool = True) -> dict | None:
         if not rows:
