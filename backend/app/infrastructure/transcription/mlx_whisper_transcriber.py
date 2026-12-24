@@ -7,6 +7,7 @@ from pathlib import Path
 from backend.app.infrastructure.transcription.base import (
     AudioTranscriberStatus,
     AudioTranscriptionError,
+    TranscribedText,
 )
 from backend.app.infrastructure.transcription.faster_whisper_transcriber import (
     FasterWhisperAudioTranscriber,
@@ -105,4 +106,16 @@ class MlxWhisperAudioTranscriber(FasterWhisperAudioTranscriber):
         transcript = str(result.get("text") or "").strip()
         if not transcript:
             raise AudioTranscriptionError("Local MLX Whisper returned an empty transcript.")
+        return _with_confidence(transcript, result.get("segments") or [])
+
+
+def _with_confidence(transcript: str, segments: list[dict]) -> str:
+    """The best window decides: one bad stretch does not spoil a long turn."""
+    try:
+        return TranscribedText(
+            transcript,
+            avg_logprob=max(float(segment["avg_logprob"]) for segment in segments),
+            temperature=min(float(segment["temperature"]) for segment in segments),
+        )
+    except (KeyError, TypeError, ValueError):
         return transcript

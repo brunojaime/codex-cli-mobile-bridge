@@ -45,6 +45,35 @@ el umbral (`test/voice_activity_test.dart`, «the old volume threshold…»).
   mano pasa siempre. `VOICE_MODE_SPEECH_GUARD=false` lo apaga.
 - APK: librerías nativas sólo `arm64-v8a` y `x86_64` (teléfono y emulador).
 
+## Frases que nadie dijo, con el micrófono abierto (24/12/2026)
+
+Con Bruno callado llegaron al rol «Así veamos.» y un texto roto terminado en «antically».
+
+- **Causa**: el teléfono creyó oír voz, el Bridge no encontró nada (0 ms) y transcribía igual; sólo frenaba una lista de
+  frases conocidas. Con ruido Whisper inventa también frases que no están en ninguna lista. Los registros lo confirman para
+  el segundo mensaje. Del primero no quedaron números: el Bridge encontró al menos 200 ms de algo parecido a una voz.
+- **No fue el altavoz**: el aviso leído antes del primero termina en «…envié mensajes» y se transcribe así, nunca como
+  «Así veamos»; durante el segundo no sonaba nada.
+- **Ahora** se mira la seguridad que informa el propio Whisper. Si el Bridge no encontró voz, tiene que estar seguro
+  (`avg_logprob` ≥ -0,9 y temperatura ≤ 0,4). Si la encontró, sólo se descarta cuando falló en todos los intentos. Un texto
+  corto con caracteres rotos se descarta siempre. La app muestra «No escuché nada» y sigue escuchando.
+- **Queda anotado** en `voice-drops.jsonl` (sin texto ni audio) lo descartado (`transcript_unsure`, `transcript_broken`) y
+  lo que pasó con menos de 0,6 s de voz (`brief_kept`), para poder ubicar la causa si vuelve a pasar.
+
+Sólo con la transcripción de la Mac (`mlx_whisper`), que es la que informa esa seguridad; las demás siguen como antes, salvo
+el texto roto.
+
+Medido con un Bridge aislado y la transcripción real, mandando los audios como el teléfono (ruido de fondo y frases de hasta
+2 s, sacados de notas de voz reales, con el teléfono diciendo que oyó 864 ms de voz en cada ruido):
+
+| | Antes | Ahora |
+|---|---|---|
+| 46 ruidos: frases inventadas que llegaron al rol | 5 | 0 |
+| 36 frases reales: llegaron al rol | 30 de 30 probadas | 35 de 36 |
+
+La que falta es «Volvamos al estado.», que antes llegaba como «Molamba talented». Límites: el ruido no es el de aquella
+charla, cuyo audio no se guardó, y un murmullo o la voz de otra persona cerca sigue contando como voz.
+
 ## Pruebas
 
 - `flutter test test/voice_activity_test.dart test/voice_mode_controller_test.dart`
