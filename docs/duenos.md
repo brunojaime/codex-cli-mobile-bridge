@@ -61,3 +61,5 @@ python3 scripts/devolver_duenos.py ~/BridgeProd/.data --aplicar  # guarda copia 
 ```
 
 Pruebas: `tests/test_topic_owner.py`.
+
+El [resumen único](resumen.md) junta lo de todos, pero no cambia el dueño: al profundizar o decidir, contesta el rol de ese tema.

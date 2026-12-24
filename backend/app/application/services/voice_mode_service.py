@@ -58,6 +58,15 @@ from backend.app.application.services.voice_decision_options import (  # noqa: E
     strip_options,
 )
 from backend.app.domain.topic_owner import MANAGER, SHARED  # noqa: E402
+from backend.app.application.services.voice_briefing import (
+    DECIDE,
+    DECIDE_CLOSE,
+    DECIDE_RULES,
+    DEEPEN_RULES,
+    asks_for_news,
+    is_briefing,
+    opens_only,
+)
 from backend.app.application.services.voice_delegation_service import (  # noqa: E402
     NEWS,
     ROLE_NAMES,
@@ -300,14 +309,14 @@ SPLIT_TOPICS = {
 RESULT_RULES = {
     "auto": (
         "Llegó el resultado de una ejecución tuya. Contáselo a Bruno ahora, "
-        "aunque estuvieran hablando de otra cosa: arrancá con «Me llegó lo de "
-        "{project}» y en pocas frases decile qué hizo, qué falta y si tiene que "
+        "aunque estuvieran hablando de otra cosa: arrancá nombrando el tema en "
+        "palabras simples (no la carpeta) y en pocas frases decile qué hizo, qué falta y si tiene que "
         "decidir algo. Analizalo con criterio propio, no lo repitas entero. Si "
         "quedó algo abierto de lo que venían hablando, retomalo al final."
     ),
     "semi": (
         "Le preguntaste a Bruno si quería ver el resultado de una ejecución tuya "
-        "y dijo que sí. Arrancá con «Me llegó lo de {project}» y en pocas "
+        "y dijo que sí. Arrancá nombrando el tema en palabras simples (no la carpeta) y en pocas "
         "frases decile qué hizo, qué falta y si tiene que decidir algo. "
         "Analizalo con criterio propio, no lo repitas entero."
     ),
@@ -450,6 +459,7 @@ class VoiceTurn:
 
 # -- Android Auto: respuestas pedidas desde el auto -----------------------------------
 CAR_ORIGIN = "car"
+LOCAL_JOB = "voz-local-"  # Turnos que contesta el Bridge sin pasar por un rol.
 CAR_JOBS_KEPT = 50
 
 
@@ -520,6 +530,18 @@ class VoiceModeService:
         self._submissions: dict[str, threading.Lock] = {}
         # Sesiones de cada rol anteriores al registro de `history_sessions`.
         self._found_sessions: dict[str, list[str]] | None = None
+        if delegation is not None:
+            delegation.briefing.last_said = lambda: self._load_state().get("last_at")
+            delegation.briefing.teller = self._talking_role
+
+    def _talking_role(self) -> str | None:
+        """Con quién viene hablando Bruno."""
+        state = self._load_state()
+        try:
+            recent = self._now() - datetime.fromisoformat(state.get("last_at") or "") <= CONTINUITY_WINDOW
+        except ValueError:
+            return None
+        return state.get("last_role") if recent and role_by_id(state.get("last_role")) else None
 
     @property
     def delegation(self):
@@ -540,6 +562,8 @@ class VoiceModeService:
     def attach_news(self, desk) -> None:
         self._news = desk
         desk.can_mail = self._mails is not None
+        if self._delegation is not None:
+            self._delegation.briefing.news = desk
 
     def any_role_session(self) -> str | None:
         """Una charla de Equipo existente: el aviso al teléfono necesita apuntar a un chat."""
@@ -547,12 +571,22 @@ class VoiceModeService:
         return next((sessions[r.id] for r in VOICE_ROLES if sessions.get(r.id)
                      and self._message_service.get_session(sessions[r.id]) is not None), None)
 
-    def news_order(self, role_id: str | None) -> None:
-        """Confirmar o deshacer una novedad pide el mismo sí explícito que una ejecución."""
+    def news_order(self, role_id: str | None, uid: str | None = None) -> None:
+        """Confirmar o deshacer una novedad pide el mismo sí explícito que una ejecución, y que se sepa a cuál."""
         _, session_id = self._role_session_for(role_id)
         if session_id is None:
             raise PermissionError("Bruno no dijo que sí: preguntáselo primero.")
         self._check_order(session_id, force=False)
+        if uid:
+            self._check_yes(f"n:{uid}", session_id, role_id)
+
+    def _check_yes(self, target: str, session_id: str | None, role_id: str | None) -> None:
+        """Un «sí» suelto vale para una sola decisión: la que su dueño le puso adelante."""
+        if self._delegation is None or not session_id:
+            return
+        said = self._last_bruno_words(session_id)
+        role = role_by_id(role_id) or role_by_id(DEFAULT_ROLE_ID)
+        self._delegation.briefing.check_yes(target, said, role.id, mark=self._last_bruno_mark(session_id))
 
     def news_preference(self, role_id: str | None) -> None:
         """Dejar de avisar algo también lo decide Bruno, no un mensaje de afuera."""
@@ -712,6 +746,12 @@ class VoiceModeService:
                 f"Lo que venían hablando antes (resumen de la charla anterior):\n{carried}"
             )
         parts.extend(self._handed_parts(role.id, session_id, state, carried))
+        briefed = self._delegation.briefing.context() if self._delegation is not None else None
+        if briefed is not None:
+            told = state.setdefault("primed_briefing", {})
+            if told.get(role.id) != f"{session_id}:{briefed[0]}":
+                parts.append(briefed[1])
+                told[role.id] = f"{session_id}:{briefed[0]}"
         parts.extend(self._remote_chat_parts(role.id, session_id, state))
         if output == "read":
             parts.append(RICH_READ_RULES if rich else READ_RULES)
@@ -965,6 +1005,8 @@ class VoiceModeService:
         """[rich]: also what the reply bubble of the agents' chat shows; the
         activities only travel when they differ from [known_activities]."""
         local = self._local_replies.get(job_id)
+        if local is None and job_id.startswith(LOCAL_JOB):
+            local = self._stored_local(job_id)
         if local is not None:
             return dict(local)
         job = self._message_service.get_job(job_id)
@@ -977,6 +1019,16 @@ class VoiceModeService:
                 view["activities"] = None
         view.pop("appendix")
         return view
+
+    def _stored_local(self, job_id: str) -> dict | None:
+        """Un turno que contestó el Bridge solo, después de un reinicio: el texto quedó guardado en la charla."""
+        turn = next((t for turns in (self._load_state().get("history_local") or {}).values() for t in turns if t["job_id"] == job_id), None)
+        if turn is None:
+            return None
+        cut = turn.get("pending")
+        text = "" if cut else turn["reply"]
+        return {**self._local_view(job_id, text), "options": list(turn.get("options") or []),
+                **({"status": "failed", "error": "El Bridge se reinició mientras lo preparaba. Pedime las novedades de nuevo."} if cut else {})}
 
     def _view_of_job(self, job) -> dict:
         activities = getattr(job, "activities", None) or []
@@ -1209,6 +1261,8 @@ class VoiceModeService:
                 output=output,
                 only_role=forced_role_id if own_chat else None,
                 rich=rich,
+                talking_to=forced_role_id,
+                origin=origin,
             )
             if offered is not None:
                 return offered
@@ -1493,42 +1547,119 @@ class VoiceModeService:
         self._connectors.forget("gastos")
         return answer
 
-    # -- semiautomático: «¿querés que la veamos?» ---------------------------------
+    # -- el resumen único de todo el equipo (voice_briefing.py) -------------------------
     def _offer_reply(
         self, transcript: str, *, output: str | None, only_role: str | None = None,
-        rich: bool = False,
+        rich: bool = False, talking_to: str | None = None, origin: str | None = None,
     ) -> VoiceTurn | None:
-        """Bruno answers the offer of a result: «sí» opens it, «no» leaves it pending."""
+        """Lo que contesta Bruno al resumen: contarlo, seguir, ver un tema con su dueño o dejarlo. ``None``: habla de otra cosa."""
         if self._delegation is None:
             return None
+        briefing = self._delegation.briefing
+        briefing.cut()
+        if asks_for_news(transcript):
+            named, _ = detect_named_role(transcript)
+            return self._tell_briefing(transcript, output=output, offered=False, role=named or role_by_id(talking_to), origin=origin)
         offer = self._delegation.pending_offer(OFFER_WINDOW)
-        if offer is None:
-            return None
-        if only_role is not None and offer.get("role_id") != only_role:
-            return None  # La pregunta quedó abierta en la charla de otro rol.
-        state = self._load_state()
-        last_at = state.get("last_at")
-        if last_at and last_at > offer["offered_at"]:
-            # Ya hablaron de otra cosa después de la pregunta.
+        if detect_named_role(transcript)[0] is not None:
+            if offer is not None and only_role in (None, offer["role_id"]):
+                self._delegation.clear_offer()
+            return None  # Le habla a un rol: lo que diga es para ese rol.
+        last_at = self._load_state().get("last_at")
+        if offer is not None and only_role in (None, offer["role_id"]):  # Si no, la pregunta quedó abierta en la charla de otro rol.
+            answer = offer_answer(transcript) if not last_at or last_at <= offer["offered_at"] else None
             self._delegation.clear_offer()
-            return None
-        answer = offer_answer(transcript)
-        if answer == "yes":
-            return self.open_result(offer["id"], via="semi", output=output,
-                                    transcript=transcript, rich=rich)
-        self._delegation.clear_offer()
-        if answer != "no":
-            return None  # Otra cosa: sigue la charla y el resultado queda pendiente.
-        role = role_by_id(offer.get("role_id")) or role_by_id(DEFAULT_ROLE_ID)
+            if answer == "yes":
+                return self._open_briefing(offer["id"], text="", via="semi", output=output, transcript=transcript, origin=origin, rich=rich)
+            if answer == "no":
+                return self._decline_briefing(offer["role_id"], transcript)
+        told = briefing.live(last_at)
+        if told is not None and only_role in (None, told["teller"]):
+            meant = briefing.answer(transcript, told)
+            if meant is not None and meant[0] == "seguir":
+                return self._tell_briefing(transcript, output=output, offered=True, role=role_by_id(told["teller"]), origin=origin, more=True)
+            if meant is not None and meant[0] == "no":
+                return self._decline_briefing(told["teller"], transcript)
+            if meant is not None:
+                return self._open_topic(meant[1], transcript, output=output, rich=rich, origin=origin)
+        briefing.pass_front(transcript)
+        return None
+
+    def _open_briefing(
+        self, result_id: str, *, text: str, via: str, output: str | None, transcript: str | None, origin: str | None, rich: bool,
+    ) -> VoiceTurn:
+        """Bruno aceptó el aviso (o lo abrió desde el teléfono)."""
+        if text:  # Contestó con palabras desde la notificación.
+            return self.submit_text(text, output=output, origin=origin, rich=rich)
+        briefing = self._delegation.briefing
+        current = briefing.current()
+        segment = briefing.segment_of(result_id, current) if current else None
+        if segment is not None:
+            return self._open_topic(segment, transcript or "", output=output, rich=rich, origin=origin)
+        role = role_by_id(current["teller"]) if current and briefing.prepared() else None
+        return self._tell_briefing("" if via == "auto" else transcript or "¿Qué novedades hay?", output=output, offered=via == "semi", role=role, origin=origin)
+
+    def _tell_briefing(
+        self, transcript: str, *, output: str | None, offered: bool, role: VoiceRole | None, origin: str | None, more: bool = False,
+    ) -> VoiceTurn:
+        """Lo cuenta el Bridge, sin turno de ningún rol. Si todavía no está armado, se arma de fondo y el teléfono lo espera."""
+        briefing = self._delegation.briefing
+        role = role or role_by_id(self._talking_role()) or role_by_id(DEFAULT_ROLE_ID)
+        ready = more or briefing.prepared()
         with self._lock:
             state = self._load_state()
             session_id, _ = self._ensure_session(role, state)
             self._touch(state, role)
-            turn = self._local_turn(
-                role, "notice", transcript, session_id,
-                f"Dale, lo de {offer.get('project_name') or 'ese proyecto'} queda en pendientes.",
-                action="offer_declined", delegation_id=offer.get("delegation_id"),
-            )
+            turn = self._local_turn(role, "notice", transcript, session_id, "", action="briefing")
+            self._local_replies[turn.job_id].update(status="running", latest_activity="Juntando las novedades…", track_heard=True)
+            voice_chat_history.remember_local_turn(state, role.id, job_id=turn.job_id, said=transcript, reply="Juntando las novedades…", at=self._now().isoformat())
+            state["history_local"][role.id][-1]["pending"] = True
+            if origin == CAR_ORIGIN:
+                remember_car_job(state, turn.job_id, role.id)
+            self._save_state(state)
+
+        def tell() -> None:
+            try:
+                if not ready:
+                    briefing.compose(teller=role.id)
+                told = briefing.tell(job_id=turn.job_id, read=output == "read", offered=offered, teller=role.id)
+                if told is None and ready:
+                    return refill()  # Lo que tenía preparado ya no corresponde: se arma de nuevo, sin hacer esperar al teléfono.
+                text, options = (told["text"], told["options"]) if told else briefing.nothing()
+                self._settle_local(role.id, turn.job_id, text, options)
+            except Exception:  # noqa: BLE001 - nada se marca como contado: queda todo en Pendientes.
+                logger.exception("resumen")
+                self._settle_local(role.id, turn.job_id, "No pude armar el resumen. Está todo en Pendientes.", [])
+
+        def refill() -> None:
+            nonlocal ready
+            ready = False
+            briefing.run(tell)
+
+        if ready:
+            tell()
+        else:
+            briefing.run(tell)
+        return turn
+
+    def _settle_local(self, role_id: str, job_id: str, text: str, options: list[str]) -> None:
+        self._local_replies[job_id] = {**self._local_replies.get(job_id, {}), **self._local_view(job_id, text), "options": options, "track_heard": True}
+        with self._lock:
+            state = self._load_state()
+            for turn in (state.get("history_local") or {}).get(role_id, []):
+                if turn["job_id"] == job_id:
+                    turn.pop("pending", None)
+                    turn.update(reply=text, options=options)
+            self._save_state(state)
+
+    def _decline_briefing(self, role_id: str, transcript: str) -> VoiceTurn:
+        role = role_by_id(role_id) or role_by_id(DEFAULT_ROLE_ID)
+        self._delegation.briefing.decline()
+        with self._lock:
+            state = self._load_state()
+            session_id, _ = self._ensure_session(role, state)
+            self._touch(state, role)
+            turn = self._local_turn(role, "notice", transcript, session_id, "Dale, queda en Pendientes.", action="offer_declined")
             voice_chat_history.remember_local_turn(
                 state, role.id, job_id=turn.job_id, said=transcript,
                 reply=self._local_replies[turn.job_id]["response"], at=self._now().isoformat(),
@@ -1536,12 +1667,67 @@ class VoiceModeService:
             self._save_state(state)
         return turn
 
-    def _local_turn(
-        self, role: VoiceRole, source: str, transcript: str, session_id: str, speech: str,
-        *, action: str | None = None, delegation_id: str | None = None,
-    ) -> VoiceTurn:
-        job_id = f"voz-local-{uuid4().hex}"
-        self._local_replies[job_id] = {
+    def _open_topic(self, segment: dict, transcript: str, *, output: str | None, rich: bool, origin: str | None) -> VoiceTurn:
+        """Un tema del resumen, con el rol dueño. El «sí» que lo abre no es un sí a lo que se decide ahí: no queda como lo último que dijo Bruno."""
+        role = role_by_id(segment["role"]) or role_by_id(DEFAULT_ROLE_ID)
+        blocks, uids, lead = [], [], segment["lead"]
+        for ref in segment["refs"]:
+            kind, key = ref[:2], ref[2:]
+            if kind == "n:":
+                uids.append(key)
+            elif kind == "r:" and (result := self._delegation.result(key)) is not None:
+                blocks.append(OPEN_BLOCK.format(content=self._delegation.news_lines(key)) if result.get("kind") == NEWS else self._result_block(result))
+        if uids and self._news is not None:
+            lines = "\n".join(r["line"] for r in self._news.briefing_rows(uids))
+            blocks.append(OPEN_BLOCK.format(content=lines or segment["text"]))
+        if segment["kind"] == DECIDE:
+            close = DECIDE_CLOSE.format(url=self._bridge_url, id=lead[2:]) if lead.startswith("r:") else ""
+            rules = DECIDE_RULES.format(told=segment["text"], close=close)
+        else:
+            rules = DEEPEN_RULES.format(told=segment["text"])
+        look = opens_only(transcript)
+        with self._lock:
+            state = self._load_state()
+            if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
+                self._rotate_role(role, state)
+            session_id, carried = self._ensure_session(role, state)
+            draft, about = self._notice_mail(role, uids) if uids else (None, "")
+            prompt = self._turn_prompt(role, session_id, state, carried, output, rich)
+            message = f"Veamos: {segment['name']}" if look else transcript
+            parts = [prompt, rules + (f"\n{about}" if about else ""), *blocks, "" if look else f"Bruno dice: {transcript}"]
+            job = self._message_service.submit_message(message, session_id=session_id, execution_message="\n\n".join(p for p in parts if p))
+            if draft is not None:
+                draft.job_id = job.id
+            self._touch(state, role)
+            if origin == CAR_ORIGIN:
+                remember_car_job(state, job.id, role.id)
+            self._save_state(state)
+        self._delegation.briefing.opened(segment)
+        return VoiceTurn(role=role, role_source="result", transcript=transcript or message, message=message, session_id=session_id, job_id=job.id, delegation_action="result_opened",
+                         delegation_id=(self._delegation.result(lead[2:]) or {}).get("delegation_id") if lead.startswith("r:") else None)
+
+    def _result_block(self, result: dict) -> str:
+        record = self._delegation.get(result.get("delegation_id") or "") or {}
+        if result.get("kind") == "question":
+            return REMOTE_QUESTION_BLOCK.format(
+                label=result.get("origin_label"),
+                request=short_text(result.get("request") or "", 600) or "(nada)",
+                content=result.get("content") or "",
+            )
+        block = RESULT_BLOCK.format(
+            id=result.get("delegation_id") or "",
+            project=result.get("project_name") or "el proyecto",
+            status=record.get("status_text") or result.get("kind"),
+            # Si lo pidió charlando con otro rol, el dueño no conoce el pedido: va más completo.
+            request=short_text(result.get("request") or "", 3000 if record.get("asked_by") else 600),
+            content=(result.get("content") or result.get("summary") or "").strip() or "(sin texto)",
+            bridge_url=self._bridge_url,
+        )
+        return block + (REMOTE_RESULT_NOTE.format(label=result["origin_label"]) if result.get("origin_label") else "")
+
+    @staticmethod
+    def _local_view(job_id: str, speech: str) -> dict:
+        return {
             "job_id": job_id,
             "status": "completed",
             "response": speech,
@@ -1553,6 +1739,13 @@ class VoiceModeService:
             "quick_ready": True,
             "quick_reply": None,
         }
+
+    def _local_turn(
+        self, role: VoiceRole, source: str, transcript: str, session_id: str, speech: str,
+        *, action: str | None = None, delegation_id: str | None = None,
+    ) -> VoiceTurn:
+        job_id = f"{LOCAL_JOB}{uuid4().hex}"
+        self._local_replies[job_id] = self._local_view(job_id, speech)
         if len(self._local_replies) > 200:
             for key in list(self._local_replies)[:100]:
                 self._local_replies.pop(key, None)
@@ -1577,6 +1770,8 @@ class VoiceModeService:
         """The role that launched the execution looks at its result with Bruno."""
         if self._delegation is None:
             raise ValueError("Las ejecuciones están apagadas.")
+        if is_briefing(result_id):
+            return self._open_briefing(result_id, text=(text or "").strip(), via=via, output=output, transcript=transcript, origin=origin, rich=rich)
         result = self._delegation.result(result_id)
         if result is None:
             raise KeyError(result_id)
@@ -1584,7 +1779,7 @@ class VoiceModeService:
         via = via if via in RESULT_RULES else "manual"
         text = (text or "").strip()
         project = result.get("project_name") or "el proyecto"
-        asking = f"Ver resultado de {project}"
+        asking = f"Ver: {result.get('title') or project}"
         if result.get("kind") == "question":
             asking = f"Ver la pregunta que me hiciste en la {result.get('origin_label')}"
         sender = ROLE_NAMES.get(result.get("handoff_from") or "")
@@ -1592,7 +1787,7 @@ class VoiceModeService:
         if sender:
             asking = f"Ver el tema de {project} que tenía {sender}"
         if news:
-            asking = "Ver el resumen del día" if project == "Resumen del día" else "Ver novedades"
+            asking = "Ver novedades"
         with self._lock:
             state = self._load_state()
             if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
@@ -1600,25 +1795,7 @@ class VoiceModeService:
             session_id, carried = self._ensure_session(role, state)
             draft, about = self._notice_mail(role, self._delegation.news_items(result_id)) if news else (None, "")
             prompt = self._turn_prompt(role, session_id, state, carried, output, rich)
-            record = self._delegation.get(result.get("delegation_id") or "") or {}
-            block = RESULT_BLOCK.format(
-                id=result.get("delegation_id") or "",
-                project=project,
-                status=record.get("status_text") or result.get("kind"),
-                # Si lo pidió charlando con otro rol, el dueño no conoce el pedido: va más completo.
-                request=short_text(result.get("request") or "", 3000 if record.get("asked_by") else 600),
-                content=(result.get("content") or result.get("summary") or "").strip()
-                or "(sin texto)",
-                bridge_url=self._bridge_url,
-            )
-            if result.get("kind") == "question":
-                block = REMOTE_QUESTION_BLOCK.format(
-                    label=result.get("origin_label"),
-                    request=short_text(result.get("request") or "", 600) or "(nada)",
-                    content=result.get("content") or "",
-                )
-            elif result.get("origin_label"):
-                block += REMOTE_RESULT_NOTE.format(label=result["origin_label"])
+            block = self._result_block(result)
             rules = RESULT_RULES[via].format(project=project)
             if sender:
                 rules = HANDOFF_RULES.format(sender=sender[0].upper() + sender[1:])
@@ -1628,7 +1805,7 @@ class VoiceModeService:
                 rules += f"\n{about}" if about else ""
             asked = f"\n\nBruno dice: {text}" if text else ""
             # El «sí» que abre un aviso no es un sí a lo que proponen las novedades.
-            message = text or (asking if news or sender else transcript or asking)
+            message = text or asking
             job = self._message_service.submit_message(
                 message,
                 session_id=session_id,
@@ -1642,7 +1819,8 @@ class VoiceModeService:
             if via == "auto":
                 voice_chat_history.mark_turn(state, job.id, voice_chat_history.SILENT)
             self._save_state(state)
-        self._delegation.mark_result_seen(result_id)
+        # Una decisión sigue en Pendientes hasta que la resuelva; lo demás, visto.
+        self._delegation.briefing.opened(None, notice_id=result_id)
         return VoiceTurn(
             role=role,
             role_source="result",
@@ -1669,6 +1847,16 @@ class VoiceModeService:
                 # Un archivo llamado «mandalo.pdf» no es una orden.
                 return voice_chat_history.bruno_words(getattr(message, "content", ""))
         return ""
+
+    def _last_bruno_mark(self, session_id: str) -> str:
+        """Cuál fue ese mensaje, para que un mismo «sí» no valga dos veces."""
+        if session_id in self._steering:
+            return f"{session_id}:{self._steering[session_id]}"
+        try:
+            messages = self._message_service.list_messages(session_id)
+        except Exception:
+            return ""
+        return next((str(getattr(m, "id", "")) for m in reversed(messages) if str(getattr(getattr(m, "role", ""), "value", getattr(m, "role", ""))) == "user"), "")
 
     def _role_session_for(self, role_id: str | None) -> tuple[VoiceRole, str | None]:
         role = role_by_id(role_id) or role_by_id(DEFAULT_ROLE_ID)
@@ -1765,6 +1953,8 @@ class VoiceModeService:
             raise ValueError("Esa ejecución ya no está en el tablero.")
         role, session_id = self._role_session_for(role_id or record.get("role"))
         self._check_order(session_id, force=force)
+        if not force:
+            self._check_yes(f"d:{execution_id}", session_id, role.id)
         sent = self._delegation.forward(execution_id, text, by_role=role.id)
         if session_id:
             self._schedule_compaction(role, session_id, execution_id)

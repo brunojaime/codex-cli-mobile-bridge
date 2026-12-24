@@ -16,9 +16,10 @@ logger = logging.getLogger(__name__)
 
 
 class ClaudeQuickModel:
-    def __init__(self, *, command: str = "claude", model: str = "haiku") -> None:
+    def __init__(self, *, command: str = "claude", model: str = "haiku", effort: str | None = None) -> None:
         self._command = shlex.split(command) or ["claude"]
         self._model = model
+        self._effort = effort
 
     def complete(self, system: str, prompt: str, timeout: float = 10.0) -> str | None:
         args = [
@@ -26,6 +27,7 @@ class ClaudeQuickModel:
             "-p",
             "--model",
             self._model,
+            *(["--effort", self._effort] if self._effort else []),
             "--tools",
             "",
             "--strict-mcp-config",

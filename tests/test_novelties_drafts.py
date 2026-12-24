@@ -188,9 +188,9 @@ def test_the_morning_summary_brings_the_mail_too(tmp_path):
     team.clock[0] = ART_8AM
     team.desk.tick()
     [notice] = team.delegation.results()
-    assert notice["project_name"] == "Resumen del día" and notice["speech"].endswith("Te dejé un correo escrito para que lo apruebes.")
+    assert notice["project_name"] == "Novedades" and notice["speech"].endswith("Te dejé un correo escrito para que lo apruebes.")
     assert team.open()["options"] == ["Sí, envialo", "No"]
-    team.say("Sí, envialo", "encargado")
+    team.say("Sí, envialo", "vendedora")
     assert len(team.zoho.sent) == 1
 
 

@@ -1,7 +1,8 @@
 """La bandeja: qué se cuenta, cuándo y cuántas veces. No lee fuentes ni usa modelo.
 
-- urgente: enseguida, a cualquier hora. normal: agrupado por rol. registro: sólo si Bruno pregunta.
-- De 22 a 8 no suena nada que no sea urgente; a las 8 el Encargado hace un resumen (pasó, falta, viene).
+- urgente: enseguida, a cualquier hora. normal: pasa a Pendientes, agrupado por rol y sin sonar: se cuenta en el resumen único de Equipo
+  (docs/resumen.md). registro: sólo si Bruno pregunta.
+- Suena sólo lo urgente y lo que Bruno pidió «avisame siempre»; esto último, de 8 a 22.
 - Lo contado no se repite. «De esto no me avises más» y «avisame siempre» se guardan por tema.
 """
 from __future__ import annotations
@@ -20,9 +21,8 @@ from backend.app.novelties.model import COMING, FACTS, LEVELS, LOG, MISSING, NOR
 
 ROLES = ("encargado", "vendedora", "tesorero", "ingeniera")
 NEVER, ALWAYS, USUAL = "nunca", "siempre", "normal"
-GATHER, BETWEEN = timedelta(minutes=10), timedelta(minutes=45)
-WAKE, SLEEP, DIGEST_UNTIL = 8, 22, 14
-SHOW = 8
+GATHER = timedelta(minutes=10)
+WAKE, SLEEP = 8, 22
 DAILY_CAP = 12
 ASKS = "cierres:preguntas"  # Tema de lo que parece hecho y espera que Bruno diga.
 
@@ -59,7 +59,7 @@ class Inbox:
         # ``offer``: si esta máquina puede ofrecer esa propuesta (un correo, sólo donde se pueden preparar correos).
         # ``settled``: pendientes (clave, título) que ya se comprobó que están: no se listan. Si el pendiente cambia, vuelve solo.
         self._settled = settled
-        # ``cap``: cuántos avisos comunes por día. Pasado el tope, lo que no es urgente espera al resumen de la mañana siguiente.
+        # ``cap``: cuántas veces por día suena lo de «avisame siempre». Pasado el tope queda para el resumen, sin sonar.
         self._cap, self._offer = cap, offer
         self._db = private_db(path, SCHEMA)
         # ``learn``: la memoria mira cada novedad nueva; puede sumarle una línea («detail») o cambiar si se avisa («level»).
@@ -125,7 +125,7 @@ class Inbox:
             # Ya lo hizo: se cuenta con lo que hizo, aunque la noticia sola fuera de registro.
             self._db.execute("UPDATE items SET detail=?, result=?, answer='hecho', level=CASE level WHEN ? THEN ? ELSE level END WHERE uid=?",
                              (_text(" ".join(t for t in (done["detail"], learned.get("detail")) if isinstance(t, str) and t), 420),
-                              json.dumps(done, ensure_ascii=False), LOG, NORMAL, item["uid"]))
+                              json.dumps(done | {"solo": True}, ensure_ascii=False), LOG, NORMAL, item["uid"]))
         return 1
 
     def _whose(self, row: dict, source: str) -> str:
@@ -188,36 +188,26 @@ class Inbox:
             now = self._now()
             here = now.astimezone(ART)
             out = [self._tell(role, self._untold(role, URGENT), URGENT, now) for role in ROLES]
-            if WAKE <= here.hour < SLEEP:
-                if self._meta("resumen") != here.date().isoformat():
-                    if here.hour < DIGEST_UNTIL:
-                        out.append(self._digest(here, now))
-                    self._meta("resumen", here.date().isoformat())
-                for role in ROLES:
-                    rows = self._untold(role, NORMAL)
-                    if not rows or self._count(here) >= self._cap():
-                        continue
-                    last = self._meta(f"aviso:{role}")
-                    waited = now - datetime.fromisoformat(rows[0]["created"]) >= GATHER
-                    spaced = last is None or now - datetime.fromisoformat(last) >= BETWEEN
-                    if (waited and spaced) or any(r["always"] for r in rows):
-                        out.append(self._tell(role, rows, NORMAL, now))
+            for role in ROLES:
+                rows = self._untold(role, NORMAL)
+                rings = any(r["always"] for r in rows) and WAKE <= here.hour < SLEEP and self._count(here) < self._cap()
+                if rings or rows and now - datetime.fromisoformat(rows[0]["created"]) >= GATHER:
+                    out.append(self._tell(role, rows, NORMAL, now, rings=rings))
             self._clean(now)
             return [n for n in out if n]
 
     def _untold(self, role: str, level: str) -> list:
         return self._db.execute("SELECT * FROM items WHERE told_at IS NULL AND role=? AND level=? ORDER BY created, rowid", (role, level)).fetchall()
 
-    def _tell(self, role: str, rows: list, level: str, now: datetime) -> dict | None:
+    def _tell(self, role: str, rows: list, level: str, now: datetime, *, rings: bool = True) -> dict | None:
         if not rows:
             return None
         news, asks = [self._line(r) for r in rows if r["topic"] != ASKS], self._asks(rows)
-        notice = {"id": _notice_id([r["uid"] for r in rows]), "role": role, "level": level, "digest": False, "count": len(rows),
+        notice = {"id": _notice_id([r["uid"] for r in rows]), "role": role, "level": level, "rings": rings, "count": len(rows),
                   "summary": _join([r["title"] for r in rows]), "content": "\n\n".join(b for b in (_list(news, 20), asks) if b),
                   "items": [r["uid"] for r in rows], "drafts": _drafts(rows)}
         self._send(notice, now)
-        if level == NORMAL:
-            self._meta(f"aviso:{role}", iso(now))
+        if level == NORMAL and rings:
             here = now.astimezone(ART)
             self._meta("avisos", f"{here.date().isoformat()}|{self._count(here) + 1}")
         return notice
@@ -226,34 +216,25 @@ class Inbox:
         day, _, count = (self._meta("avisos") or "|0").partition("|")
         return int(count) if day == here.date().isoformat() else 0
 
-    def _digest(self, here: datetime, now: datetime) -> dict | None:
-        news = [r for role in ROLES for r in self._untold(role, NORMAL)]
+    # -- para el resumen único ----------------------------------------------------------
+    def rows(self, uids: list[str]) -> list[dict]:
+        """De esas novedades, las que todavía corresponde contar: ni contestadas ni silenciadas ni vencidas."""
+        with self._lock:
+            found = [r for u in dict.fromkeys(uids) for r in self._db.execute("SELECT * FROM items WHERE uid=?", (u,))]
+            return [{**dict(r), "proposal": json.loads(r["proposal"]) if r["proposal"] else None, "line": self._line(r)} for r in found
+                    if (r["answer"] is None or r["answer"] == "hecho" and json.loads(r["result"] or "{}").get("solo")) and self._pref(r["topic"], r["source"]) != NEVER]
+
+    def agenda(self) -> list[dict]:
+        """Lo que falta y lo que viene que todavía no se contó, sin lo silenciado ni lo que ya se comprobó que está."""
         muted = {t for t, v in self.preferences().items() if v == NEVER}
-        said, settled = {r["about"] for r in news}, self._settled()
-        opened = [r for r in self._db.execute("SELECT * FROM open ORDER BY due IS NULL, due, since")
-                  if r["source"] not in muted and r["key"] not in muted and (r["key"], r["title"]) not in settled]
-        missing = [r for r in opened if r["kind"] == MISSING]
-        fresh, old = [r for r in missing if not r["told_at"] and r["key"] not in said], [r for r in missing if r["told_at"]]
-        coming = [r for r in opened if r["kind"] == COMING and r["key"] not in said]
-        if not news and not fresh and not coming:
-            return None  # Sólo sigue faltando lo mismo de ayer: no hay nada para contar.
-        blocks = []
-        if happened := [self._line(r) for r in news if r["topic"] != ASKS]:
-            blocks.append("Pasó:\n" + _list(happened, 12))
-        if asks := self._asks(news):
-            blocks.append(asks)
-        if fresh:
-            blocks.append("Falta:\n" + _list([f"- {r['title']}. [{r['key']}]" for r in fresh], SHOW))
-        if old:
-            blocks.append(f"Siguen igual que ayer: {len(old)}, por ejemplo {_join([r['title'] for r in old[:2]])}.")
-        if coming:
-            blocks.append("Viene:\n" + _list([f"- {r['title']}. [{r['key']}]" for r in coming], SHOW))
-        notice = {"id": _notice_id([f"resumen {here.date()}"]), "role": "encargado", "level": NORMAL, "digest": True, "count": len(news),
-                  "summary": _join([r["title"] for r in (news or fresh or coming)]), "content": "\n\n".join(blocks), "items": [r["uid"] for r in news],
-                  "drafts": _drafts(news)}
-        self._send(notice, now)
-        self._db.executemany("UPDATE open SET told_at=? WHERE key=?", [(iso(now), r["key"]) for r in missing if not r["told_at"]])
-        return notice
+        with self._lock:
+            settled = self._settled()
+            return [dict(r) for r in self._db.execute("SELECT * FROM open WHERE told_at IS NULL ORDER BY due IS NULL, due, since")
+                    if r["source"] not in muted and r["key"] not in muted and (r["key"], r["title"]) not in settled]
+
+    def agenda_told(self, keys: list[str]) -> None:
+        with self._lock:
+            self._db.executemany("UPDATE open SET told_at=? WHERE key=?", [(iso(self._now()), k) for k in keys])
 
     def _send(self, notice: dict, now: datetime) -> None:
         notice |= {k: friendly(notice[k], now) for k in ("summary", "content")}
@@ -308,16 +289,16 @@ class Inbox:
             return self.item(uid)
 
     def keep(self, source: str, uids: set[str]) -> None:
-        """De esa fuente, lo que todavía no se contó y ya no corresponde, no se cuenta."""
+        """De esa fuente, lo que ya no corresponde no se cuenta, aunque ya esté en Pendientes."""
         with self._lock:
-            rows = [r["uid"] for r in self._db.execute("SELECT uid FROM items WHERE source=? AND told_at IS NULL", (source,))]
-            self._db.executemany("UPDATE items SET told_at=?, answer=COALESCE(answer, 'ya no corresponde') WHERE uid=?",
+            rows = [r["uid"] for r in self._db.execute("SELECT uid FROM items WHERE source=? AND answer IS NULL", (source,))]
+            self._db.executemany("UPDATE items SET told_at=COALESCE(told_at, ?), answer='ya no corresponde' WHERE uid=?",
                                  [(iso(self._now()), u) for u in rows if u not in uids])
 
     def drop(self, about: str) -> None:
-        """Los avisos de ese pendiente que todavía no se contaron ya no salen."""
+        """Los avisos de ese pendiente ya no se cuentan."""
         with self._lock:
-            self._db.execute("UPDATE items SET told_at=?, answer=COALESCE(answer, 'ya no corresponde') WHERE about=? AND told_at IS NULL", (iso(self._now()), about))
+            self._db.execute("UPDATE items SET told_at=COALESCE(told_at, ?), answer='ya no corresponde' WHERE about=? AND answer IS NULL", (iso(self._now()), about))
 
     def view(self, *, role: str | None = None, hours: int = 24, log: bool = False, limit: int = 100) -> dict:
         since, say = iso(self._now() - timedelta(hours=hours)), lambda text: friendly(text, self._now())

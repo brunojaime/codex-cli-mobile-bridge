@@ -278,11 +278,14 @@ def test_quiet_hours_and_do_not_tell_me_again(tmp_path):
     team.desk.tick()
     team.clock[0] += timedelta(minutes=30)
     team.desk.tick()
-    assert team.delegation.results() == []  # De noche no suena.
-    team.clock[0] = NOW + timedelta(hours=17, minutes=1)  # 8:01
+    assert team.pushed == [] and team.delegation.next_notice() is None  # De noche no suena.
+    team.clock[0] = NOW + timedelta(hours=17, minutes=20)  # 8:20
+    team.desk.tick()  # Ya no «vence mañana»: el aviso viejo se va y entra el de hoy.
+    team.clock[0] += timedelta(minutes=11)
     team.desk.tick()
+    team.delegation.next_notice()
     [digest] = team.delegation.results()
-    assert digest["project_name"] == "Resumen del día" and "Vence hoy: le prometiste a Carla: mandar el presupuesto de la web" in digest["content"]
+    assert team.pushed == [] and "ence hoy: le prometiste a Carla: mandar el presupuesto de la web" in digest["content"]
     # «De esto no me avises más»: el tema del compromiso queda mudo.
     team.said("encargado", "de los compromisos con carla no me avises más")
     team.desk.inbox.prefer(f"compromisos:{c['person']}", "nunca")
@@ -446,19 +449,17 @@ def test_no_more_than_the_daily_cap_of_common_notices(tmp_path):
     team = Team(tmp_path, adapters=[])
     team.desk._config = lambda: {"activo": True, "tope_avisos_diario": 2}
     send = lambda n, level="normal": team.desk.inbox.receive({"source": "apps", "open": None, "items": [  # noqa: E731
-        {"uid": f"u{n}", "role": "ingeniera", "level": level, "title": f"Cosa {n}", "topic": f"apps:{n}"}]})
+        {"uid": f"u{n}", "role": "ingeniera", "level": level, "title": f"Cosa {n}", "topic": "apps:una"}]})
+    team.desk.inbox.prefer("apps:una", "siempre")
     for n in range(4):
         send(n)
         team.clock[0] += timedelta(minutes=50)
         team.desk.tick()
-    assert team.desk.inbox._count(team.clock[0].astimezone(desk_module.ART)) == 2  # El tercero y el cuarto esperan.
+    assert team.desk.inbox._count(team.clock[0].astimezone(desk_module.ART)) == len(team.pushed) == 2  # El tercero y el cuarto no suenan.
     send(9, "urgente")
     team.desk.tick()
-    assert "Cosa 9" in json.dumps(team.delegation.results(), ensure_ascii=False)  # Lo urgente no tiene tope.
-    assert "Cosa 3" not in json.dumps(team.delegation.results(), ensure_ascii=False)
-    team.clock[0] = NOW + timedelta(hours=17, minutes=1)  # 8:01 del día siguiente
-    team.desk.tick()
-    assert "Cosa 3" in json.dumps(team.delegation.results(), ensure_ascii=False)  # Lo que esperó sale en el resumen.
+    assert len(team.pushed) == 3  # Lo urgente no tiene tope.
+    assert "Cosa 3" in json.dumps(team.delegation.results(), ensure_ascii=False)  # Lo que no sonó está en Pendientes para el resumen.
 
 
 def test_an_access_about_to_expire_is_told_before_it_fails(tmp_path):

@@ -392,7 +392,10 @@ def test_automatic_results_wait_for_the_morning(tmp_path):
     delegation.refresh()
     assert delegation.next_notice() is None and len(delegation.results()) == 1
     clock[0] += timedelta(hours=9)
-    assert "Trabajo nocturno" == delegation.results()[0]["request"] and delegation.next_notice() is not None
+    assert "Trabajo nocturno" == delegation.results()[0]["request"]
+    assert delegation.next_notice() is None  # Terminó solo y no pide nada: no vale un aviso; se cuenta con lo demás.
+    clock[0] += timedelta(hours=12)
+    assert delegation.next_notice()["kind"] == "resumen"
     assert delegation.get(run.delegation_id)["status"] == FINISHED != STOPPED
 
 
