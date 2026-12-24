@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sys
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,8 +20,12 @@ from backend.app.application.services.voice_speech_guard import (
     SpeechReport,
     check_transcript,
 )
-from backend.app.application.services.voice_stream_service import VoiceStreamService
-from backend.app.infrastructure.transcription.base import TranscribedText
+from backend.app.application.services.voice_stream_service import VoiceStreamService, write_wav
+from backend.app.infrastructure.transcription.base import (
+    AudioTranscriptionError,
+    AudioTranscriptionUnavailableError,
+    TranscribedText,
+)
 from backend.app.infrastructure.transcription.mlx_whisper_transcriber import (
     MlxWhisperAudioTranscriber,
 )
@@ -176,3 +181,94 @@ def test_the_mac_transcriber_says_how_sure_it_is(monkeypatch) -> None:
 def test_a_transcript_without_confidence_still_works(monkeypatch, segments) -> None:
     text = _mlx(monkeypatch, {"text": "Hola", "segments": segments})
     assert text == "Hola" and type(text) is str
+
+
+# -- «Gracias.» que nadie dijo, aunque el Bridge crea oír una voz --------------------
+MURMUR = SpeechReport(True, speech_ms=512, duration_ms=1900, level_db=-34.0)
+
+
+def _stream_twice(first: str, again, report: SpeechReport = MURMUR) -> tuple[str, list[int]]:
+    """El segundo pedido es el mismo audio dos veces."""
+    sizes: list[int] = []
+
+    def transcribe(path, **_):
+        with wave.open(str(path)) as wav:
+            sizes.append(wav.getnframes())
+        if len(sizes) == 1:
+            return _said(first, -0.3)
+        if isinstance(again, Exception):
+            raise again
+        return again
+
+    service = VoiceStreamService(transcribe=transcribe, speech_detector=lambda _pcm: report)
+    return service.finish(service.open(), b"\x01\x00" * 16000, client_voiced_ms=704), sizes
+
+
+@pytest.mark.parametrize("again", ["Gracias.", "¿No te lo da? ¿No te lo da?", "y y", ""])
+def test_a_thank_you_nobody_said_is_not_sent(again: str, drop_log: Path) -> None:
+    with pytest.raises(NoSpeechError):
+        _stream_twice("Gracias.", again)
+    entry = json.loads(drop_log.read_text().splitlines()[-1])
+    assert entry["reason"] == "phrase_invented" and entry["dropped"] is True
+    assert entry["speech_ms"] == 512 and "racias" not in json.dumps(entry)
+
+
+def test_a_thank_you_that_leaves_nothing_the_second_time_is_not_sent() -> None:
+    with pytest.raises(NoSpeechError):
+        _stream_twice("Gracias.", AudioTranscriptionError("empty transcript"))
+
+
+@pytest.mark.parametrize(
+    ("said", "again"),
+    [
+        ("Gracias.", "Gracias. Gracias."),
+        ("¡Gracias!", "Gracias, gracias."),
+        ("Muchas gracias.", "Muchas gracias. Muchas gracias."),
+        ("Chau", "Chau, chau."),
+        ("Un saludo.", "Un saludo. Un saludo."),
+    ],
+)
+def test_a_real_thank_you_goes_once(said: str, again: str, drop_log: Path) -> None:
+    text, sizes = _stream_twice(said, again)
+    assert text == said
+    assert sizes == [16000, 16000 * 3]  # el audio, y dos copias con 1 s de pausa
+    entry = json.loads(drop_log.read_text().splitlines()[-1])
+    assert entry["reason"] == "phrase_confirmed" and entry["dropped"] is False
+
+
+@pytest.mark.parametrize("error", [AudioTranscriptionUnavailableError("x"), OSError("disk")])
+def test_a_check_that_cannot_run_does_not_lose_the_phrase(error: Exception, drop_log: Path) -> None:
+    assert _stream_twice("Gracias.", error)[0] == "Gracias."
+    assert "phrase_unchecked" in drop_log.read_text()
+
+
+def test_other_turns_are_transcribed_only_once() -> None:
+    text, sizes = _stream_twice("Gracias, mandalo a dev.", AssertionError("no hacía falta"))
+    assert text == "Gracias, mandalo a dev." and len(sizes) == 1
+
+
+@pytest.mark.parametrize(("again", "sent"), [("Gracias.", False), ("Gracias. Gracias.", True)])
+def test_a_voice_note_is_checked_the_same_way(tmp_path: Path, again: str, sent: bool) -> None:
+    note = tmp_path / "nota.wav"
+    write_wav(note, b"\x01\x00" * 16000)
+    heard: list[Path] = []
+
+    def transcribe(path, **_):
+        heard.append(Path(path))
+        return "Gracias." if len(heard) == 1 else again
+
+    service = VoiceModeService(
+        message_service=SimpleNamespace(),
+        transcribe=transcribe,
+        state_path=str(tmp_path / "voice.json"),
+        speech_detector=lambda path: MURMUR,
+    )
+    turns: list[str] = []
+    service._submit_turn = lambda text, **_: turns.append(text)
+    if sent:
+        service.submit_audio(str(note), client_voiced_ms=704)
+    else:
+        with pytest.raises(NoSpeechError):
+            service.submit_audio(str(note), client_voiced_ms=704)
+    assert turns == (["Gracias."] if sent else [])
+    assert len(heard) == 2 and not heard[1].exists()

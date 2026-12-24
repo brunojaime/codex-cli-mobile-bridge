@@ -74,6 +74,30 @@ Medido con un Bridge aislado y la transcripción real, mandando los audios como 
 La que falta es «Volvamos al estado.», que antes llegaba como «Molamba talented». Límites: el ruido no es el de aquella
 charla, cuyo audio no se guardó, y un murmullo o la voz de otra persona cerca sigue contando como voz.
 
+## «Gracias.» que nadie dijo (24/12/2026, segunda vuelta)
+
+A las 15:31 llegaron dos «Gracias.» con Bruno callado, ya con lo anterior instalado.
+
+- **No fue un envío repetido**: fueron dos grabaciones distintas, de 0,3 y 0,7 s de voz según el teléfono.
+- **Causa**: Whisper escribe «Gracias.» hasta con silencio total, y dice estar seguro. Por eso la seguridad no sirve para esta
+  frase. Lo único que la frenaba era tener menos de 0,3 s de voz, y un murmullo los supera. Además ese caso no se anotaba.
+- **Ahora**, si el turno es sólo una frase corta de ésas («Gracias», «Muchas gracias», «Chau»…), se transcribe otra vez el
+  mismo audio repetido, con 1 s de pausa. Si se dijo, sale dos veces; si es inventada, no. Sólo esos turnos tardan más
+  (medio segundo, aproximadamente). Si la comprobación no se puede hacer, la frase pasa como antes.
+- **Queda anotado** en `voice-drops.jsonl`: `phrase_invented`, `phrase_confirmed` o `phrase_unchecked`, con sus números.
+
+Medido con la transcripción de la Mac. Los falsos son pedazos de notas de voz reales, bajos, lejanos, deformados o al revés,
+donde el Bridge oye 0,2 s de voz o más y Whisper escribe una de esas frases. Los verdaderos son voces humanas de Wikimedia Commons y
+voces sintéticas, con y sin ruido.
+
+| | Antes | Ahora |
+|---|---|---|
+| Frases inventadas que llegan al rol | 32 de 39 | 0 de 39 |
+| Frases dichas de verdad que llegan | 30 de 30 | 30 de 30 |
+
+Pegar las dos copias sin pausa perdía «Muchas gracias» de dos personas. Límites: el audio de aquellos dos turnos no se
+guardó, y si otra persona dice «gracias» cerca del teléfono sigue siendo un «gracias» de verdad.
+
 ## Pruebas
 
 - `flutter test test/voice_activity_test.dart test/voice_mode_controller_test.dart`

@@ -26,6 +26,7 @@ from backend.app.application.services.voice_speech_guard import (
     BROKEN_CHARACTER,
     check_speech,
     check_transcript,
+    doubled_pcm,
     is_noise_transcript,
 )
 
@@ -126,7 +127,8 @@ class VoiceStreamService:
             client_voiced_ms=client_voiced_ms, route="stream",
         )
         return check_transcript(
-            self._transcribe_pcm(audio), report=report, route="stream"
+            self._transcribe_pcm(audio), report=report, route="stream",
+            listen_twice=lambda: self._transcribe_pcm(doubled_pcm(audio)),
         )
 
     def cancel(self, stream_id: str) -> None:
