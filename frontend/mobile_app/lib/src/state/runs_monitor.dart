@@ -9,6 +9,7 @@ import '../models/run_overview.dart';
 import '../services/api_client.dart';
 import '../services/panel_hosts_store.dart';
 import '../services/run_alerts.dart';
+import 'machines_monitor.dart' show MachineHost;
 
 typedef WebSocketConnector = WebSocketChannel Function(Uri uri);
 
@@ -75,6 +76,15 @@ class RunsMonitor extends ChangeNotifier {
   /// Machines on the dashboard, in fleet order.
   List<String> get hostLabels =>
       [for (final link in _visible) if (link.label.isNotEmpty) link.label];
+
+  /// The same machines, with the way to reach each one.
+  List<MachineHost> get machines => [
+        for (final link in _visible)
+          MachineHost(
+              key: link.key,
+              label: link.label.isEmpty ? 'Este equipo' : link.label,
+              client: link.client),
+      ];
 
   /// Machines that do not answer: what they run is unknown, not «nothing».
   List<String> get unreadableHosts => [

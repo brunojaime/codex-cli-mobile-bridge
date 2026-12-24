@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../models/run_overview.dart';
+import '../state/machines_monitor.dart';
 import '../state/runs_monitor.dart';
 import 'fleet_panel.dart' show FleetHostBadge;
 import 'interaction_card.dart';
@@ -57,8 +58,13 @@ class RunsDashboard extends StatefulWidget {
     required this.onOpenRun,
     required this.onStopRun,
     required this.onNewTask,
+    this.machines,
+    this.onOpenMachine,
   });
 
+  /// State of the computers; only seen here when one is critical.
+  final MachinesMonitor? machines;
+  final void Function(String key)? onOpenMachine;
   final RunsMonitor monitor;
   final void Function(RunCard run) onOpenRun;
   final Future<void> Function(RunCard run) onStopRun;
@@ -165,6 +171,11 @@ class _RunsDashboardState extends State<RunsDashboard> {
                               ].join(' · ')
                             : '',
                       ),
+                      if (widget.machines != null)
+                        _MachineAlertLine(
+                          machines: widget.machines!,
+                          onOpen: (key) => widget.onOpenMachine?.call(key),
+                        ),
                       if (unreadable.isNotEmpty)
                         _Notice(
                           key: const ValueKey('panel-unreadable-hosts'),
@@ -394,6 +405,56 @@ class _Headline extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// One thin line, only while a computer is in a critical state.
+class _MachineAlertLine extends StatelessWidget {
+  const _MachineAlertLine({required this.machines, required this.onOpen});
+  final MachinesMonitor machines;
+  final void Function(String key) onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: machines,
+      builder: (context, _) {
+        final critical = machines.critical;
+        if (critical.isEmpty) return const SizedBox.shrink();
+        final first = critical.first;
+        final more = critical.length - 1 + first.state!.alerts.length - 1;
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 4),
+          child: Semantics(
+            button: true,
+            child: InkWell(
+              key: const ValueKey('panel-machine-alert'),
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => onOpen(first.host.key),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 44),
+                child: Row(children: <Widget>[
+                  const Icon(Icons.warning_amber_rounded,
+                      size: 16, color: _amber),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${first.host.label}: ${first.state!.alerts.first.text}'
+                      '${more > 0 ? ' · y $more más' : ''}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: _amber, fontSize: 14),
+                    ),
+                  ),
+                  const Icon(Icons.chevron_right_rounded,
+                      size: 20, color: _muted),
+                ]),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

@@ -3,6 +3,7 @@ import '../models/voice_mode.dart';
 import '../models/relevo.dart';
 import '../models/fleet.dart';
 import '../models/run_overview.dart';
+import '../models/machine_state.dart';
 import 'dart:convert';
 
 import 'package:cross_file/cross_file.dart';
@@ -195,6 +196,36 @@ class ApiClient {
     }
     return RunsOverview.fromJson(
         jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>);
+  }
+
+  /// State of the computer this Bridge runs on. Null: an older Bridge.
+  Future<MachineState?> getMachineState({bool detail = false}) async {
+    final response = await _client
+        .get(Uri.parse('$baseUrl/machine/${detail ? 'detail' : 'status'}'));
+    if (response.statusCode == 404) return null;
+    if (response.statusCode != 200) {
+      throw Exception('Failed to load machine: ${response.statusCode}');
+    }
+    return MachineState.fromJson(
+        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>);
+  }
+
+  /// The cleaning in progress or the last one. Null: never cleaned.
+  Future<MachineClean?> getMachineClean() async {
+    final response = await _client.get(Uri.parse('$baseUrl/machine/clean'));
+    if (response.statusCode != 200) {
+      throw Exception('Failed to load cleaning: ${response.statusCode}');
+    }
+    return MachineClean.fromJson(jsonDecode(utf8.decode(response.bodyBytes)));
+  }
+
+  /// Starts cleaning. The Bridge decides what is safe to delete.
+  Future<MachineClean?> startMachineClean() async {
+    final response = await _client.post(Uri.parse('$baseUrl/machine/clean'));
+    if (response.statusCode != 202) {
+      throw Exception('Failed to start cleaning: ${response.statusCode}');
+    }
+    return MachineClean.fromJson(jsonDecode(utf8.decode(response.bodyBytes)));
   }
 
   /// Answers a permission, question or plan. False when it is no longer

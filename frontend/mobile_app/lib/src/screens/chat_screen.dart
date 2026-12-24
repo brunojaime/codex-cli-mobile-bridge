@@ -1,6 +1,7 @@
 import '../ui/app_theme.dart';
 import '../models/run_overview.dart';
 import '../services/run_alerts.dart';
+import '../state/machines_monitor.dart';
 import '../state/runs_monitor.dart';
 import '../widgets/runs_dashboard.dart';
 import '../widgets/interaction_card.dart';
@@ -73,6 +74,7 @@ import '../widgets/project_documents_panel.dart';
 import '../widgets/project_secrets_sheet.dart';
 import '../widgets/reviewer_status_banner.dart';
 import 'operations_screen.dart';
+import 'machines_screen.dart';
 import 'relevo_screen.dart';
 import 'session_file_screen.dart';
 
@@ -455,6 +457,7 @@ enum _AppBarOverflowAction {
   replyMode,
   operations,
   relevo,
+  machines,
   servers,
   newProject,
   projectHistory,
@@ -747,6 +750,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
   static const int _sessionGroupPageSize = 5;
   RunsMonitor? _runsMonitor;
+  MachinesMonitor? _machines;
   bool _showDashboard = false;
   bool _openingRun = false;
 
@@ -789,6 +793,20 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     } finally {
       _openingRun = false;
     }
+  }
+
+  /// The computers of the fleet; [key] is the one to show first.
+  Future<void> _openMachines([String? key]) async {
+    final machines = _machines;
+    if (machines == null) return;
+    await Navigator.of(context).push<void>(MaterialPageRoute(
+      builder: (_) => MachinesScreen(monitor: machines, initial: key),
+    ));
+  }
+
+  /// New machines on the list: their state is read right away.
+  void _followMachines() {
+    if (_machines?.sync() ?? false) unawaited(_machines!.refresh());
   }
 
   void _showRunsDashboard() {
@@ -951,6 +969,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             icon: const Icon(Icons.graphic_eq),
           ),
           IconButton(
+            key: const ValueKey('open-machines'),
+            tooltip: 'Computadoras',
+            onPressed: () => unawaited(_openMachines()),
+            icon: const Icon(Icons.computer_outlined),
+          ),
+          IconButton(
             key: const ValueKey('toggle-run-alerts'),
             tooltip: alertsOn ? 'Desactivar avisos' : 'Avisarme cuando me necesiten o terminen',
             onPressed: _toggleRunAlerts,
@@ -996,6 +1020,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           onOpenRun: (run) => unawaited(_openRun(run)),
           onStopRun: _stopRun,
           onNewTask: _newTaskFromDashboard,
+          machines: _machines,
+          onOpenMachine: (key) => unawaited(_openMachines(key)),
         ),
       ),
     );
@@ -1043,6 +1069,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         onOpenRun: (run) => unawaited(_openRun(run)),
         store: widget.enableServerBootstrap ? PanelHostsStore() : null,
       )..attach(_chatController.apiClient);
+      _machines = MachinesMonitor(hosts: () => _runsMonitor!.machines)
+        ..start();
+      _runsMonitor!.addListener(_followMachines);
       unawaited(_runsMonitor!.restore());
     }
     _chatNotificationTaps = _notificationNavigation?.chatTaps.listen((_) {
@@ -1079,6 +1108,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _teamBridges.close();
     _fleetTimer?.cancel();
     HardwareKeyboard.instance.removeHandler(_handleGlobalShortcut);
+    _runsMonitor?.removeListener(_followMachines);
+    _machines?.dispose();
     _runsMonitor?.dispose();
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_chatNotificationTaps?.cancel());
@@ -1110,12 +1141,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       unawaited(_markCurrentSessionAsRead());
       _runsMonitor?.resume();
+      _machines?.resume();
       _chatController.handleAppResumed();
       if (widget.enableServerBootstrap) _chatController.startLiveSync();
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       // Sin avisos del navegador nadie mira el Panel en segundo plano.
       if (_runsMonitor?.alerts.supported == false) _runsMonitor!.pause();
+      _machines?.pause();
       _chatController.stopLiveSync();
     }
   }
@@ -5665,6 +5698,12 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
               icon: Icons.monitor_heart_outlined,
               label: 'Operations',
             ),
+            if (_machines != null)
+              _buildAppBarOverflowMenuItem(
+                action: _AppBarOverflowAction.machines,
+                icon: Icons.computer_outlined,
+                label: 'Computadoras',
+              ),
             _buildAppBarOverflowMenuItem(
               action: _AppBarOverflowAction.relevo,
               icon: Icons.swap_horiz_rounded,
@@ -5901,6 +5940,9 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
         return;
       case _AppBarOverflowAction.operations:
         await _openOperations();
+        return;
+      case _AppBarOverflowAction.machines:
+        await _openMachines();
         return;
       case _AppBarOverflowAction.relevo:
         await Navigator.of(context).push<void>(
