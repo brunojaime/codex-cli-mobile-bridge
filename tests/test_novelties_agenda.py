@@ -240,12 +240,12 @@ def test_waits_for_the_permission_and_starts_alone(tmp_path):
     world.later(days=1)
     assert not world.google.log and not world.told  # Falta que Bruno lo dé: no es una falla para contar.
     world.allow()
-    assert world.later(minutes=31)["creados"] == 1
+    assert world.later(seconds=20)["creados"] == 1  # Apenas lo da, sin esperar el próximo reintento.
     world.google.revoked = True
     assert world.later(minutes=70) == {"error": "acceso_rechazado"} and len(world.told[-1]["open"]) == 1
     world.google.revoked = False
     world.allow("otro")
-    assert world.later(minutes=31) and world.told[-1]["open"] == []
+    assert world.later(seconds=20) and world.told[-1]["open"] == []
 
 
 @pytest.mark.parametrize("config", [{"activo": True}, {"activo": False, "calendario_pendientes": {"activo": True}},
