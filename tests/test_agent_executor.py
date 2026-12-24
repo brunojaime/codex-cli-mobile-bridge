@@ -18,6 +18,11 @@ from tests.bridge_process import ROOT, BridgeProcess
 def bridge(tmp_path):
     made = BridgeProcess(tmp_path)
     yield made
+    stop_all(made)
+
+
+def stop_all(made):
+    """El Bridge y también sus agentes, que si no lo sobreviven."""
     made.stop()
     for journal in (made.data / "agentes").glob("*/diario"):
         for line in journal.read_text(errors="replace").splitlines():

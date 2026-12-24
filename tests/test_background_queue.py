@@ -9,7 +9,7 @@ import time
 import pytest
 
 from tests.bridge_process import ROOT, BridgeProcess
-from tests.test_agent_executor import activity, bridge, chat, codex, heard, left_over, script  # noqa: F401
+from tests.test_agent_executor import activity, bridge, chat, codex, heard, left_over, script, stop_all  # noqa: F401
 
 PIXEL = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 LONG = 9999  # Una tarea que no termina nunca.
@@ -167,7 +167,7 @@ def test_a_background_task_that_never_ends_has_a_limit(tmp_path):
         bridge.post(f"/jobs/{job['job_id']}/cancel")
         assert bridge.finished(pending)["response"] == "parte0"
     finally:
-        bridge.stop()
+        stop_all(bridge)
 
 
 def test_stopping_the_message_does_not_stop_the_background(bridge):
@@ -227,7 +227,7 @@ def test_without_the_executor_it_works_the_same(tmp_path):
         assert bridge.finished(job["job_id"])["response"] == "herramienta lista\n\nextra: y esto\n\nterminó lo de fondo"
         started_once(bridge)
     finally:
-        bridge.stop()
+        stop_all(bridge)
 
 
 def test_codex_keeps_its_queue(tmp_path):
