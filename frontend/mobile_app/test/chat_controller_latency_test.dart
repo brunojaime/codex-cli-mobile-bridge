@@ -141,6 +141,24 @@ void main() {
     expect(controller.currentSession!.id, 'nuevo');
   });
 
+  test('un corte de red no deja de seguir un trabajo con 404 en su identificador',
+      () async {
+    api.jobError = http.ClientException('sin red',
+        Uri.parse('http://bridge.test/response/1d404a7e'));
+    final accepted = JobStatusResponse.fromJson({
+      'job_id': '1d404a7e', 'session_id': 'a', 'status': 'running',
+    });
+    api.read = (id, _) async => _session(id).copyWith(messages: [
+          _message('m', '').copyWith(
+              isUser: false, jobId: '1d404a7e', jobStatus: 'running',
+              status: ChatMessageStatus.pending),
+        ]);
+    await controller.selectSession('a');
+    await controller.registerAcceptedExternalJob(accepted);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(controller.activeJobCountForSession('a'), 1);
+  });
+
   testWidgets('un Bridge que se colgó una vez no deja la lista vieja para siempre',
       (tester) async {
     var hung = true;
