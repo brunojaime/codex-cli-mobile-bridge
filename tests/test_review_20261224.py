@@ -10,10 +10,10 @@ import pytest
 
 from backend.app.api.owner_device import agent_behind
 from backend.app.application.services.message_service import MessageService
-from backend.app.application.services.voice_delegation_service import FAILED, FINISHED, STOPPED, WAITING, WORKING, is_explicit_order
-from backend.app.budget.governor import PAUSED, READY, RUNNING
+from backend.app.application.services.voice_delegation_service import FAILED, STOPPED, WAITING, WORKING, is_explicit_order
+from backend.app.budget.governor import PAUSED, RUNNING
 from backend.app.infrastructure.execution.execution_guard import forbidden
-from backend.app.novelties.fixes import ASK, QUEUED
+from backend.app.novelties.fixes import QUEUED
 from backend.app.novelties.inbox import Inbox
 from tests.test_budget import Desk
 from tests.test_fixes import CLOSED, Shop
