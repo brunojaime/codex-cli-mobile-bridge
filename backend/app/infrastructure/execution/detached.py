@@ -207,6 +207,11 @@ class DetachedProcess:
 
     # -- estado -----------------------------------------------------------------------
     @property
+    def args(self) -> list[str]:
+        """El comando con el que se lanzó, como en un ``Popen``."""
+        return json.loads((self.folder / "lanzamiento.json").read_text(encoding="utf-8"))["argv"]
+
+    @property
     def timed_out(self) -> bool:
         return self.why == "tiempo"
 
