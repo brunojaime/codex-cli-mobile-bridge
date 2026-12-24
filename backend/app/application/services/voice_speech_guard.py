@@ -19,6 +19,11 @@ Dos filtros, sólo para turnos hablados (lo escrito a mano pasa siempre):
    falló en todos los intentos. Los
    umbrales salen de ruido y frases reales (docs/llamada-fin-de-habla.md).
 
+4. «Gracias.» es lo que Whisper escribe hasta con silencio total, y lo informa muy
+   seguro. Un murmullo que parece voz también termina así. Por eso, si el turno es
+   sólo una de esas frases cortas, se vuelve a transcribir el audio repetido dos
+   veces, con una pausa: si Bruno la dijo sale dos veces; si es inventada, no.
+
 En todos los casos se levanta :class:`NoSpeechError` (``ValueError`` con el texto
 ``no_speech``): las rutas responden 422 ``{"detail": "no_speech"}`` y la app
 muestra «No escuché nada» y sigue escuchando, sin turno para el rol.
@@ -29,10 +34,11 @@ voz detectada, nivel, motivo y cantidad de palabras) en el log del Bridge y en
 teléfono (``POST /voice/drops``). Así se puede revisar «a veces no me escucha».
 
 Frases cortas reales: «Gracias», «Chau», «Nos vemos» dichas con voz clara
-(``AMBIGUOUS_MIN_SPEECH_MS`` de voz o más) pasan; sólo se descartan cuando casi
-no hubo voz. Si el teléfono midió voz clara y el Bridge no la encuentra (por
-ejemplo voz baja con ganancia automática), se transcribe igual y sólo se
-descarta si el texto es ruido o el transcriptor no está seguro.
+(``AMBIGUOUS_MIN_SPEECH_MS`` de voz o más) pasan si salen también al repetir el
+audio; se descartan cuando casi no hubo voz o no se repiten. Si el teléfono midió
+voz clara y el Bridge no la encuentra (por ejemplo voz baja con ganancia
+automática), se transcribe igual y sólo se descarta si el texto es ruido o el
+transcriptor no está seguro.
 """
 from __future__ import annotations
 
@@ -48,12 +54,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from backend.app.infrastructure.transcription.base import (
+    AudioTranscriptionError,
+    AudioTranscriptionUnavailableError,
+)
+
 logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16_000
 MIN_SPEECH_MS = 200
-# «Gracias», «Chau»… con al menos esta voz son de Bruno, no inventadas.
+# «Gracias», «Chau»… con menos voz que ésta son inventadas; con más, se comprueban.
 AMBIGUOUS_MIN_SPEECH_MS = 300
+# Silencio entre las dos copias: pegadas, Whisper junta «Muchas gracias» en una.
+TWICE_PAUSE_MS = 1000
 # Con menos voz que esto se anotan los números aunque el turno pase.
 BRIEF_SPEECH_MS = 600
 # Sin voz encontrada, el transcriptor tiene que estar seguro de lo que oyó.
@@ -74,11 +87,13 @@ AMBIGUOUS_TRANSCRIPTS = frozenset(
     {
         "gracias",
         "muchas gracias",
+        "muchisimas gracias",
         "gracias gracias",
         "chau",
         "adios",
         "hasta la proxima",
         "nos vemos",
+        "un saludo",
         "silencio",
         "thank you",
         "bye",
@@ -159,6 +174,23 @@ def _unsure(text: str, report: "SpeechReport | None") -> bool:
     return logprob < SURE_MIN_LOGPROB or temperature > SURE_MAX_TEMPERATURE
 
 
+def _said_twice(key: str, listen_twice: "Callable[[], str]") -> bool | None:
+    """Does the phrase come out twice when the audio is played twice?
+
+    None when it could not be checked.
+    """
+    try:
+        again = normalize_transcript(listen_twice())
+    except AudioTranscriptionUnavailableError:
+        return None
+    except AudioTranscriptionError:  # nothing came out: there was no phrase
+        return False
+    except Exception:
+        logger.exception("could not listen to a short phrase again")
+        return None
+    return len(re.findall(rf"\b{re.escape(key)}\b", again)) >= 2
+
+
 def _is_brief(report: "SpeechReport | None") -> bool:
     return (
         report is not None
@@ -173,11 +205,13 @@ def check_transcript(
     speech_ms: int | None = None,
     report: "SpeechReport | None" = None,
     route: str = "",
+    listen_twice: Callable[[], str] | None = None,
 ) -> str:
     """Return the transcript, or raise :class:`NoSpeechError` if it is noise.
 
     A short real phrase («Gracias», «Chau») passes when the audio had clear
-    voice ([speech_ms] ≥ ``AMBIGUOUS_MIN_SPEECH_MS``). A guess of the
+    voice ([speech_ms] ≥ ``AMBIGUOUS_MIN_SPEECH_MS``) and [listen_twice], the
+    transcript of the same audio repeated, says it twice. A guess of the
     transcriber does not pass; pass its text as it came, with the confidence.
     """
     confidence = {
@@ -198,6 +232,13 @@ def check_transcript(
         )
         raise NoSpeechError("transcript")
     if key and key in AMBIGUOUS_TRANSCRIPTS and (speech_ms or 0) >= AMBIGUOUS_MIN_SPEECH_MS:
+        heard = _said_twice(key, listen_twice) if listen_twice is not None else None
+        log_drop(
+            {True: "phrase_confirmed", False: "phrase_invented"}.get(heard, "phrase_unchecked"),
+            route=route, report=report, words=words, dropped=heard is False, **confidence,
+        )
+        if heard is False:
+            raise NoSpeechError("transcript")
         return text
     if is_noise_transcript(text):
         log_drop("transcript_noise", route=route, report=report, words=words, **confidence)
@@ -292,6 +333,26 @@ def analyze_pcm(pcm: bytes) -> SpeechReport:
     except Exception:
         logger.exception("speech check failed; the turn goes through")
         return SpeechReport(has_speech=None)
+
+
+def doubled_pcm(pcm: bytes) -> bytes:
+    """PCM16 mono 16 kHz, a pause, and the same again."""
+    pcm = pcm[: len(pcm) // 2 * 2]
+    return pcm + bytes(2 * SAMPLE_RATE * TWICE_PAUSE_MS // 1000) + pcm
+
+
+def write_doubled_wav(source: Path, target: Path) -> None:
+    """The same recording twice in a row (any format in, PCM16 16 kHz out)."""
+    import numpy as np
+    from faster_whisper.audio import decode_audio
+
+    audio = decode_audio(str(source), sampling_rate=SAMPLE_RATE)
+    pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+    with wave.open(str(target), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(SAMPLE_RATE)
+        wav.writeframes(doubled_pcm(pcm))
 
 
 def analyze_audio_file(path: Path) -> SpeechReport:

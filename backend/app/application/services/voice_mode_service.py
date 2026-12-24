@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import re
+import tempfile
 import threading
 import time
 import unicodedata
@@ -51,6 +52,7 @@ QuickModel = Callable[[str, str, float], str | None]
 from backend.app.application.services.voice_speech_guard import (  # noqa: E402
     check_speech,
     check_transcript,
+    write_doubled_wav,
 )
 from backend.app.application.services import voice_chat_history  # noqa: E402
 from backend.app.application.services.voice_decision_options import (  # noqa: E402
@@ -2038,6 +2040,15 @@ class VoiceModeService:
                 done.append(role_id)
         return done
 
+    def _transcribe_twice(self, audio_path: Path) -> str:
+        with tempfile.TemporaryDirectory(prefix="voice-twice-") as tmp:
+            doubled = Path(tmp) / "voice-twice.wav"
+            write_doubled_wav(audio_path, doubled)
+            return self._transcribe(
+                doubled, filename=doubled.name, content_type="audio/wav",
+                language=self._language,
+            )
+
     def submit_audio(
         self,
         audio_path: str,
@@ -2069,7 +2080,10 @@ class VoiceModeService:
                 language=self._language,
             )
             # Lo que Whisper inventa con ruido no va al rol.
-            transcript = check_transcript(transcript, report=report, route="turn")
+            transcript = check_transcript(
+                transcript, report=report, route="turn",
+                listen_twice=lambda: self._transcribe_twice(Path(audio_path)),
+            )
             typed = (text or "").strip()
             return self._submit_turn(
                 f"{typed}\n\n{transcript}" if typed else transcript,
