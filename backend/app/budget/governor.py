@@ -443,7 +443,7 @@ class Governor:
 
     def _waiting_for(self, item: dict) -> str:
         runner = self.runners.get(item["source"])
-        why = self.waits(item) or (runner.full() if runner and not item["delegation"] else "")
+        why = self.waits(item) or (runner.full(item["id"]) if runner and not item["delegation"] else "")
         if why != (item["note"] or "") and (why or (item["note"] or "").startswith("Espera a que termine")):
             self._set(item["id"], note=why)  # Se ve en la cola por qué no sale.
         return why
@@ -477,7 +477,7 @@ class Governor:
                 else:
                     self._set(item["id"], state=STUCK, note=f"No arrancó: {clean(str(exc), 160)}", ended=now)
                 return
-            if runner and not item["delegation"] and (full := runner.full()):
+            if runner and not item["delegation"] and (full := runner.full(item["id"])):
                 self._set(item["id"], note=full)  # Se ocupó justo antes: es esperar, no una falla.
                 return
             tries = item["tries"] + 1
