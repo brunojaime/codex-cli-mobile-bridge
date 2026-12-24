@@ -43,7 +43,7 @@ es exacto (la pantalla); **el reparto es una estimación**: cada chat pesa segú
 Cada trabajo lleva motivo, evidencia, tamaño y cuándo está terminado; sin eso no entra. Lo chico que propone el motor de
 oportunidades entra solo. Con poco en la cola y cupo de sobra sale la
 [búsqueda propia](busqueda.md); si está apagada y la cola queda vacía con 2 puntos o más, avisa una vez por día y no inventa nada. El tamaño se estima con el
-promedio de los últimos trabajos iguales. Hasta dos a la vez, tres contando lo que mandó Bruno. Una falla se reintenta una vez.
+promedio de los últimos trabajos iguales. Hasta dos a la vez, tres contando lo que mandó Bruno; la fábrica no cuenta, trabaja en otra máquina. Una falla se reintenta una vez.
 
 Una **falla clara** que encontró un agente entra sola y va antes que las mejoras: [correcciones.md](correcciones.md).
 
