@@ -194,7 +194,8 @@ class NoveltyDesk:
         # Si acá se pueden preparar correos (``role_mail``). Lo prende el servicio de voz.
         self.can_mail = False
         self._given: dict[str, list[str]] = {}  # Direcciones que dio Bruno para un aviso y todavía no aprobó.
-        self.inbox = Inbox(path, self._notify, now=now, act=self._act, learn=self._learn, cap=self._cap, offer=self._offers, settled=self._settled, owner=self.owners.of_news)
+        self.inbox = Inbox(path, self._notify, now=now, act=self._act, learn=self._learn, cap=self._cap, offer=self._offers, settled=self._settled, owner=self.owners.of_news,
+                           lock=delegation._lock)
         self.inbox.reassign()
         delegation.already_done = self._already_done
         self._safe, self._checked = True, None
