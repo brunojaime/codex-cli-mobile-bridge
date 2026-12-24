@@ -141,6 +141,42 @@ void main() {
     expect(controller.currentSession!.id, 'nuevo');
   });
 
+  testWidgets('un Bridge que se colgó una vez no deja la lista vieja para siempre',
+      (tester) async {
+    var hung = true;
+    final phone = ChatController(
+        apiClient: ApiClient(
+            baseUrl: 'http://bridge.test',
+            client: MockClient((request) async {
+              if (hung) return Completer<http.Response>().future;
+              return http.Response(
+                  jsonEncode({
+                    'items': [
+                      {
+                        'id': 'nuevo', 'title': 'Chat nuevo', 'revision': '1',
+                        'workspace_path': '/p', 'workspace_name': 'p',
+                        'created_at': '2026-01-01T12:00:00Z',
+                        'updated_at': '2026-01-01T12:00:00Z',
+                      }
+                    ],
+                    'next_cursor': null,
+                  }),
+                  200);
+            })));
+    unawaited(phone.refreshSessions().catchError((_) {}));
+    await tester.pump(const Duration(seconds: 1));
+    hung = false;
+    await tester.pump(const Duration(minutes: 2));
+    unawaited(phone.refreshSessions().catchError((_) {}));
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(phone.sessions.map((s) => s.id), ['nuevo']);
+    phone.dispose();
+    await tester.pump(const Duration(minutes: 2));
+  });
+
   test('switch: cached history is synchronous while network is blocked',
       () async {
     await controller.selectSession('a');
