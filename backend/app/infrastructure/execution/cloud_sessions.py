@@ -38,9 +38,12 @@ class CloudSessions:
 
     def _call(self, order: dict) -> dict:
         try:
-            return json.JSONDecoder().raw_decode(self._ask(order))[0]
+            said = json.JSONDecoder().raw_decode(self._ask(order))[0]
         except ValueError as exc:
             raise CloudDown("La nube no contesta: connection (respuesta cortada)", fired=True) from exc
+        if not isinstance(said, dict):
+            raise CloudDown("La nube no contesta: connection (respuesta rara)", fired=True)
+        return said
 
     def _ask(self, order: dict) -> str:
         with tempfile.TemporaryDirectory(prefix="bridge-nube-") as folder:
@@ -51,8 +54,8 @@ class CloudSessions:
             try:
                 done = self._run(args, input=text, capture_output=True, text=True, timeout=60, cwd=folder, env=_env(**{exact_call.ORDER: text, exact_call.ONCE: str(once)}))
             except (OSError, subprocess.SubprocessError) as exc:
-                raise CloudDown(f"La nube no contesta: connection ({type(exc).__name__})", fired=once.exists()) from exc
-            fired = once.exists()
+                raise CloudDown(f"La nube no contesta: connection ({type(exc).__name__})", fired=once.exists() or self._used(getattr(exc, "stdout", None))) from exc
+            fired = once.exists() or self._used(done.stdout)
         said, error = self._result(done.stdout)
         found = re.match(r"HTTP (\d+)\s*(\{.*)", said, re.S)
         if not found:
@@ -60,6 +63,11 @@ class CloudSessions:
         if found[1] != "200":
             raise CloudDown(f"La nube no aceptó el pedido: api error {found[1]}", fired=found[1][0] == "5")
         return found[2]
+
+    @staticmethod
+    def _used(stream: str | bytes | None) -> bool:
+        """Llegó a pedir la herramienta: si el control previo no contestó a tiempo, pudo haber salido igual."""
+        return '"tool_use"' in (stream.decode(errors="replace") if isinstance(stream, bytes) else stream or "")
 
     @staticmethod
     def _result(stream: str) -> tuple[str, str]:
@@ -92,7 +100,7 @@ class CloudSessions:
     def runs(self, task: str) -> list[dict]:
         """Las últimas sesiones de la tarea: id, si sigue trabajando y cuándo empezó."""
         rows = self._call({"action": "list_runs", "trigger_id": task}).get("data")
-        if not isinstance(rows, list):
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise CloudDown("La nube no contesta: connection (sin lista)")
         return [{"id": str(r.get("id")), "idle": r.get("worker_status") == "idle", "status": str(r.get("status") or ""), "created": str(r.get("created_at") or "")} for r in rows]
 
