@@ -19,11 +19,11 @@ Sin reiniciar, de cualquiera de las dos formas:
 { "nube": { "activo": true, "tarea": "trig_…", "simultaneas": 3, "por_dia": 6, "plazo_min": 90, "automatica": true, "cambio_minimo": 400 } }
 ```
 
-Al apagarla no sale nada nuevo y a lo que corre se le pide que frene; al prenderla sigue donde quedó. La nube **no tiene un corte inmediato**: frena al leer el mensaje, en general en menos de un minuto. Mientras no lo confirma figura «Frenando», ocupa su lugar y se insiste en cada vuelta. Lo que ya volvió se comprueba igual. «Pausá lo automático» también la frena.
+Al apagarla no sale nada nuevo y a lo que corre se le pide que frene; al prenderla sigue donde quedó. La nube **no tiene un corte inmediato**: frena al leer el mensaje, en general en menos de un minuto. Mientras no lo confirma figura «Frenando», ocupa su lugar y se insiste en cada vuelta. Si justo se había cortado la respuesta y no se sabe si una salió, la busca para frenarla. Lo que ya volvió se comprueba igual. «Pausá lo automático» también la frena.
 
 ## Qué se manda
 
-- **Lo que pide Bruno:** a un rol («mandá pagos a la nube»), o lo que manda una ejecución que él ordenó (`origen`, el id de la que llama: con el de otra responde 409). Cuenta como chat de Bruno, no espera el cupo automático, y no sale con 5 puntos o menos de la semana.
+- **Lo que pide Bruno:** a un rol («mandá pagos a la nube»: un mensaje vale para una revisión, y sólo desde la charla de ese rol), o lo que manda una ejecución que él ordenó (`origen`, el id de la que llama). Si el Bridge no puede comprobar qué agente llama, responde 409. Cuenta como chat de Bruno, no espera el cupo automático, y no sale con 5 puntos o menos de la semana.
 - **Sola:** sólo con la cola vacía y cupo automático de sobra, el paquete con más de `cambio_minimo` renglones de código cambiados desde la última vez que se miró, se haya unido o no. De a una.
 
 Las dos respetan pausa, consumo extra pago, ventana de 5 horas, dato de uso viejo, disco y reinicio pendiente.
@@ -37,7 +37,7 @@ POST /voice/nube/{id}/cierre     {"resultado": "unida|descartada", "commit", "mo
 
 ## Topes
 
-3 a la vez; la configuración puede llegar a 4 y no más. Ocupa lugar todo lo que pueda estar andando allá: también lo frenado, lo que no contestó y lo que se dejó de lado sin confirmar. 6 por día, 3 sesiones por revisión, un solo reintento de la comprobación.
+3 a la vez; la configuración puede llegar a 4 y no más. Ocupa lugar todo lo que pueda estar andando allá: también lo frenado, lo que no contestó y lo que se dejó de lado sin confirmar. 6 por día, 3 sesiones por revisión, un solo reintento de la comprobación. Un dato mal escrito en la configuración vale lo de siempre: no frena la cola.
 
 ## Cuando falla
 
@@ -45,10 +45,11 @@ POST /voice/nube/{id}/cierre     {"resultado": "unida|descartada", "commit", "mo
 |---|---|
 | La nube no contesta al pedir | Queda en la cola y prueba cada vez más espaciado, hasta una hora. No gasta intentos ni frena al resto de la cola |
 | Se corta la respuesta y no se sabe si salió | Busca esa sesión por su clave antes de abrir otra |
-| Termina sin informe, o no termina en 90 minutos | Vuelve a la cola; a la tercera sesión se cierra como «No salió» y avisa una vez |
+| Lleva 10 minutos quieta sin informe, o no termina en 90 | Vuelve a la cola; a la tercera sesión se cierra como «No salió» y avisa una vez |
 | Se corta la red mientras corre | Vale lo último que se supo; el plazo corre igual |
 | El chat de la Mac termina sin cerrarla | Sale otro; si tampoco, avisa. No se unió nada |
-| Una rama aparece en `main` sin comprobar | Apaga la nube y avisa |
+| Una rama de la nube aparece en `main` y nadie la estaba comprobando | Apaga la nube y avisa |
+| Se daña `.data/nube.sqlite3` o falta un registro | Guarda el archivo aparte, empieza otro, saca de la cola lo que quedó sin datos y avisa. El resto de la cola sigue |
 
 ## Cómo sale una sesión
 

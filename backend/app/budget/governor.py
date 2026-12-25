@@ -189,6 +189,9 @@ class Governor:
         with self._lock:
             return [dict(r) for r in self._db.execute(f"SELECT * FROM queue WHERE state IN ({marks}) ORDER BY prio, created", states)]
 
+    def items(self, *states: str) -> list[dict]:
+        return self._items(*states)
+
     def _set(self, id: str, **values) -> None:
         with self._lock:
             self._db.execute(f"UPDATE queue SET {','.join(k + '=?' for k in values)} WHERE id=?", (*values.values(), id))
