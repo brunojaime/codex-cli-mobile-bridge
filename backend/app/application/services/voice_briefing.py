@@ -103,6 +103,10 @@ AMBIGUOUS = (
     "Ese «sí» de Bruno no dice a cuál de las decisiones que están esperando. No mandes nada: preguntale por una sola, nombrándola, y ofrecele "
     "un botón que la nombre («Sí, publicá el catálogo»)."
 )
+AMBIGUOUS_CANCEL = (
+    "Bruno pidió cancelar, pero no dice cuál de las decisiones que están esperando. No canceles nada: preguntale por una sola, nombrándola, y "
+    "ofrecele un botón que la nombre («Cancelá lo del catálogo»)."
+)
 
 _BARE = {"si", "sii", "dale", "ok", "okay", "listo", "bueno", "de", "una", "claro", "perfecto", "hacelo", "mandalo", "adelante", "va", "vamos", "obvio",
          "joya", "confirmo", "metele", "aprobado", "por", "favor", "gracias", "genial", "buenisimo", "eso", "esta", "bien", "che", "avanza", "segui", "procede"}
@@ -945,13 +949,16 @@ class Briefing:
         """Un «sí» que no nombra nada vale para una sola cosa: la que su dueño le puso adelante.
 
         ``target``: ``d:<ejecución>`` o ``n:<novedad>``. ``mark``: cuál fue ese mensaje de Bruno, para que no sirva dos veces."""
-        if not is_bare_yes(said):
-            return
+        if is_bare_yes(said):
+            self.check_only(target, role, mark=mark, refused=AMBIGUOUS)
+
+    def check_only(self, target: str, role: str | None, *, mark: str, refused: str) -> None:
+        """Una respuesta que no nombra nada, sea un «sí» o un «cancelalo»: sólo para lo que tiene adelante, y una vez."""
         with self._team._lock:
             data = self._team._load()
             used = data.get("yes_used") or {}
             if mark and used.get("mark") == mark and used.get("for") != target:
-                raise PermissionError(AMBIGUOUS)
+                raise PermissionError(refused)
             front = (data.get("briefing") or {}).get("front") or {}
             waiting = {f"d:{d['id']}": d.get("role") or "encargado" for d in data["delegations"] if d["status"] == "esperando_decision"}
             if target.startswith("d:") and target not in waiting:
@@ -959,8 +966,8 @@ class Briefing:
             ahead = [f"d:{front['delegation_id']}"] if front.get("delegation_id") else [r for r in front.get("refs") or [] if r.startswith("n:")]
             if ahead and not front.get("closed_at") and front.get("role") == role:
                 if target not in ahead:
-                    raise PermissionError(AMBIGUOUS)
+                    raise PermissionError(refused)
             elif target.startswith("d:") and (waiting[target] != role or sum(r == role for r in waiting.values()) > 1):
-                raise PermissionError(AMBIGUOUS)
+                raise PermissionError(refused)
             data["yes_used"] = {"mark": mark, "for": target}
             self._team._save(data)

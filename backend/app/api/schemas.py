@@ -3995,6 +3995,10 @@ class VoiceDelegationMessageRequest(BaseModel):
     role: str | None = None
 
 
+class VoiceExecutionCancelRequest(BaseModel):
+    role: str | None = None
+
+
 class NoveltyTopicRequest(BaseModel):
     role: str | None = None
     tema: str = Field(min_length=1, max_length=80)

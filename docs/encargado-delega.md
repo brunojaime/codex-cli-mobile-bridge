@@ -45,6 +45,13 @@ las reglas en el servidor; el 409 de abajo no cambia. Ver [correcciones.md](corr
   Bruno. Sin bandera ni decisión queda «detenido».
 - Para seguir la misma ejecución (responder su decisión, «pasalo a QA»,
   corregir): `POST /voice/executions/{id}/message`, con la misma barrera.
+- Para **cancelar** una que espera su decisión: `POST /voice/executions/{id}/cancel`
+  (`role`: el que lo escuchó, aunque sea de otro). Lo último que dijo Bruno tiene
+  que ser una cancelación («cancelá lo de RD», «no preguntes más sobre estas»);
+  si no, 409. Un «cancelalo» suelto vale sólo para la que tiene adelante. No
+  lanza ni manda nada: queda «cancelado por Bruno», sale de Pendientes, del
+  resumen y de los conectores, y un mensaje suyo la retoma. Una que está
+  trabajando no se corta por acá (422).
 - `POST /voice/delegations` y `/voice/delegations/{id}/message` quedan como
   alias con la misma barrera.
 
