@@ -63,6 +63,7 @@ from backend.app.application.services.voice_decision_options import (  # noqa: E
 )
 from backend.app.domain.topic_owner import MANAGER, SHARED  # noqa: E402
 from backend.app.application.services.voice_briefing import (
+    AMBIGUOUS_CANCEL,
     DECIDE,
     DECIDE_CLOSE,
     DECIDE_RULES,
@@ -75,6 +76,8 @@ from backend.app.application.services.voice_delegation_service import (  # noqa:
     keep_damaged,
     NEWS,
     ROLE_NAMES,
+    is_bare_cancellation,
+    is_cancellation,
     is_explicit_order,
     normalize,
     offer_answer,
@@ -258,6 +261,12 @@ TEAM_RULES = (
     "curl -s -X POST {bridge_url}/voice/executions/<id>/message -H "
     "'Content-Type: application/json' -d '{{\"role\": \"{role_id}\", "
     "\"text\": \"...\"}}'.\n"
+    "- Si Bruno cancela una ejecución que espera su decisión («cancelá eso», "
+    "«no preguntes más»), cerrala: curl -s -X POST "
+    "{bridge_url}/voice/executions/<id>/cancel -H 'Content-Type: "
+    "application/json' -d '{{\"role\": \"{role_id}\"}}'. Usá tu rol aunque sea "
+    "de otro. No lanza ni manda nada, y la pregunta no vuelve a salir. Cancelá "
+    "sólo lo que él nombró; si dudás cuál, preguntale.\n"
     "- Si la llamada responde 409 es porque Bruno no dio la orden: "
     "preguntale si lo mandás.\n"
     "- Bruno puede escribirte mientras trabajás: lo último que diga manda. Si "
@@ -1991,6 +2000,21 @@ class VoiceModeService:
             "delegation_id": sent.delegation_id,
             "execution_id": sent.delegation_id,
         }
+
+    def cancel_execution(self, execution_id: str, *, role_id: str | None = None) -> dict:
+        """Cierra lo que esperaba una decisión cuando Bruno lo canceló en la charla de ese rol. No lanza nada."""
+        if self._delegation is None:
+            raise ValueError("Las ejecuciones están apagadas.")
+        record = self._delegation.get(execution_id)
+        if record is None:
+            raise ValueError("Esa ejecución ya no está en el tablero.")
+        role, session_id = self._role_session_for(role_id or record.get("role"))
+        said = self._last_bruno_words(session_id) if session_id else ""
+        if not is_cancellation(said):
+            raise PermissionError("Bruno no canceló eso en la charla de ese rol: preguntáselo primero. Si te lo dijo a vos, llamá con tu propio rol.")
+        if record["status"] == "esperando_decision" and is_bare_cancellation(said):
+            self._delegation.briefing.check_only(f"d:{execution_id}", role.id, mark=self._last_bruno_mark(session_id), refused=AMBIGUOUS_CANCEL)
+        return self._delegation.call_off(execution_id)
 
     # -- compactación tras ejecutar ---------------------------------------------------
     def _schedule_compaction(self, role: VoiceRole, session_id: str, execution_id: str) -> None:
