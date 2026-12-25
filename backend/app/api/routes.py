@@ -189,6 +189,7 @@ from backend.app.api.schemas import (
     MemoryPreferenceRequest,
     OpportunityDecisionRequest,
     VoiceDelegationMessageRequest,
+    VoiceExecutionCancelRequest,
     VoiceDelegationReplyResponse,
     VoiceDelegationRequest,
     VoiceExecutionRequest,
@@ -9842,6 +9843,19 @@ async def post_voice_execution_message(
         return await run_in_threadpool(
             lambda: service.message_execution(execution_id, payload.text, role_id=role)
         )
+    except (PermissionError, ValueError) as exc:
+        raise _execution_errors(exc) from exc
+
+
+@router.post("/voice/executions/{execution_id}/cancel")
+async def cancel_voice_execution(execution_id: str, payload: VoiceExecutionCancelRequest, container: AppContainer = Depends(get_container)) -> dict:
+    """Bruno called off something waiting for his decision: it closes and is not asked again. Never launches anything."""
+    service = _voice_mode_service(container)
+    _voice_delegation(container)
+    if payload.role is not None and payload.role not in VOICE_DELEGATION_ROLES:
+        raise HTTPException(status_code=422, detail="Rol desconocido.")
+    try:
+        return await run_in_threadpool(lambda: service.cancel_execution(execution_id, role_id=payload.role))
     except (PermissionError, ValueError) as exc:
         raise _execution_errors(exc) from exc
 

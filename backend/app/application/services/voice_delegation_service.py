@@ -543,6 +543,36 @@ def is_explicit_order(text: str) -> bool:
     return yes or bool(_ORDER_VERB.search(n) or _ORDER_WORD.search(n))
 
 
+# Cancelar algo que espera su decisión: tiene que ser lo que pide la frase, no algo que nombra («que el cliente pueda cancelar el turno»).
+_CANCEL_LEAD = (r"^(?:(?:no|si|dale|ok|okay|listo|bueno|perfecto|mejor|che|entonces|ya|y|eso|esto|esa|ese|esas|esos|las|los|la|lo|dos|ambas|ambos|todo|todas|todos|"
+                r"directamente|quiero|encargad[oa]|ingeniera|vendedora|tesorer[oa]) )*")
+_CANCEL_VERB = r"(?:cancel|descart)(?:a|ar|emos|amos)(?:l[oa]s?)?"
+_CANCEL = re.compile(_CANCEL_LEAD + rf"(?:{_CANCEL_VERB}|no (?:me )?(?:lo |la |los |las )?(?:pregunt|insist)(?:es|as|en|an) mas)\b")
+_DONT_CANCEL = re.compile(r"\b(?:no|sin|tampoco|nunca) (?:(?:lo|la|los|las|me|quiero|hay que|vamos a|todavia|aun) )*(?:cancel|descart)")
+_BARE_CANCEL = re.compile(_CANCEL_LEAD + r"(?:(?:cancel|descart)(?:a|ar|emos|amos)(?:l[oa])?|no (?:me )?(?:lo |la )?(?:pregunt|insist)(?:es|as) mas)"
+                          r"(?: (?:eso|esto|esa|ese|esta|este|por favor|gracias|ya|todo))*$")
+
+
+def _clauses(text: str) -> list[str]:
+    """Cada parte de lo que dijo, sin las que son preguntas."""
+    parts = re.findall(r"[^.;,:!?\n]+[.;,:!?\n]*", text or "")
+    return [n for p in parts if "?" not in p and (n := " ".join(words(p)))]
+
+
+def is_cancellation(text: str) -> bool:
+    """Bruno pide cancelar algo («cancelá eso», «no preguntes más sobre esas»). Ante la duda, no: el rol se lo pregunta."""
+    if "?" in (text or ""):
+        return False
+    clauses = _clauses(text)
+    return not any(_DONT_CANCEL.search(c) for c in clauses) and any(_CANCEL.search(c) for c in clauses)
+
+
+def is_bare_cancellation(text: str) -> bool:
+    """Un «cancelalo» que no dice qué: vale sólo para lo que tiene adelante."""
+    clauses = _clauses(text)
+    return bool(clauses) and all(_BARE_CANCEL.search(c) or _YES_WORDS.sub("", c) in ("", "no", "gracias") for c in clauses)
+
+
 _YES = re.compile(
     r"^(si|sii|dale|ok|okay|bueno|veamos|vamos|a ver|contame|decime|mostrame|"
     r"de una|obvio|claro|joya|perfecto|metele|va)\b"
@@ -846,9 +876,10 @@ class DelegationService:
             "request": d["request"],
             "automatic": bool(d.get("automatic")),
             "cancelled": bool(d.get("cancelled")) and d["status"] == FAILED,
+            "called_off": bool(d.get("called_off")) and d["status"] == FAILED,
             "session_id": d["session_id"],
             "status": d["status"],
-            "status_text": "Espera tu respuesta" if d.get("asked") and d["status"] == WORKING else STATUS_SPOKEN.get(d["status"], d["status"]),
+            "status_text": "cancelado por Bruno" if d.get("called_off") and d["status"] == FAILED else "Espera tu respuesta" if d.get("asked") and d["status"] == WORKING else STATUS_SPOKEN.get(d["status"], d["status"]),
             "needs_answer": bool(d.get("asked")) and d["status"] == WORKING,
             "done": d["status"] == FINISHED,
             "summary": d.get("summary"),
@@ -1106,7 +1137,7 @@ class DelegationService:
             record["status"] = WORKING
             record["paused"] = False
             record["question"] = None
-            record["waits_for"] = None
+            record["waits_for"] = record["called_off"] = None
             record["asked_by_bruno"] = True  # Aunque lo haya lanzado el regulador, su final ahora es de algo que pidió él.
             if key:
                 record["orders"] = [*(record.get("orders") or []), key][-20:]
@@ -1116,6 +1147,28 @@ class DelegationService:
             self._mark_seen(data, record["id"], role_id=by_role or record.get("role") or DEFAULT_ROLE)
             self._save(data)
             return sent
+
+    def call_off(self, delegation_id: str) -> dict:
+        """Bruno canceló lo que esperaba su decisión: se cierra sin mandarle nada a ese chat y su pregunta no vuelve a salir.
+
+        Repetirlo no cambia nada, y un mensaje suyo a esa ejecución la retoma como siempre."""
+        with self._lock:
+            data = self._synced()
+            record = self._record(data, delegation_id)
+            if record is None:
+                raise ValueError("Esa ejecución ya no está en el tablero.")
+            if not (record.get("called_off") and record["status"] == FAILED):
+                if record["status"] != WAITING:
+                    raise ValueError(f"Esa ejecución no espera una decisión de Bruno: está {STATUS_SPOKEN.get(record['status'], record['status'])}.")
+                now = _iso(self._now())
+                asked = record.get("question")
+                record.update(status=FAILED, cancelled=True, called_off=now, question=None, waits_for=None, updated_at=now,
+                              summary="Bruno la canceló." + (f" Preguntaba: {asked}" if asked else ""))
+                if record.get("origin_host"):
+                    record["settled_here"] = now  # Allá sigue abierta: lo que traiga de antes no la reabre.
+                self._mark_seen(data, record["id"])
+                self._save(data)
+            return self._public(record)
 
     on_unanswered = None  # callable(job_id, request_id): la mesa de permisos lo anota.
 
@@ -1840,6 +1893,7 @@ class DelegationService:
         record["waits_for"] = None
         record["cancelled"] = status == "cancelled"
         record["set_aside"] = False
+        record["called_off"] = None
         if status != "completed":
             record["status"] = FAILED
             record["summary"] = spoken_excerpt(content, 200) or "El trabajo no pudo terminar."
