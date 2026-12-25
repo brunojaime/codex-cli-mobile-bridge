@@ -64,6 +64,7 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
   @override
   void dispose() {
     _justClosed?.cancel();
+    widget.controller.archiveNote = null; // Read.
     _scroll.dispose();
     for (final text in _texts.values) {
       text.dispose();

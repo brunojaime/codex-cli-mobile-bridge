@@ -1236,7 +1236,10 @@ class VoiceModeController extends ChangeNotifier {
         if (id == null) break;
         var archived = true;
         try {
-          await _backend.markResultSeen(id);
+          // A Bridge that hangs must not stop the ones that follow.
+          await _backend
+              .markResultSeen(id)
+              .timeout(const Duration(seconds: 20));
         } on VoiceArchiveRejected {
           archived = false;
           archiveNote = 'No se pudo archivar. Volvió a la lista.';
@@ -1258,7 +1261,9 @@ class VoiceModeController extends ChangeNotifier {
     } finally {
       _sendingArchives = false;
     }
-    unsentArchives = failed ? _archiving.length - _undoable.where((c) => c.result != null).length : 0;
+    unsentArchives = failed
+        ? _archiving.length - _undoable.where((c) => c.result != null).length
+        : 0;
     if (before != (unsentArchives, archiveNote)) _notify();
   }
 

@@ -21,6 +21,13 @@ class _Backend extends FakeBackend {
   PermissionBoard board = const PermissionBoard();
   final List<String> answers = <String>[];
   Completer<void>? holdResults;
+  Completer<void>? holdSeen;
+
+  @override
+  Future<void> markResultSeen(String resultId) async {
+    await holdSeen?.future;
+    await super.markResultSeen(resultId);
+  }
 
   @override
   Future<List<VoiceResult>> results() async {
@@ -262,6 +269,24 @@ void main() {
     expect(backend.seenResults, <String>['a']);
     expect(_key('voice-closed-bar'), findsNothing);
     expect(store.ids[VoiceClosedList.archiving], isEmpty);
+  });
+
+  testWidgets('un Bridge colgado no la da por archivada y se reintenta',
+      (tester) async {
+    final hang = Completer<void>();
+    final backend = _Backend()
+      ..holdSeen = hang
+      ..pendingResults = <VoiceResult>[_result('a')];
+    final controller = await _open(tester, backend);
+    await _tapCross(tester, 'a');
+    await tester.pump(_undoFor);
+    await tester.pump(const Duration(seconds: 21));
+    expect(controller.unsentArchives, 1);
+    backend.holdSeen = null;
+    await controller.refreshResults();
+    await tester.pump();
+    expect(controller.unsentArchives, 0);
+    expect(backend.seenResults, <String>['a']);
   });
 
   testWidgets('si el Bridge no lo acepta, vuelve a la lista y lo dice',
