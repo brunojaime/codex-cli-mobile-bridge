@@ -370,6 +370,8 @@ from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, permi
 from backend.app.novelties.inbox import BadNews
 from backend.app.novelties.radar import GUIDE as RADAR_GUIDE, BadCard, Radar
 from backend.app.api import claude_usage_routes
+from backend.app.infrastructure.execution.cloud_sessions import CloudDown, CloudSessions
+from backend.app.novelties.cloud import CLOUD, JOIN, JOIN_GUIDE, Cloud, Mirror
 from backend.app.novelties.factory import Factory
 from backend.app.novelties.hunt import BUILD as HUNT_BUILD, CANNED, CANNED_SUPPORTS, GUIDE as HUNT_GUIDE, IDEA, SEARCH, BadHunt, Hunt
 from backend.app.budget.governor import Governor, restart_waiting
@@ -395,7 +397,7 @@ from backend.app.application.services.voice_stream_service import (
     VoiceStreamService,
 )
 from backend.app.application.services.voice_chat_history import session_title
-from backend.app.api.owner_device import CALLER, agent_behind, from_owner_phone
+from backend.app.api.owner_device import CALLER, agent_behind, agent_job, agent_line, from_owner_phone
 from backend.app.application.services.role_mail import MailDesk, MailRejected, build_mail_desk
 from backend.app.application.services.voice_mode_service import (
     VOICE_ROLES,
@@ -8373,6 +8375,7 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
     desk.radar = _start_radar(container, desk)
     desk.hunt = _start_hunt(container, desk)
     desk.fixes = _start_fixes(container, desk, delegation)
+    desk.cloud = _start_cloud(container, desk, delegation)
     desk.agenda = _start_agenda(container, desk)
     service.attach_news(desk)
 
@@ -8471,6 +8474,30 @@ def _start_fixes(container: AppContainer, desk: NoveltyDesk, delegation: Delegat
 
     Thread(target=loop, name="own-fixes", daemon=True).start()
     return fixes
+
+
+def _start_cloud(container: AppContainer, desk: NoveltyDesk, delegation: DelegationService) -> Cloud:
+    """Las revisiones del SDK en la nube de Claude Code. Sin «nube» en la configuración no manda nada (docs/nube.md)."""
+    settings, budget = container.settings, desk.budget
+    cloud = Cloud(path=Path(settings.voice_mode_state_path).parent / "nube.sqlite3", config=desk._config, now=desk._now, governor=budget, delegation=delegation, notify=desk.inbox.receive,
+                  sessions=CloudSessions(command=settings.claude_command, mode=settings.claude_permission_mode), mirror=Mirror(Path.home() / ".cache/nienfos-nube/sdk.git"))
+    budget.runners[CLOUD], budget.ordered = cloud, cloud.ordered
+    budget.apps |= {CLOUD: lambda _i: "plataforma", JOIN: lambda _i: "plataforma"}
+    budget.guides[JOIN] = JOIN_GUIDE.format(url=f"http://127.0.0.1:{settings.api_port}")
+    budget.silent, budget.guarded = {*budget.silent, JOIN}, {*budget.guarded, JOIN}
+    held = budget.holds
+    budget.holds = lambda source: not cloud.active if source == CLOUD else held(source)
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(60)
+            try:
+                cloud.tick()
+            except Exception:
+                logging.getLogger(__name__).exception("cloud tick failed")
+
+    Thread(target=loop, name="cloud-reviews", daemon=True).start()
+    return cloud
 
 
 def _start_budget(container: AppContainer, desk: NoveltyDesk, delegation: DelegationService) -> Governor:
@@ -9014,7 +9041,9 @@ async def get_voice_board(
 ) -> dict:
     delegation = _voice_delegation(container)
     items = await run_in_threadpool(delegation.board)
-    return {"items": items}
+    cloud = _voice_mode_service(container).news.cloud if _voice_mode_service(container).news is not None else None
+    # Lo que corre en la nube no es una ejecución de este Bridge (no tiene chat): va aparte, con la misma forma.
+    return {"items": items} | ({"nube": await run_in_threadpool(cloud.work)} if cloud is not None and cloud.configured else {})
 
 
 def _role_connectors(container: AppContainer) -> RoleConnectors:
@@ -9311,8 +9340,9 @@ def _budget(container: AppContainer) -> Governor:
 @router.get("/voice/budget")
 async def get_budget(container: AppContainer = Depends(get_container)) -> dict:
     """What is left today for chats and for automatic work, what is running and what comes next."""
-    budget, hunt, fixes = _budget(container), _news_desk(container).hunt, _news_desk(container).fixes
-    return await run_in_threadpool(lambda: budget.view() | ({"busqueda": hunt.status()} if hunt is not None else {}) | ({"correcciones": fixes.view()} if fixes is not None else {}))
+    budget, hunt, fixes, cloud = _budget(container), _news_desk(container).hunt, _news_desk(container).fixes, _news_desk(container).cloud
+    return await run_in_threadpool(lambda: budget.view() | ({"busqueda": hunt.status()} if hunt is not None else {}) | ({"correcciones": fixes.view()} if fixes is not None else {})
+                                   | ({"nube": cloud.view()} if cloud is not None and cloud.configured else {}))
 
 
 @router.post("/voice/budget/cola", status_code=201)
@@ -9515,6 +9545,77 @@ async def answer_fault(fault_id: str, payload: FaultAnswerRequest, container: Ap
     service, role = _voice_mode_service(container), payload.role if payload.role in VOICE_DELEGATION_ROLES else None
     return await run_in_threadpool(_fix_call, lambda: _fixes(container).answer(
         fault_id, payload.hacer, lambda project, brief, app: service.launch_execution(role_id=role, project=project, brief=brief, app=app)))
+
+
+def _cloud(container: AppContainer) -> Cloud:
+    cloud = _news_desk(container).cloud
+    if cloud is None:
+        raise HTTPException(status_code=404, detail="La nube no está en esta máquina.")
+    return cloud
+
+
+def _cloud_call(run: Callable[[], dict]) -> dict:
+    try:
+        return run()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Esa revisión no existe.") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except CloudDown as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/voice/nube")
+async def get_cloud(container: AppContainer = Depends(get_container)) -> dict:
+    """SDK reviews in the Claude Code cloud: running there, back and waiting to be checked here, closed."""
+    return await run_in_threadpool(_cloud(container).view)
+
+
+@router.get("/voice/nube/{review_id}")
+async def get_cloud_review(review_id: str, container: AppContainer = Depends(get_container)) -> dict:
+    return await run_in_threadpool(_cloud_call, lambda: _cloud(container).detail(review_id))
+
+
+@router.post("/voice/nube", status_code=201)
+async def ask_cloud(request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    """A review of SDK packages: asked by Bruno to a role, or by an execution he ordered."""
+    _only_this_machine(request)
+    cloud, folder, scope = _cloud(container), str(agents_folder(container.settings)), CALLER.get()
+
+    def caller() -> str | None:
+        """El chat del agente que llama; vacío si es un agente y no se sabe cuál."""
+        line = agent_line(scope, folder)
+        job = container.message_service.get_job(agent_job(line, folder)) if line else None
+        return None if line is None else job.session_id if job else ""
+
+    def run() -> dict:
+        if payload.get("origen"):
+            return cloud.request_from(str(payload["origen"]), payload, caller=caller())
+        _voice_mode_service(container).budget_order(_said_role(None, payload), "mandar_nube")
+        return cloud.request(payload, ordered=True)
+    return await run_in_threadpool(_cloud_call, run)
+
+
+@router.post("/voice/nube/{action}")
+async def switch_cloud(action: Literal["apagar", "prender"], payload: BudgetRequest, container: AppContainer = Depends(get_container)) -> dict:
+    """Off is always allowed; on again needs Bruno to ask for it."""
+    cloud = _cloud(container)
+
+    def run() -> dict:
+        if action == "prender":
+            _voice_mode_service(container).budget_order(payload.role, "prender_nube")
+        cloud.switch(action == "prender")
+        return cloud.view()
+    return await run_in_threadpool(_cloud_call, run)
+
+
+@router.post("/voice/nube/{review_id}/cierre")
+async def close_cloud_review(review_id: str, request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    """What the chat that checked it here did with it: merged (verified against GitHub) or dropped, with its reason."""
+    _only_this_machine(request)
+    return await run_in_threadpool(_cloud_call, lambda: _cloud(container).close(review_id, payload))
 
 
 @router.get("/voice/opportunities")
