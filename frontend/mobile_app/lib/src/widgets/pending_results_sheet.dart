@@ -129,15 +129,8 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
             height: MediaQuery.sizeOf(context).height * 0.75,
             child: Column(
               children: <Widget>[
-                const SizedBox(height: 10),
-                Container(
-                    width: 40,
-                    height: 4,
-                    decoration: BoxDecoration(
-                        color: Colors.white24,
-                        borderRadius: BorderRadius.circular(2))),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
                   child: Text(
                       roleName.isEmpty
                           ? 'Pendientes'
