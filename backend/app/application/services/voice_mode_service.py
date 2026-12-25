@@ -614,6 +614,14 @@ class VoiceModeService:
         if session_id is None or not asks_for(action, self._last_bruno_words(session_id)):
             raise PermissionError("Bruno no ordenó eso: preguntáselo primero.")
 
+    def spend_order(self, role_id: str | None, action: str, *, caller: str | None) -> str:
+        """Lo mismo, para lo que vale una vez por mensaje: devuelve cuál fue. ``caller``: el chat del agente que llama; vacío si corre adentro del Bridge."""
+        _, session_id = self._role_session_for(role_id)
+        if caller is None or caller and caller != session_id:
+            raise PermissionError("Eso lo manda el rol con el que habló Bruno, desde su propia charla.")
+        self.budget_order(role_id, action)
+        return self._last_bruno_mark(session_id) or f"{session_id}:{self._last_bruno_words(session_id)}"
+
     # -- state -------------------------------------------------------------
     def _load_state(self) -> dict:
         try:

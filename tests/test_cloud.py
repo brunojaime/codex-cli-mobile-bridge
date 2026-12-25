@@ -21,6 +21,7 @@ from backend.app.main import create_app
 from backend.app.novelties import desk as desk_module
 from backend.app.novelties.cloud import (BACK, CLOUD, DROPPED, GIVEN_UP, HELD, JOIN, JOIN_GUIDE, LOST, MERGED, OUT_THERE, REPORTS, STOPPING, BadReview, Cloud, Mirror)
 from backend.app.novelties.desk import asks_for
+from backend.app.api import routes as routes_module
 from backend.app.api.owner_device import agent_job
 from tests.test_budget import Desk
 
@@ -91,7 +92,7 @@ class Station(Desk):
         return git(self.repo, "rev-parse", "HEAD")
 
     def ask(self, *packages):
-        return self.cloud.request_from(self.origin, {"paquetes": list(packages)})["id"]
+        return self.cloud.request_from(self.origin, {"paquetes": list(packages)}, caller=self.delegation.get(self.origin)["session_id"])["id"]
 
     def step(self, minutes=5):
         """El regulador decide; la red la hace la nube en su hilo, y el regulador se entera en la vuelta siguiente."""
@@ -306,6 +307,8 @@ def test_silence_and_an_empty_ending_are_never_a_finished_job(tmp_path):
     assert d.at(id) == OUT_THERE and len(d.sky.sessions) == 2
     d.comes_back(id, report=False)  # Terminó, pero sin informe.
     d.step(10)
+    assert d.at(id) == OUT_THERE  # Quieta puede estar esperando algo suyo: diez minutos más.
+    d.step(10)
     assert d.at(id) in (LOST, "saliendo") and d.cloud._get(id)["tries"] == 2 and not d.cloud._rows(BACK)
     d.step(10)
     assert len(d.sky.sessions) == 3 and d.at(id) == OUT_THERE  # Último intento.
@@ -502,7 +505,7 @@ def test_it_proposes_alone_only_with_a_big_change_and_quota_to_spare(tmp_path):
 def test_only_sdk_packages_and_never_a_secret(tmp_path, body):
     d = Station(tmp_path)
     with pytest.raises(BadReview):
-        d.cloud.request_from(d.origin, body)
+        d.cloud.request_from(d.origin, body, caller=d.delegation.get(d.origin)["session_id"])
     assert not d.cloud._rows("pedida")
 
 
@@ -513,12 +516,281 @@ def test_only_an_execution_bruno_sent_can_ask_for_it(tmp_path):
         with pytest.raises(BadReview, match="origen"):
             d.cloud.request_from(origin, {"paquetes": ["payments"]})
     mine = d.delegation.get(d.origin)["session_id"]
-    for caller in ("otro-chat", ""):  # Un agente no usa el id de otra ejecución, que se ve en el tablero.
+    for caller in ("otro-chat", "", None):  # Un agente no usa el id de otra ejecución, que se ve en el tablero.
         with pytest.raises(PermissionError):
             d.cloud.request_from(d.origin, {"paquetes": ["payments"]}, caller=caller)
     d.cloud.request_from(d.origin, {"paquetes": ["payments"]}, caller=mine)
     with pytest.raises(BadReview, match="Ya hay"):
         d.ask("payments", "seo")
+
+
+# -- segunda revisión independiente (25/12/2026) ----------------------------------------------
+
+@pytest.mark.parametrize("bad", [{"simultaneas": "tres"}, {"simultaneas": None}, {"por_dia": None}, {"plazo_min": "90"}, {"cambio_minimo": []}, {"tarea": 7}, {"activo": "no"}])
+def test_a_badly_written_setting_does_not_stop_the_queue(tmp_path, bad):
+    d = Station(tmp_path)
+    d.ask("payments")
+    own = d.add("Mejora propia", "chico")
+    d.config["nube"] |= bad
+    for _ in range(4):
+        d.step()
+    assert d.item(own["id"])["state"] == RUNNING and d.cloud.view()["a_la_vez"] == 3
+
+
+def test_a_queue_without_its_record_is_cleaned_and_the_rest_goes_on(tmp_path):
+    d = Station(tmp_path)
+    id, own = d.ask("payments"), d.add("Mejora propia", "chico")
+    d.cloud._db.execute("DELETE FROM reviews")
+    d.tick()
+    d.governor.spare()
+    d.step()
+    assert d.item(own["id"])["state"] == RUNNING and d.item(id)["state"] == OUT
+
+
+def test_a_damaged_record_is_put_aside_and_told(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.cloud._db.close()
+    (tmp_path / "nube.sqlite3").write_bytes(b"basura" * 500)
+    d.cloud = d.build()
+    d.step()
+    assert "dañó" in d.told[0]["title"] and list(tmp_path.glob("nube.sqlite3.danada-*")) and d.item(id)["state"] == OUT
+
+
+def test_a_go_on_that_arrived_without_saying_so_never_passes_the_top(tmp_path):
+    d = Station(tmp_path)
+    d.config["nube"]["simultaneas"] = 4
+    ids = [d.ask(p) for p in ("payments", "agenda", "seo", "mail")]
+    for _ in range(6):
+        d.step()
+    assert [d.at(i) for i in ids] == [OUT_THERE] * 4
+    alive, tell, fire = set(d.sky.sessions), d.sky.tell, d.sky.fire
+    victim = d.cloud._get(ids[0])["session"]
+
+    def half_deaf(session, text):
+        (alive.discard if "frená" in text else alive.add)(session)
+        tell(session, text)
+        return not (session == victim and "seguí" in text)
+
+    def count(task, text):
+        alive.add(session := fire(task, text))
+        return session
+    d.sky.tell, d.sky.fire = half_deaf, count
+    d.governor._stop(d.item(ids[0]), "x")
+    d.cloud.tick()
+    for _ in range(12):
+        d.tick(70)
+        for i in ids[1:]:
+            d.cloud._set(i, since=d.clock[0].isoformat())
+        d.cloud._attend()
+        assert len(alive) <= 4
+
+
+def test_turning_it_off_finds_the_one_whose_answer_got_lost(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.sky.lost_answer = True
+    d.step()
+    d.cloud.switch(False)
+    d.step()
+    assert [t[0] for t in d.sky.told if "frená" in t[1]] == list(d.sky.sessions) and d.at(id) == HELD
+    d.sky.lost_answer = False
+    d.cloud.switch(True)
+    d.step()
+    assert d.at(id) == OUT_THERE and len(d.sky.sessions) == 1
+
+
+def test_turning_it_off_insists_with_the_one_that_did_not_confirm_going_on(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.step()
+    d.cloud.switch(False)
+    d.cloud.switch(True)
+    tell = d.sky.tell
+    d.sky.tell = lambda s, t: (tell(s, t), "seguí" not in t)[1]
+    d.step()
+    d.cloud.switch(False)
+    d.step()
+    assert "frená" in d.sky.told[-1][1] and "seguí" in d.sky.told[-2][1] and d.at(id) == HELD
+
+
+def test_taking_out_one_that_may_have_left_frees_its_place(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.sky.fire = lambda task, text: (_ for _ in ()).throw(CloudDown("cortada", fired=True))
+    d.step()
+    d.governor.change(id, "sacar")
+    for _ in range(4):
+        d.step()
+    assert d.at(id) == GIVEN_UP
+
+
+def test_turning_it_on_while_the_stop_travels_tells_it_to_go_on(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.step()
+    tell, turned = d.sky.tell, []
+
+    def slow(session, text):
+        if "frená" in text and not turned:
+            turned.append(1)
+            d.cloud._meta("apagada", "no")
+            d.governor.tick()
+        return tell(session, text)
+    d.sky.tell = slow
+    d.cloud.switch(False)
+    d.step()
+    assert "seguí" in d.sky.told[-1][1] and d.at(id) == OUT_THERE and len(d.sky.sessions) == 1
+
+
+def test_a_branch_without_common_history_comes_back_with_a_warning(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.step()
+    git(d.repo, "checkout", "-q", "--orphan", f"claude/{id}")
+    (d.repo / REPORTS).mkdir(parents=True)
+    (d.repo / REPORTS / f"{id}.md").write_text("x")
+    d.commit("Suelta")
+    git(d.repo, "checkout", "-q", "main")
+    d.sky.sessions[d.cloud._get(id)["session"]]["idle"] = True
+    d.step()
+    assert d.at(id) == BACK and "no se pudo comparar" in d.cloud.detail(id)["fuera_de_lo_pedido"][0]
+
+
+def test_a_half_made_copy_of_the_sdk_repairs_itself(tmp_path):
+    d = Station(tmp_path)
+    copy = tmp_path / "espejo.git"
+    git(tmp_path, "init", "-q", "--bare", str(copy))
+    d.ask("payments")
+    (d.repo / "z").write_text("1")
+    d.commit("Otro")
+    (copy / "refs/heads").mkdir(parents=True, exist_ok=True)
+    (copy / "refs/heads/main.lock").write_text("")
+    d.ask("agenda")
+    assert d.cloud._git.head() == git(d.repo, "rev-parse", "HEAD")
+
+
+def test_a_strange_list_does_not_stop_the_clock(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.step()
+    d.sky.runs = lambda task: [None]
+    d.step(95)
+    assert len(d.sky.sessions) == 1 and d.at(id) != OUT_THERE
+    with pytest.raises(CloudDown):
+        CloudSessions(run=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=stream('HTTP 200\n{"data":[null]}'), stderr="")).runs("trig_x")
+
+
+def test_a_quiet_moment_is_not_the_end(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.step()
+    session = d.sky.sessions[d.cloud._get(id)["session"]]
+    session["idle"] = True
+    d.step(5)
+    session["idle"] = False
+    d.step(5)
+    session["idle"] = True
+    d.step(5)
+    assert d.at(id) == OUT_THERE and len(d.sky.sessions) == 1
+
+
+def test_main_reached_without_a_report_or_after_coming_back_is_told_too(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.step()
+    d.clock[0] = d.clock[0].now(d.clock[0].tzinfo)  # git fecha con el reloj de verdad.
+    d.cloud._set(id, launched=(d.clock[0] - timedelta(minutes=5)).isoformat())
+    d.comes_back(id, report=False)
+    git(d.repo, "checkout", "-q", f"claude/{id}")
+    git(d.repo, "commit", "-q", "--amend", "--no-edit", "--author", "Claude <noreply@anthropic.com>")
+    git(d.repo, "checkout", "-q", "main")
+    git(d.repo, "merge", "-q", "--no-ff", "-m", "Sola", f"claude/{id}")
+    d.step(5)
+    d.step(11)
+    assert not d.cloud.active and "sin que nadie" in d.told[0]["title"]
+
+
+def test_main_reached_alone_after_coming_back_is_told(tmp_path):
+    d = Station(tmp_path)
+    d.config["presupuesto"]["simultaneas"] = 0  # Su comprobación todavía no salió.
+    id = d.ask("payments")
+    d.config["presupuesto"]["simultaneas"] = 2
+    d.step()
+    d.config["presupuesto"]["simultaneas"] = 0
+    d.comes_back(id)
+    d.step()
+    assert d.at(id) == BACK
+    git(d.repo, "merge", "-q", "--no-ff", "-m", "Sola", f"claude/{id}")
+    d.step()
+    assert d.cloud.active  # La une alguien a mano y tarda un momento en cerrarla.
+    d.step()
+    assert not d.cloud.active and "sin que nadie" in d.told[0]["title"]
+
+
+def test_closing_it_takes_its_check_out_of_the_queue(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.step()
+    d.config["presupuesto"]["simultaneas"] = 0
+    d.comes_back(id)
+    d.step()
+    d.cloud.close(id, {"resultado": "descartada", "motivo": "El arreglo cambiaba lo que se cobra", "pruebas": "Repetí 12 pruebas y leí el cambio"})
+    assert d.item(f"u1-{id}")["state"] == OUT
+
+
+def test_a_stop_never_covers_that_it_came_back(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.step()
+    d.cloud._set(id, state=BACK)
+    assert d.cloud.stop(id) and d.at(id) == BACK and d.cloud.stop("sdk-nada")
+
+
+def test_a_huge_usage_file_is_not_counted(tmp_path):
+    d = Station(tmp_path)
+    id = d.ask("payments")
+    d.step()
+    d.comes_back(id)
+    git(d.repo, "checkout", "-q", f"claude/{id}")
+    (d.repo / REPORTS / f"{id}.uso.json").write_text(json.dumps({"filas": [["x", int(d.clock[0].timestamp()), "m", 90]] * 2}))
+    d.commit("Uso")
+    git(d.repo, "checkout", "-q", "main")
+    d.step()
+    assert d.at(id) == BACK and d.cloud.usage() == []
+
+
+def test_a_call_that_may_have_gone_out_counts_as_gone(tmp_path):
+    asked = json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "RemoteTrigger"}]}})
+
+    def cut(args, **kw):
+        raise subprocess.TimeoutExpired("claude", 60, output=asked.encode())
+    with pytest.raises(CloudDown) as lost:
+        CloudSessions(run=cut).fire("trig_x", "tema")
+    assert lost.value.fired
+
+
+def test_bruno_s_message_is_good_for_one_review_and_only_from_that_role(tmp_path, monkeypatch):
+    d, config = Station(tmp_path / "s"), tmp_path / "novedades.json"
+    (tmp_path / "p/nienfos-platform").mkdir(parents=True)
+    config.write_text(json.dumps({"activo": True, "presupuesto": {"activo": False}, "nube": {"activo": True, "tarea": "x"}}))
+    monkeypatch.setattr(desk_module, "CONFIG", config)
+    monkeypatch.setattr(routes_module, "NEWS_CONFIG", config)
+    app = create_app(Settings(projects_root=str(tmp_path / "p"), chat_store_path=str(tmp_path / "chat.sqlite3"), voice_mode_state_path=str(tmp_path / "voice.json"),
+                              voice_mode_delegation_state_path=str(tmp_path / "d.json"), api_port=8011))
+    who = {"line": None}
+    monkeypatch.setattr(routes_module, "agent_line", lambda scope, folder: who["line"])
+    with TestClient(app, client=("127.0.0.1", 5000)) as web:
+        web.get("/voice/nube")
+        service = next(v[1] for v in routes_module._VOICE_MODE_SERVICES.values() if v[1].news.cloud._db is not None and Path(v[1]._state_path).parent == tmp_path)
+        service.news.cloud._git = Mirror(tmp_path / "e.git", url=str(d.repo))
+        monkeypatch.setattr(service, "_role_session_for", lambda r: (r, "chat-ingeniera"))
+        monkeypatch.setattr(service, "_last_bruno_words", lambda s: "mandá pagos a la nube")
+        monkeypatch.setattr(service, "_last_bruno_mark", lambda s: "m1")
+        ask = lambda p: web.post("/voice/nube", json={"role": "ingeniera", "paquetes": [p]}).status_code  # noqa: E731
+        assert ask("payments") == 409  # No se sabe quién llama.
+        who["line"] = "claude -p"      # El rol, adentro del Bridge.
+        assert ask("no-existe") == 422 and ask("payments") == 201 and ask("agenda") == 409
 
 
 # -- la llamada ---------------------------------------------------------------------------

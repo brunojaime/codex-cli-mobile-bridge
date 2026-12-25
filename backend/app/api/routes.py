@@ -8375,7 +8375,13 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
     desk.radar = _start_radar(container, desk)
     desk.hunt = _start_hunt(container, desk)
     desk.fixes = _start_fixes(container, desk, delegation)
-    desk.cloud = _start_cloud(container, desk, delegation)
+    held = desk.budget.holds
+    try:
+        desk.cloud = _start_cloud(container, desk, delegation)
+    except Exception:  # Sin la nube el resto tiene que andar igual, y lo suyo espera en la cola.
+        logging.getLogger(__name__).exception("cloud reviews did not start")
+        desk.budget.runners.pop(CLOUD, None)
+        desk.budget.holds = lambda source: source in (CLOUD, JOIN) or held(source)
     desk.agenda = _start_agenda(container, desk)
     service.attach_news(desk)
 
@@ -9593,8 +9599,8 @@ async def ask_cloud(request: Request, payload: dict, container: AppContainer = D
     def run() -> dict:
         if payload.get("origen"):
             return cloud.request_from(str(payload["origen"]), payload, caller=caller())
-        _voice_mode_service(container).budget_order(_said_role(None, payload), "mandar_nube")
-        return cloud.request(payload, ordered=True)
+        mark = _voice_mode_service(container).spend_order(_said_role(None, payload), "mandar_nube", caller=caller())
+        return cloud.request_said(mark, payload)
     return await run_in_threadpool(_cloud_call, run)
 
 

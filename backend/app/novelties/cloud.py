@@ -9,11 +9,13 @@ El regulador nunca espera a la red: le pide acá que salga, frene o siga, y todo
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import threading
@@ -22,7 +24,7 @@ from pathlib import Path
 from typing import Callable
 
 from backend.app.application.services.voice_delegation_service import FAILED, FINISHED, STOPPED, WORKING
-from backend.app.budget.governor import DONE, OUT, STUCK
+from backend.app.budget.governor import DONE, OUT, PAUSED, READY, RUNNING, STUCK
 from backend.app.infrastructure.execution.cloud_sessions import CloudDown
 from backend.app.novelties.dates import ART
 from backend.app.novelties.model import NORMAL, clean, iso, uid
@@ -34,6 +36,11 @@ REPORTS = "docs/reports/nube-sdk"
 TRIES = 3                                      # Sesiones por revisión: cada una gasta.
 TOP = 4                                        # Bruno, 25/12/2026: 3 o 4 a la vez como máximo. La configuración puede bajarlo, no subirlo.
 DEFAULTS = {"activo": False, "tarea": "", "simultaneas": 3, "por_dia": 6, "plazo_min": 90, "automatica": True, "cambio_minimo": 400}
+LIMITS = {"simultaneas": (0, TOP), "por_dia": (0, 50), "plazo_min": (10, 600), "cambio_minimo": (1, 10**9)}
+STILL = timedelta(minutes=10)                  # Quieta puede estar esperando un proceso suyo: recién acá se da por terminada sin informe.
+MAX_USD = 100                                  # Más que esto en una revisión es un archivo roto, no un gasto.
+AUTHOR = "noreply@anthropic.com"
+BROKEN = re.compile(r"\.lock|not a git repository|corrupt|bad object|does not appear|bad config|invalid", re.I)  # La copia local, no GitHub.
 ASKED, LEAVING, OUT_THERE, STOPPING, HELD, LOST, BACK = "pedida", "saliendo", "en_la_nube", "frenando", "frenada", "sin_respuesta", "volvio"
 MERGED, DROPPED, GIVEN_UP = "unida", "descartada", "abandonada"
 OPEN, CLOSED = (ASKED, LEAVING, OUT_THERE, STOPPING, HELD, LOST, BACK), (MERGED, DROPPED, GIVEN_UP)
@@ -61,16 +68,31 @@ class BadReview(ValueError):
     pass
 
 
+def or_else(default):
+    """Para lo que llama el regulador: una falla de la nube no puede frenar al resto de la cola."""
+    def wrap(call):
+        @functools.wraps(call)
+        def safe(*args, **kw):
+            try:
+                return call(*args, **kw)
+            except Exception:  # noqa: BLE001
+                log.exception("la nube no pudo contestarle al regulador: %s", call.__name__)
+                return default() if callable(default) else default
+        return safe
+    return wrap
+
+
 class Mirror:
     """Una copia mínima del SDK para mirar ramas. Sólo lee de GitHub."""
 
     def __init__(self, path: Path, *, url: str = REPO) -> None:
         self._path, self._url = path, url
+        self._one = threading.Lock()  # Dos bajadas juntas se pisan.
 
     def _git(self, *args: str, timeout: int = 90) -> str:
         done = subprocess.run(["git", "-C", str(self._path), *args], capture_output=True, text=True, timeout=timeout, env=os.environ | {"GIT_TERMINAL_PROMPT": "0"})
         if done.returncode:
-            raise CloudDown(f"GitHub no contesta: connection ({clean(done.stderr, 120)})")
+            raise CloudDown(f"GitHub no contesta: connection ({clean(done.stderr, 300)})")
         return done.stdout.strip()
 
     def _try(self, *args: str) -> str | None:
@@ -80,15 +102,26 @@ class Mirror:
             return None
 
     def fetch(self) -> None:
-        try:
-            if not (self._path / "HEAD").exists():
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                subprocess.run(["git", "init", "-q", "--bare", str(self._path)], check=True, timeout=20)
-                for key, value in (("remote.origin.url", self._url), ("remote.origin.promisor", "true"), ("remote.origin.partialclonefilter", "blob:none")):
-                    self._git("config", key, value)
-            self._git("fetch", "-q", "--prune", "--no-tags", "origin", "+refs/heads/main:refs/heads/main", "+refs/heads/claude/*:refs/remotes/nube/*")
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise CloudDown(f"GitHub no contesta: connection ({type(exc).__name__})") from exc
+        with self._one:
+            try:
+                return self._fetch()
+            except (CloudDown, OSError, subprocess.SubprocessError) as exc:
+                if not BROKEN.search(str(exc)):
+                    raise exc if isinstance(exc, CloudDown) else CloudDown(f"GitHub no contesta: connection ({type(exc).__name__})") from exc
+            shutil.rmtree(self._path, ignore_errors=True)  # Quedó a medias (un corte en el medio): es sólo una copia, se arma de nuevo.
+            try:
+                self._fetch()
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise CloudDown(f"GitHub no contesta: connection ({type(exc).__name__})") from exc
+
+    def _fetch(self) -> None:
+        if not (self._path / "HEAD").exists():
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-q", "--bare", str(self._path)], check=True, timeout=20)
+        if self._try("config", "remote.origin.partialclonefilter") is None:  # La última que se escribe.
+            for key, value in (("remote.origin.url", self._url), ("remote.origin.promisor", "true"), ("remote.origin.partialclonefilter", "blob:none")):
+                self._git("config", key, value)
+        self._git("fetch", "-q", "--prune", "--no-tags", "origin", "+refs/heads/main:refs/heads/main", "+refs/heads/claude/*:refs/remotes/nube/*")
 
     def head(self) -> str:
         return self._git("rev-parse", "refs/heads/main")
@@ -106,6 +139,15 @@ class Mirror:
             if self.has(sha, path):
                 return "claude/" + ref.removeprefix("refs/remotes/nube/"), sha
         return None
+
+    def tips(self, since: datetime) -> list[tuple[str, str]]:
+        """Las ramas de la nube con un commit hecho allá desde ese momento."""
+        found = []
+        for line in self._git("for-each-ref", "--format=%(refname) %(objectname) %(authoremail) %(committerdate:unix)", "refs/remotes/nube").splitlines():
+            ref, sha, who, at = line.split()
+            if who == f"<{AUTHOR}>" and int(at) >= since.timestamp():
+                found.append(("claude/" + ref.removeprefix("refs/remotes/nube/"), sha))
+        return found
 
     def changed(self, sha: str) -> list[str]:
         return self._git("diff", "--name-only", f"refs/heads/main...{sha}").splitlines()
@@ -142,7 +184,23 @@ class Cloud:
         self._quiet = ""       # Por qué no se pudo mirar la última vez.
         self._listed = False   # Si la última lista llegó entera.
         self._falls, self._until = 0, None  # Caídas seguidas y hasta cuándo no se prueba.
+        self._idle: dict[str, datetime] = {}      # Desde cuándo se ve quieta cada sesión.
+        self._alone: dict[str, datetime] = {}     # Desde cuándo se ve en main algo que nadie comprobó.
+        self._hunted: dict[str, datetime] = {}    # Cuándo se buscó por última vez una que quizá salió.
+        self._watched: datetime | None = None
+        self._broken = ""
         path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._open(path)
+        except sqlite3.OperationalError:
+            raise
+        except sqlite3.DatabaseError:  # Dañada: se guarda aparte y se empieza una nueva.
+            self._db.close()
+            self._broken = f"{path.name}.danada-{now():%Y%m%d-%H%M%S}"
+            path.replace(path.with_name(self._broken))
+            self._open(path)
+
+    def _open(self, path: Path) -> None:
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         os.chmod(path, 0o600)
         self._db.row_factory = sqlite3.Row
@@ -155,7 +213,11 @@ class Cloud:
     # -- configuración e interruptor -----------------------------------------------------
     def rule(self) -> dict:
         section = self._config().get("nube")
-        return DEFAULTS | (section if isinstance(section, dict) else {})
+        rule = DEFAULTS | (section if isinstance(section, dict) else {})
+        for key, (low, high) in LIMITS.items():  # Un dato mal escrito vale lo de siempre: no frena la cola.
+            value = rule[key]
+            rule[key] = min(high, max(low, value)) if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value else DEFAULTS[key]
+        return rule | {"activo": rule["activo"] is True, "automatica": rule["automatica"] is True, "tarea": rule["tarea"] if isinstance(rule["tarea"], str) else ""}
 
     @property
     def configured(self) -> bool:
@@ -167,7 +229,7 @@ class Cloud:
 
     @property
     def top(self) -> int:
-        return max(0, min(TOP, int(self.rule()["simultaneas"])))
+        return int(self.rule()["simultaneas"])
 
     def switch(self, on: bool) -> None:
         """Apagarla no necesita reiniciar: no sale nada nuevo y a lo que corre se le pide que frene. Lo que ya volvió se comprueba igual."""
@@ -182,6 +244,9 @@ class Cloud:
                 self._db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, value))
             row = self._db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
+
+    def _halted(self) -> bool:
+        return not self.active or self._governor.paused
 
     # -- datos ---------------------------------------------------------------------------
     def _rows(self, *states: str) -> list[dict]:
@@ -202,12 +267,12 @@ class Cloud:
     # -- pedir ---------------------------------------------------------------------------
     def request_from(self, origin: str, body: dict, *, caller: str | None = None) -> dict:
         """La manda una ejecución que ordenó Bruno: gasta como esa ejecución. Lo automático no puede saltarse su cupo por acá, tampoco con el id de
-        otra. ``caller``: el chat del agente que llama, si lo es."""
+        otra. ``caller``: el chat del agente que llama; ``None`` si no se pudo saber quién es, y entonces no pasa."""
         found = self._delegation.get(origin) if origin else None
-        if found and caller is not None and caller != found["session_id"]:
-            raise PermissionError("Ese «origen» es de otra ejecución.")
         if found is None or found["origin_host"] or found["automatic"] or found["status"] != WORKING:
             raise BadReview("«origen» es el id de una ejecución en curso de este Bridge que haya mandado Bruno.")
+        if caller != found["session_id"]:
+            raise PermissionError("Ese «origen» es de otra ejecución." if caller is not None else "No pude comprobar qué agente llama: pedilo desde la ejecución, sin soltarlo en otro proceso.")
         return self.request(body, ordered=True, origin=origin)
 
     def request(self, body: dict, *, ordered: bool, origin: str = "") -> dict:
@@ -235,6 +300,21 @@ class Cloud:
                            evidence=f"Foco: {focus}", size="chico", done="Volvió una rama con informe y pruebas; después se comprueba en la Mac", source=CLOUD, first=ordered)
         return self.detail(id)
 
+    def request_said(self, mark: str, body: dict) -> dict:
+        """La pidió Bruno a un rol. ``mark``: ese mensaje, que vale para una sola revisión."""
+        key = f"orden:{hashlib.sha256(mark.encode()).hexdigest()[:24]}"
+        with self._lock:
+            if self._meta(key):
+                raise PermissionError("Con ese mensaje de Bruno ya salió una revisión. Para otra, que la pida.")
+            self._meta(key, iso(self._now()))
+        try:
+            return self.request(body, ordered=True)
+        except Exception:
+            with self._lock:
+                self._db.execute("DELETE FROM meta WHERE key=?", (key,))
+            raise
+
+    @or_else(False)
     def ordered(self, item: dict) -> bool:
         """Lo que mandó Bruno cuenta como sus chats: no espera el cupo automático, sí todo lo demás."""
         if item["source"] not in (CLOUD, JOIN):
@@ -248,6 +328,7 @@ class Cloud:
         return re.sub(r"^u\d+-", "", item)
 
     # -- lo que usa el regulador: sólo anota, nunca espera a la red -----------------------
+    @or_else("Espera a que termine una falla de la nube: no pude leer sus datos.")
     def full(self, id: str) -> str:
         """Por qué no entra ahora. Ocupa lugar todo lo que pueda estar andando allá, también lo frenado, lo que no contestó y lo abandonado sin confirmar."""
         mine = self._get(id)
@@ -267,23 +348,29 @@ class Cloud:
         return item["id"]
 
     def resume(self, id: str) -> None:
-        r = self._get(id)
-        if r["state"] == STOPPING:
-            self._set(id, state=OUT_THERE, note="")  # Todavía no había recibido el freno: sigue como estaba.
-        elif r["state"] == GIVEN_UP:
-            self._set(id, state=LEAVING, tries=0, told=0, closed=None, note="")
-        elif r["state"] in (ASKED, HELD, LOST):
-            self._set(id, state=LEAVING, note="")
+        with self._lock:
+            r = self._get(id)
+            if r["state"] == STOPPING:
+                self._set(id, state=OUT_THERE, note="")  # Todavía no había recibido el freno: sigue como estaba.
+            elif r["state"] == GIVEN_UP:
+                self._set(id, state=LEAVING, tries=0, told=0, closed=None, note="")
+            elif r["state"] in (ASKED, HELD, LOST):
+                self._set(id, state=LEAVING, note="")
 
+    @or_else(False)
     def stop(self, id: str) -> bool:
         """Pide el freno. La nube no tiene un corte: queda «frenando», ocupa su lugar y se insiste hasta que lo reciba."""
-        state = self._get(id)["state"]
-        if state == LEAVING:
-            self._set(id, state=HELD if self._get(id)["session"] else LOST, note="Se frenó antes de salir.")
-        elif state == OUT_THERE:
-            self._set(id, state=STOPPING, note="Se le pidió que frene; todavía no confirmó.")
+        with self._lock:
+            row = self._db.execute("SELECT * FROM reviews WHERE id=?", (id,)).fetchone()
+            if row is None:
+                return True
+            if row["state"] == OUT_THERE or row["state"] == LEAVING and row["session"] and row["deaf"]:
+                self._set(id, state=STOPPING, note="Se le pidió que frene; todavía no confirmó.")
+            elif row["state"] == LEAVING:
+                self._set(id, state=HELD if row["session"] else LOST, note="Se frenó antes de salir.")
         return True
 
+    @or_else(list)
     def board(self) -> list[dict]:
         status = {LEAVING: WORKING, OUT_THERE: WORKING, STOPPING: STOPPED, HELD: STOPPED, LOST: STOPPED, GIVEN_UP: FAILED}
         return [{"id": r["id"], "status": status.get(r["state"], FINISHED), "summary": r["note"], "sessions": self._own(r)} for r in self._rows(LEAVING, OUT_THERE, STOPPING, HELD, LOST, BACK, *CLOSED)]
@@ -292,6 +379,7 @@ class Cloud:
     def _own(r: dict) -> list[str]:
         return list(dict.fromkeys(row[0] for row in json.loads(r["usage"])))
 
+    @or_else(list)
     def usage(self) -> list:
         """Lo que gastaron allá, leído del archivo que cada una deja en su rama. Mientras corren no se sabe: el total sí lo muestra la pantalla de uso."""
         with self._lock:
@@ -309,11 +397,23 @@ class Cloud:
             for session in self._loose():
                 if self._still(session) or self._cloud.tell(session, STOP_THERE):
                     self._loose(drop=session)
+            for r in self._rows(HELD, LOST):
+                if r["session"] and r["deaf"] and self._halted():
+                    self._set(r["id"], state=STOPPING, note="Se le pidió que frene; todavía no confirmó.")  # Un «seguí» sin confirmar pudo haber llegado.
+                elif r["firing"] and not r["session"] and (self._halted() or self._governor.state(r["id"]) in (OUT, STUCK, None)):
+                    self._hunt(r)
             for r in self._rows(STOPPING):
-                if (self._cloud.tell(r["session"], STOP_THERE) or self._still(r["session"])) and self._get(r["id"])["state"] == STOPPING:
-                    self._set(r["id"], state=HELD, note="Se le pidió que frene y lo recibió.")
+                heard = self._cloud.tell(r["session"], STOP_THERE)
+                if not heard and not self._still(r["session"]):
+                    continue
+                with self._lock:
+                    state = self._get(r["id"])["state"]
+                    if state == STOPPING:
+                        self._set(r["id"], state=HELD, deaf=0, note="Se le pidió que frene y lo recibió.")
+                    elif state == OUT_THERE and heard:
+                        self._set(r["id"], state=LEAVING)  # La prendieron mientras viajaba el freno: hay que decirle que siga.
             for r in self._rows(LEAVING):
-                if not self.active or self._governor.paused:
+                if self._halted():
                     self.stop(r["id"])
                     continue
                 try:
@@ -323,6 +423,24 @@ class Cloud:
                     self._fell(r, exc)
         finally:
             self._network.release()
+
+    def _hunt(self, r: dict) -> None:
+        """Se cortó la respuesta al salir y ya no va a volver a salir sola: si está andando, hay que encontrarla para frenarla."""
+        now, last = self._now(), self._hunted.get(r["id"])
+        if last and now - last < timedelta(minutes=3):
+            return
+        self._hunted[r["id"]] = now
+        try:
+            session = self._adopt(str(self.rule()["tarea"]), r)
+        except CloudDown as exc:
+            self._quiet = clean(str(exc), 200)
+            return
+        if session:
+            self._runs[session] = {"id": session, "idle": False}
+            self._set(r["id"], state=STOPPING, session=session, sessions=json.dumps(list(dict.fromkeys([*json.loads(r["sessions"]), session]))), firing=None, launched=r["launched"] or iso(now), since=iso(now),
+                      note="Se le pidió que frene; todavía no confirmó.")
+        elif now - datetime.fromisoformat(r["firing"]) > timedelta(minutes=10):
+            self._set(r["id"], firing=None)  # No llegó a salir.
 
     def _still(self, session: str) -> bool:
         """Si según la última lista ya no trabaja: está quieta, o ya no existe."""
@@ -340,11 +458,14 @@ class Cloud:
         if r["session"]:  # Estaba frenada: es la misma sesión.
             if self._cloud.tell(r["session"], GO_ON):
                 return self._out(r, r["session"])
+            self._runs[r["session"]] = {"id": r["session"], "idle": False}  # Pudo haberlo recibido.
             if r["deaf"] < 3:
                 self._set(id, deaf=r["deaf"] + 1)
                 raise CloudDown("La nube no contesta: no recibió el aviso de seguir")
             self._loose(add=r["session"])  # Ya no escucha: se deja de lado y se pide de nuevo.
-            self._set(id, session=None)
+            self._set(id, session=None, deaf=0)
+            if why := self.full(id):  # La que se deja puede seguir andando y ocupa su lugar.
+                return self._set(id, state=LOST, note=why)
         if r["firing"] and (session := self._adopt(task, r)):
             return self._out(r, session)
         if r["tries"] >= TRIES:
@@ -394,13 +515,19 @@ class Cloud:
             for ask in (self._list, self._git.fetch):
                 try:
                     ask()
-                except CloudDown as exc:
-                    self._quiet = clean(str(exc), 200)
+                except Exception as exc:  # noqa: BLE001 - una respuesta rara vale como que no contestó: el plazo corre igual.
+                    self._quiet = self._why(exc)
             for r in rows:
                 try:
                     self._check(r, now)
-                except CloudDown as exc:
-                    self._quiet = clean(str(exc), 200)
+                except Exception as exc:  # noqa: BLE001 - que una no deje sin mirar a las demás.
+                    self._quiet = self._why(exc)
+
+    @staticmethod
+    def _why(exc: Exception) -> str:
+        if not isinstance(exc, CloudDown):
+            log.error("la nube contestó algo que no se entiende", exc_info=exc)
+        return clean(str(exc) if isinstance(exc, CloudDown) else f"La nube contestó algo que no se entiende ({type(exc).__name__}).", 200)
 
     def _list(self) -> None:
         self._listed = False
@@ -411,6 +538,7 @@ class Cloud:
         run, age = self._runs.get(r["session"]), now - datetime.fromisoformat(r["since"])
         late = age > timedelta(minutes=float(self.rule()["plazo_min"]))
         ended = bool(run and run["idle"]) and not self._quiet and age > timedelta(minutes=2)
+        since = self._idle.setdefault(r["session"], now) if ended else self._idle.pop(r["session"], now)
         if not (ended or late):
             return
         report = f"{REPORTS}/{r['id']}.md"
@@ -420,10 +548,46 @@ class Cloud:
             return self._came_back(r, *found)
         if r["state"] != OUT_THERE:
             return
+        if ended and now - since < STILL and not late:
+            return
+        if self._slipped(r):
+            return
         if ended:
             self._lost(r, f"Terminó sin subir el informe. {self._last_words(r['session'])}", quiet=True)
         else:
             self._lost(r, f"No terminó en {self.rule()['plazo_min']:g} minutos" + (f" y no pude mirarla: {self._quiet}" if self._quiet else "") + ".")
+
+    def _slipped(self, r: dict) -> bool:
+        """Una rama de la nube, sin informe, que ya está en main."""
+        with self._lock:
+            known = {row["sha"] for row in self._db.execute("SELECT sha FROM reviews WHERE sha IS NOT NULL")}
+        for branch, sha in self._git.tips(datetime.fromisoformat(r["launched"])):
+            if sha not in known and self._git.in_main(sha):
+                self._set(r["id"], state=STOPPING, sha=sha, branch=branch)
+                self._reached_main(r, branch, sha)
+                return True
+        return False
+
+    def _reached_main(self, r: dict, branch: str, sha: str) -> None:
+        self._warn(r, "Una rama de la nube apareció en main sin que nadie la comprobara", f"Rama {branch}, commit {sha[:10]}. Hay que revisarla ya; mientras tanto apagué la nube.")
+        self.switch(False)
+
+    def _watch_main(self) -> None:
+        """Volvió, su comprobación todavía no salió y ya está en main: nadie la miró. Dos miradas, porque quien la une a mano tarda en cerrarla."""
+        rows = [r for r in self._rows(BACK) if r["sha"] and not r["told"] and self._governor.state(f"u{r['joins']}-{r['id']}") in (READY, PAUSED)]
+        now = self._now()
+        if not rows or self._watched and now - self._watched < timedelta(minutes=3):
+            return
+        self._watched = now
+        try:
+            self._git.fetch()
+        except CloudDown:
+            return
+        for r in rows:
+            if not self._git.in_main(r["sha"]):
+                self._alone.pop(r["id"], None)
+            elif now - self._alone.setdefault(r["id"], now) >= timedelta(minutes=3):
+                self._reached_main(r, r["branch"], r["sha"])
 
     def _last_words(self, session: str) -> str:
         """Cómo terminó, para saber si la nube no la dejó trabajar (límite, caída) o no hizo lo pedido."""
@@ -433,7 +597,7 @@ class Cloud:
             return ""
 
     def _lost(self, r: dict, why: str, *, quiet: bool = False) -> None:
-        if not quiet and not self._cloud.tell(r["session"], STOP_THERE):  # Por si sigue: que no gaste en algo que se va a pedir de nuevo.
+        if not self._cloud.tell(r["session"], STOP_THERE) and not quiet:  # Por si sigue: que no gaste en algo que se va a pedir de nuevo.
             self._loose(add=r["session"])
         if r["tries"] >= TRIES:
             return self._give_up(r, f"{why} Fueron {TRIES} intentos.")
@@ -457,20 +621,24 @@ class Cloud:
 
     def _came_back(self, r: dict, branch: str, sha: str) -> None:
         packages = json.loads(r["packages"])
-        outside = [f for f in self._git.changed(sha) if not f.startswith((*(f"packages/{p}/" for p in packages), f"{REPORTS}/{r['id']}."))]
+        try:
+            changed = self._git.changed(sha)
+        except CloudDown:  # Por ejemplo, una rama sin historia común.
+            changed = ["(no se pudo comparar con main)"]
+        outside = [f for f in changed if not f.startswith((*(f"packages/{p}/" for p in packages), f"{REPORTS}/{r['id']}."))]
         rows, since, until = [], datetime.fromisoformat(r["launched"]).timestamp() - 1200, self._now().timestamp() + 1200
         try:
             # Es un archivo de afuera: una hora o un monto imposibles dejarían sin cuentas al regulador.
             for row in json.loads(self._git.read(sha, f"{REPORTS}/{r['id']}.uso.json") or '{"filas": []}')["filas"][:400]:
                 at, usd = float(row[1]), float(row[3])
-                if since <= at <= until and 0 <= usd <= 100:
+                if since <= at <= until and 0 <= usd <= MAX_USD:
                     rows.append([f"nube-{r['id']}", int(at), str(row[2])[:60], usd])
         except (ValueError, KeyError, TypeError, IndexError, OverflowError, AttributeError):
             rows = []
+        rows = rows if sum(row[3] for row in rows) <= MAX_USD else []
         self._set(r["id"], state=BACK, branch=branch, sha=sha, main_at=self._git.head(), outside=json.dumps(outside), usage=json.dumps(rows), returned=iso(self._now()), note="Volvió con informe; falta comprobarla en la Mac.")
         if self._git.in_main(sha):
-            self._warn(r, "Una rama de la nube apareció en main sin que nadie la comprobara", f"Rama {branch}, commit {sha[:10]}. Hay que revisarla ya; mientras tanto apagué la nube.")
-            self.switch(False)
+            self._reached_main(r, branch, sha)
         self._join(self._get(r["id"]))
 
     # -- la comprobación en la Mac -------------------------------------------------------
@@ -501,18 +669,35 @@ class Cloud:
                 raise BadReview(f"Ese commit no trae esta revisión: tiene que ser posterior y tener el informe {REPORTS}/{id}.md.")
         self._set(id, state=result, closed=iso(self._now()), note=why, result=json.dumps({"commit": commit, "motivo": why, "pruebas": tests}, ensure_ascii=False))
         self._seen(r, commit)
+        for n in range(1, r["joins"] + 1):  # Si la comprobación todavía no salió, ya no hace falta.
+            if self._governor.state(f"u{n}-{id}") in (READY, PAUSED, STUCK):
+                self._governor.change(f"u{n}-{id}", "sacar")
         return self.detail(id)
 
     # -- sola, cada tanto ----------------------------------------------------------------
     def tick(self) -> None:
+        if self._broken:
+            self._tell("nube:datos", "Se dañó el registro de la nube", f"Guardé el archivo aparte ({self._broken}) y empecé uno nuevo. Lo que estaba en la cola de la nube hay que pedirlo de nuevo.")
+            self._broken = ""
+        self._orphans()
         if not self.active and self._rows(LEAVING, OUT_THERE):
             self._governor.halt(CLOUD, "La nube está apagada")
         self._attend()
         self._look()
+        self._watch_main()
         for r in self._rows(*OPEN):
             self._follow(r)
         if self.active:
             self._propose()
+
+    def _orphans(self) -> None:
+        """En la cola del regulador, pero sin registro acá (se perdió o se restauró de un respaldo): no hay con qué seguirla."""
+        items = [i for i in self._governor.items(READY, PAUSED, RUNNING) if i["source"] == CLOUD or i["source"] == JOIN and i["state"] != RUNNING]
+        for item in items:
+            try:
+                self._get(self._of(item["id"]))
+            except KeyError:
+                self._governor.change(item["id"], "sacar")
 
     def _follow(self, r: dict) -> None:
         """Lo que quedó sin dueño: la revisión que se rindió, o la comprobación que terminó sin cerrar."""
@@ -534,7 +719,10 @@ class Cloud:
 
     def _warn(self, r: dict, title: str, detail: str) -> None:
         self._set(r["id"], told=1)
-        self._notify({"source": "nube", "open": None, "items": [{"uid": uid("nube", r["id"], title), "role": "ingeniera", "level": NORMAL, "topic": f"nube:{r['id']}", "title": title, "detail": detail}]})
+        self._tell(f"nube:{r['id']}", title, detail)
+
+    def _tell(self, topic: str, title: str, detail: str) -> None:
+        self._notify({"source": "nube", "open": None, "items": [{"uid": uid("nube", topic.partition(":")[2], title), "role": "ingeniera", "level": NORMAL, "topic": topic, "title": title, "detail": detail}]})
 
     def _propose(self) -> None:
         """Una por vez y sólo si sobra cupo automático: el paquete que más cambió desde que se revisó. Sin cambios grandes no manda nada."""
