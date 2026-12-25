@@ -137,6 +137,7 @@ class FakeBackend extends VoiceBackend {
   List<VoiceResult> pendingResults = <VoiceResult>[];
   final List<(String, String?, String?)> openedResults = <(String, String?, String?)>[];
   final List<String> seenResults = <String>[];
+  Object? archiveError;
 
   @override
   Future<List<VoiceResult>> results() async => pendingResults;
@@ -171,6 +172,7 @@ class FakeBackend extends VoiceBackend {
 
   @override
   Future<void> markResultSeen(String resultId) async {
+    if (archiveError != null) throw archiveError!;
     seenResults.add(resultId);
     pendingResults = pendingResults.where((r) => r.id != resultId).toList();
   }
@@ -633,6 +635,7 @@ void main() {
         vad: const VoiceVadSettings(tick: Duration(milliseconds: 10), idleRestart: Duration(seconds: 30)),
         pollInterval: const Duration(milliseconds: 20),
         noticeEvery: const Duration(milliseconds: 40),
+        undoFor: const Duration(milliseconds: 40),
       );
 
   test('automático: the owner role looks at the result right away', () async {
@@ -691,7 +694,9 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 200));
     expect(backend.spoken.map((e) => e.$2).join(' '), contains('Me llegó lo de PATSA'));
     expect(controller.lines.last.speaker, 'Tesorero');
-    await controller.archiveResult(controller.results.single);
+    controller.archiveResult(controller.results.single);
+    expect(backend.seenResults, isEmpty, reason: 'todavía se puede deshacer');
+    await Future<void>.delayed(const Duration(milliseconds: 80));
     expect(backend.seenResults, <String>['r2']);
     expect(controller.results, isEmpty);
     await controller.setNoticeMode(VoiceNoticeMode.auto);
@@ -790,14 +795,14 @@ void main() {
     expect(find.byKey(const ValueKey('voice-result-r3')), findsOneWidget);
     expect(find.byKey(const ValueKey('voice-result-r2')), findsNothing);
     // Archivar uno del Tesorero no toca el del Encargado.
-    await tester.tap(find.text('Sureste'));
-    await tester.pump(const Duration(milliseconds: 300));
-    await tester.tap(find.byKey(const ValueKey('voice-result-archive')));
+    await tester.tap(find.byKey(const ValueKey('voice-result-close-r3')));
     await tester.pump(const Duration(milliseconds: 100));
-    expect(backend.seenResults, <String>['r3']);
     expect(controller.pendingByRole, <String, int>{'encargado': 1, 'tesorero': 1});
+    // Al salir de Equipo ya no se puede deshacer: el Bridge se entera ahí.
+    expect(backend.seenResults, isEmpty);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 50));
+    expect(backend.seenResults, <String>['r3']);
   });
 
   testWidgets('reading: the text gets the screen and the controls fold into one line', (tester) async {

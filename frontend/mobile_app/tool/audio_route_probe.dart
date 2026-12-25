@@ -111,7 +111,8 @@ class ProbeBackend extends VoiceBackend {
       String? output,
       String? continues,
       int? voicedMs,
-      bool ownChat = false}) async {
+      bool ownChat = false,
+      String? clientId}) async {
     final id = 'job${++_n}';
     _ready[id] = DateTime.now().add(think);
     _log('turn $id');

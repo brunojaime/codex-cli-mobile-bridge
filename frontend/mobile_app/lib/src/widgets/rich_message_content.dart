@@ -960,6 +960,19 @@ List<md.Node> _inlineNodes(String text) => md.Document(
       extensionSet: md.ExtensionSet.gitHubFlavored,
     ).parseInline(text);
 
+/// One line without Markdown marks, for previews.
+String plainMessagePreview(String text) => _plainInlineText(text
+        .split('\n')
+        .where((line) => !RegExp(r'^[\s|:-]+$').hasMatch(line))
+        .map((line) => line
+            .trim()
+            .replaceFirst(RegExp(r'^(#{1,6}|[-*+]|>)\s+'), '')
+            .replaceAll(RegExp(r'^\||\|$'), '')
+            .replaceAll('|', '·'))
+        .join(' '))
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();
+
 String _plainInlineText(String text) =>
     _inlineNodes(text).map((node) => node.textContent).join();
 

@@ -47,6 +47,56 @@ class SharedPrefsVoiceReadStore implements VoiceReadStore {
   }
 }
 
+/// What Bruno closed in «Pendientes», kept on this phone ([bridge] apart).
+class SharedPrefsVoiceClosedStore implements VoiceClosedStore {
+  const SharedPrefsVoiceClosedStore(this.bridge);
+  final String bridge;
+
+  /// Closed cards remembered; the Bridge forgets them long before.
+  static const int _kept = 400;
+
+  String _key(VoiceClosedList list) =>
+      'voice_team_closed_${list.name}_v1:$bridge';
+
+  /// One change at a time and in order, whichever screen of Equipo asks: an
+  /// «Deshacer» never lands before what it undoes.
+  static Future<void> _turn = Future<void>.value();
+
+  Future<void> _change(VoiceClosedList list,
+      List<String> Function(List<String> ids) change) {
+    final done = _turn.then((_) async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_key(list),
+          change(prefs.getStringList(_key(list)) ?? const <String>[]));
+    });
+    _turn = done.catchError((_) {});
+    return done;
+  }
+
+  @override
+  Future<Set<String>> read(VoiceClosedList list) async {
+    await _turn;
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(_key(list)) ?? const <String>[]).toSet();
+  }
+
+  @override
+  Future<void> add(VoiceClosedList list, Iterable<String> ids) {
+    final more = ids.toList();
+    return _change(list, (now) {
+      final all = <String>{...now, ...more}.toList();
+      return all.length > _kept ? all.sublist(all.length - _kept) : all;
+    });
+  }
+
+  @override
+  Future<void> remove(VoiceClosedList list, Iterable<String> ids) {
+    final gone = ids.toSet();
+    return _change(list,
+        (now) => now.where((id) => !gone.contains(id)).toList());
+  }
+}
+
 class ApiVoiceBackend implements VoiceBackend {
   ApiVoiceBackend(this._api, {this.rich = false});
 
@@ -241,7 +291,15 @@ class ApiVoiceBackend implements VoiceBackend {
           text: text, via: via, output: output, rich: rich);
 
   @override
-  Future<void> markResultSeen(String resultId) => _api.markVoiceResultSeen(resultId);
+  Future<void> markResultSeen(String resultId) async {
+    try {
+      await _api.markVoiceResultSeen(resultId);
+    } on VoiceTurnException catch (e) {
+      final later = const <int>{408, 425, 429}.contains(e.statusCode);
+      if (e.statusCode ~/ 100 == 4 && !later) throw VoiceArchiveRejected();
+      rethrow;
+    }
+  }
 
   @override
   Future<List<int>> speech(String text, {required String voice}) async {

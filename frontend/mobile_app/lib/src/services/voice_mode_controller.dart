@@ -175,6 +175,47 @@ class MemoryVoiceReadStore implements VoiceReadStore {
   Future<void> write(Map<String, String> value) async => keys = value;
 }
 
+/// [archiving]: closed here, the Bridge does not know yet. [hidden]: closed for
+/// good, never shown again on this phone.
+enum VoiceClosedList { archiving, hidden }
+
+/// What Bruno closed in «Pendientes»: outlives the app being closed.
+abstract class VoiceClosedStore {
+  Future<Set<String>> read(VoiceClosedList list);
+  Future<void> add(VoiceClosedList list, Iterable<String> ids);
+  Future<void> remove(VoiceClosedList list, Iterable<String> ids);
+}
+
+class MemoryVoiceClosedStore implements VoiceClosedStore {
+  final Map<VoiceClosedList, Set<String>> ids = <VoiceClosedList, Set<String>>{
+    for (final list in VoiceClosedList.values) list: <String>{}
+  };
+  @override
+  Future<Set<String>> read(VoiceClosedList list) async =>
+      Set<String>.of(ids[list]!);
+  @override
+  Future<void> add(VoiceClosedList list, Iterable<String> more) async =>
+      ids[list]!.addAll(more);
+  @override
+  Future<void> remove(VoiceClosedList list, Iterable<String> gone) async =>
+      ids[list]!.removeAll(gone.toList());
+}
+
+/// The Bridge refused to archive it: trying again is useless.
+class VoiceArchiveRejected implements Exception {}
+
+/// Something Bruno just closed and can still bring back.
+class ClosedCard {
+  const ClosedCard(this.label,
+      {this.result, this.place = 0, this.informed = const <String>[]});
+  final String label;
+
+  /// A result and where it was in the list; null: the informed notices.
+  final VoiceResult? result;
+  final int place;
+  final List<String> informed;
+}
+
 /// Server calls used by the voice mode.
 abstract class VoiceBackend {
   Future<List<VoiceRole>> roles();
@@ -463,8 +504,11 @@ class VoiceModeController extends ChangeNotifier {
     this.initialRoleId,
     this.separateChats = true,
     this.readStore,
+    VoiceClosedStore? closedStore,
+    this.undoFor = const Duration(seconds: 7),
     bool startMuted = false,
   })  : muted = startMuted,
+        _closedStore = closedStore ?? MemoryVoiceClosedStore(),
         _backend = backend,
         _microphone = microphone,
         _speaker = speaker,
@@ -497,6 +541,10 @@ class VoiceModeController extends ChangeNotifier {
   /// which only has the current conversation.
   final bool separateChats;
   final VoiceReadStore? readStore;
+  final VoiceClosedStore _closedStore;
+
+  /// How long «Deshacer» stays after closing a card.
+  final Duration undoFor;
 
   VoicePhase phase = VoicePhase.starting;
   List<VoiceRole> roles = const <VoiceRole>[];
@@ -549,6 +597,7 @@ class VoiceModeController extends ChangeNotifier {
     final asked = ++_permissionsAsk;
     try {
       final fresh = await _backend.permissions();
+      await _closedReady;
       // An older look, or one from before the last tap, would bring back what was already answered.
       if (_disposed || asked < _permissionsFrom) return;
       _permissionsFrom = asked;
@@ -722,6 +771,13 @@ class VoiceModeController extends ChangeNotifier {
         resultsSupported = true;
       }
     } catch (_) {}
+    // Closed last time and never sent: before the Bridge asks about it again.
+    await _closedReady;
+    if (_archiving.isNotEmpty) {
+      await _sendArchives()
+          .timeout(const Duration(seconds: 3), onTimeout: () {});
+    }
+    if (_disposed) return;
     unawaited(refreshResults());
     if (separateChats) unawaited(_openChats());
     _pollTimer = Timer.periodic(pollInterval, (_) => unawaited(_pollJobs()));
@@ -1029,10 +1085,18 @@ class VoiceModeController extends ChangeNotifier {
     _checkingResults = true;
     _lastResultsCheck = DateTime.now();
     try {
-      final fresh = await _backend.results();
+      await _closedReady;
+      final asked = ++_resultsAsk;
+      final all = await _backend.results();
+      // Closed here, maybe after this look left.
+      final fresh = all.where((r) =>
+          !_archiving.contains(r.id) && (_archivedAt[r.id] ?? 0) < asked);
       results = fresh.where((r) => !r.seen).toList();
-      toldResults = fresh.where((r) => r.seen && r.toldAt != null).toList();
-      if (fresh.isNotEmpty) resultsSupported = true;
+      toldResults = fresh
+          .where((r) => r.seen && r.toldAt != null && !_hidden.contains(r.id))
+          .toList();
+      unawaited(_sendArchives());
+      if (all.isNotEmpty) resultsSupported = true;
       _notify();
     } catch (_) {
       // Older Bridges: no list.
@@ -1065,15 +1129,137 @@ class VoiceModeController extends ChangeNotifier {
     await _listen();
   }
 
-  /// Archive a result without discussing it.
-  Future<void> archiveResult(VoiceResult result) async {
-    results = results.where((r) => r.id != result.id).toList();
-    _notify();
+  // -- closing cards ----------------------------------------------------------
+  // The Bridge cannot reopen what was archived, so it is told when «Deshacer»
+  // is over. Meanwhile (or without connection) the phone remembers it: closing
+  // the app or a failed call never loses it.
+
+  final Set<String> _archiving = <String>{};
+  final Set<String> _hidden = <String>{};
+  late final Future<void> _closedReady = _readClosed();
+  final List<ClosedCard> _undoable = <ClosedCard>[];
+  Timer? _undoTimer;
+  bool _sendingArchives = false;
+  int _resultsAsk = 0;
+
+  /// The last look at the list that may still bring an archived result.
+  final Map<String, int> _archivedAt = <String, int>{};
+
+  /// What «Deshacer» brings back now (null: nothing), and how many there are.
+  ClosedCard? get lastClosed => _undoable.lastOrNull;
+  int get undoableCount => _undoable.length;
+
+  /// Closed cards that did not reach the Bridge; it keeps trying.
+  int unsentArchives = 0;
+
+  /// The Bridge refused to archive something and it is back on the list.
+  String? archiveNote;
+
+  /// Agents that went on without an answer, minus the ones Bruno dismissed.
+  List<PendingPermission> get informed =>
+      permissions.informed.where((p) => !_hidden.contains(p.id)).toList();
+
+  Future<void> _readClosed() async {
     try {
-      await _backend.markResultSeen(result.id);
-    } catch (_) {
-      unawaited(refreshResults());
+      _archiving.addAll(await _closedStore.read(VoiceClosedList.archiving));
+      _hidden.addAll(await _closedStore.read(VoiceClosedList.hidden));
+    } catch (_) {}
+  }
+
+  void _remember(Future<void> change) => unawaited(change.catchError((_) {}));
+
+  /// Archive a result without discussing it; «Deshacer» brings it back.
+  void archiveResult(VoiceResult result) {
+    final place = results.indexWhere((r) => r.id == result.id);
+    if (_disposed || place < 0 || !_archiving.add(result.id)) return;
+    results = results.where((r) => r.id != result.id).toList();
+    _remember(_closedStore.add(VoiceClosedList.archiving, <String>[result.id]));
+    _closed(ClosedCard(result.heading, result: result, place: place));
+  }
+
+  /// The notices that ask for nothing: these do not come back, new ones show.
+  void dismissInformed() {
+    final ids = informed.map((p) => p.id).toList();
+    if (_disposed || ids.isEmpty) return;
+    _hidden.addAll(ids);
+    _remember(_closedStore.add(VoiceClosedList.hidden, ids));
+    _closed(ClosedCard('Siguió sin tu respuesta', informed: ids));
+  }
+
+  void _closed(ClosedCard card) {
+    archiveNote = null;
+    _undoable.add(card);
+    _waitUndo();
+    _notify();
+  }
+
+  void _waitUndo() {
+    _undoTimer?.cancel();
+    if (_undoable.isEmpty) return;
+    _undoTimer = Timer(undoFor, () {
+      _undoable.clear();
+      _notify();
+      unawaited(_sendArchives());
+    });
+  }
+
+  /// Bring back the last one closed. Tapping again, the one before.
+  ClosedCard? undoClose() {
+    if (_disposed || _undoable.isEmpty) return null;
+    final card = _undoable.removeLast();
+    final result = card.result;
+    if (result == null) {
+      _hidden.removeAll(card.informed);
+      _remember(_closedStore.remove(VoiceClosedList.hidden, card.informed));
+    } else {
+      _archiving.remove(result.id);
+      _remember(
+          _closedStore.remove(VoiceClosedList.archiving, <String>[result.id]));
+      results = <VoiceResult>[...results]
+        ..insert(math.min(card.place, results.length), result);
     }
+    _waitUndo();
+    _notify();
+    return card;
+  }
+
+  Future<void> _sendArchives() async {
+    if (_sendingArchives) return;
+    _sendingArchives = true;
+    final before = (unsentArchives, archiveNote);
+    var failed = false;
+    try {
+      while (!failed) {
+        final undoable = _undoable.map((c) => c.result?.id).toSet();
+        final id =
+            _archiving.where((id) => !undoable.contains(id)).firstOrNull;
+        if (id == null) break;
+        var archived = true;
+        try {
+          await _backend.markResultSeen(id);
+        } on VoiceArchiveRejected {
+          archived = false;
+          archiveNote = 'No se pudo archivar. Volvió a la lista.';
+        } catch (_) {
+          failed = true;
+          break;
+        }
+        _archiving.remove(id);
+        _remember(_closedStore.remove(VoiceClosedList.archiving, <String>[id]));
+        if (!archived) {
+          unawaited(refreshResults());
+          continue;
+        }
+        _archivedAt[id] = _resultsAsk;
+        // Told by the summary too: it does not come back as «Ya te lo conté».
+        _hidden.add(id);
+        _remember(_closedStore.add(VoiceClosedList.hidden, <String>[id]));
+      }
+    } finally {
+      _sendingArchives = false;
+    }
+    unsentArchives = failed ? _archiving.length - _undoable.where((c) => c.result != null).length : 0;
+    if (before != (unsentArchives, archiveNote)) _notify();
   }
 
   /// The latest reply on screen that offers quick answers (null if none is
@@ -2350,6 +2536,10 @@ class VoiceModeController extends ChangeNotifier {
     _disposed = true;
     _vadTimer?.cancel();
     _pollTimer?.cancel();
+    // Nobody can undo it anymore: tell the Bridge now.
+    _undoTimer?.cancel();
+    _undoable.clear();
+    if (_archiving.isNotEmpty) unawaited(_sendArchives());
     unawaited(_speaker.stop());
     _dropStream();
     unawaited(_cue.dispose());

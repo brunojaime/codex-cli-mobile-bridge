@@ -5840,6 +5840,7 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
             cue: ChimeVoiceCue(equipoAudio: true),
             announceNoticesOnStart: announceNotices,
             readStore: SharedPrefsVoiceReadStore(api.baseUrl),
+            closedStore: SharedPrefsVoiceClosedStore(api.baseUrl),
             // From the Equipo button the mic starts off: Bruno often opens it
             // only to look. «Escuchar» on a notice keeps it hands-free.
             startMuted: !announceNotices,
