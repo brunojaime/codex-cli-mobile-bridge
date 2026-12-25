@@ -253,7 +253,7 @@ class BridgeConnector:
         waiting = [item(d) for d in board if d["status"] == "esperando_decision" and not self._delegation.solved(d)]
         running = [item(d) for d in board if d["status"] == "trabajando"]
         # Frenadas sin cerrar: no hicieron una pregunta, pero suelen depender de Bruno.
-        stopped = [item(d) for d in board if d["status"] in {"detenido", "fallo"}][:10]
+        stopped = [item(d) for d in board if d["status"] in {"detenido", "fallo"} and not d.get("called_off")][:10]
         known = {e["id"] for e in waiting + running + stopped}
         rest = [
             {"id": r["id"], "ejecucion": r.get("delegation_id"), "proyecto": r.get("project_name"),

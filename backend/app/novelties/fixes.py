@@ -386,6 +386,8 @@ class Fixes:
         for row in self._rows("SELECT * FROM faults WHERE state=?", ASK):
             if not row["asked"]:
                 self._ask(row, row["reason"])  # Quedó sin salir: la bandeja no la repite si ya le había llegado.
+            elif row["reason"].startswith(DECISION) and (self._delegation.get(row["delegation"] or "") or {}).get("called_off"):
+                self._set(row["id"], state=LEFT, reason="La canceló Bruno.")
             elif row["reason"].startswith(DECISION) and self._governor.state(row["work"]) in IN_QUEUE:
                 self._set(row["id"], state=QUEUED, reason="")  # Bruno la contestó en el chat y siguió.
         for row in self._rows("SELECT * FROM faults WHERE state=? AND urgent=1 AND id NOT IN (SELECT fault FROM alarms)", QUEUED):
