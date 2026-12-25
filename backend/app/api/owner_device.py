@@ -71,11 +71,12 @@ def processes() -> dict[int, tuple[int, str]]:
     return {int(r[0]): (int(r[1]), r[2]) for r in rows if len(r) == 3}
 
 
-def agent_behind(scope: dict | None, agents: str, look: Callable[[int], str] = lsof, tree: Callable[[], dict[int, tuple[int, str]]] = processes) -> bool:
-    """True si quien llama desciende de un agente de este Bridge. ``agents``: la carpeta de sus agentes aparte. Si no se puede saber, no lo es."""
+def agent_line(scope: dict | None, agents: str, look: Callable[[int], str] = lsof, tree: Callable[[], dict[int, tuple[int, str]]] = processes) -> str | None:
+    """El proceso del agente de este Bridge del que desciende quien llama. ``agents``: la carpeta de sus agentes aparte. ``None`` si no es un agente o no se
+    puede saber."""
     peer = (scope or {}).get("bridge_peer")
     if not peer or peer[0] not in LOOPBACK:
-        return False
+        return None
     try:
         pid, held = None, ""
         for line in look(int(peer[1])).splitlines():
@@ -84,13 +85,23 @@ def agent_behind(scope: dict | None, agents: str, look: Callable[[int], str] = l
                 pid = int(held)
         table = tree() if pid else {}
     except (OSError, ValueError, subprocess.SubprocessError):
-        return False
+        return None
     me = os.getpid()
     if pid == me:  # El propio Bridge.
-        return False
+        return None
     while pid and pid in table:
         parent, command = table[pid]
         if parent == me or "agent_host.py" in command and agents in command:
-            return True
+            return command
         pid = parent
-    return False
+    return None
+
+
+def agent_behind(scope: dict | None, agents: str, look: Callable[[int], str] = lsof, tree: Callable[[], dict[int, tuple[int, str]]] = processes) -> bool:
+    """True si quien llama desciende de un agente de este Bridge. Si no se puede saber, no lo es."""
+    return agent_line(scope, agents, look, tree) is not None
+
+
+def agent_job(line: str, agents: str) -> str:
+    """Qué trabajo es, según la carpeta que lleva ese proceso. Vacío si corre adentro del Bridge."""
+    return line.partition(agents.rstrip("/") + "/")[2].split(" ")[0].strip("/")

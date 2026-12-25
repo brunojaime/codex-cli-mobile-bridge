@@ -1,0 +1,67 @@
+# La nube revisa el SDK
+
+Bruno, 25/12/2026: «Sí, mandá las tres». La nube de Claude Code es otra computadora de la cola del [regulador](presupuesto.md), **sólo para revisar paquetes de nienfos-platform**.
+
+```
+cola → sesión en la nube → rama claude/… con informe → chat en la Mac que repite las pruebas → unida a main | descartada con motivo
+```
+
+Allá todo es simulado. No recibe secretos, no publica y no toca `main`. Lo que vuelve no cuenta hasta que un chat de acá lo comprueba y el Bridge encuentra ese commit en GitHub.
+
+## Prenderla y apagarla
+
+Sin reiniciar, de cualquiera de las dos formas:
+
+- «Apagá la nube» → `POST /voice/nube/apagar`. Siempre se puede. «Prendé la nube» → `/voice/nube/prender`, sólo si Bruno lo pide (409 si no). Se recuerda al reiniciar.
+- En `~/.config/codex-bridge/novedades.json`, `"activo": false`:
+
+```json
+{ "nube": { "activo": true, "tarea": "trig_…", "simultaneas": 3, "por_dia": 6, "plazo_min": 90, "automatica": true, "cambio_minimo": 400 } }
+```
+
+Al apagarla no sale nada nuevo y a lo que corre se le pide que frene; al prenderla sigue donde quedó. La nube **no tiene un corte inmediato**: frena al leer el mensaje, en general en menos de un minuto. Mientras no lo confirma figura «Frenando», ocupa su lugar y se insiste en cada vuelta. Lo que ya volvió se comprueba igual. «Pausá lo automático» también la frena.
+
+## Qué se manda
+
+- **Lo que pide Bruno:** a un rol («mandá pagos a la nube»), o lo que manda una ejecución que él ordenó (`origen`, el id de la que llama: con el de otra responde 409). Cuenta como chat de Bruno, no espera el cupo automático, y no sale con 5 puntos o menos de la semana.
+- **Sola:** sólo con la cola vacía y cupo automático de sobra, el paquete con más de `cambio_minimo` renglones de código cambiados desde la última vez que se miró, se haya unido o no. De a una.
+
+Las dos respetan pausa, consumo extra pago, ventana de 5 horas, dato de uso viejo, disco y reinicio pendiente.
+
+```
+GET  /voice/nube                 corriendo, en cola, por comprobar y cerradas (también en /voice/budget y, lo que corre, en /voice/board)
+GET  /voice/nube/{id}            rama, commit, enlace a la sesión y resultado
+POST /voice/nube                 {"role" u "origen", "paquetes": ["payments"], "foco": "…"}         ┐ sólo desde esta máquina
+POST /voice/nube/{id}/cierre     {"resultado": "unida|descartada", "commit", "motivo", "pruebas"}   ┘
+```
+
+## Topes
+
+3 a la vez; la configuración puede llegar a 4 y no más. Ocupa lugar todo lo que pueda estar andando allá: también lo frenado, lo que no contestó y lo que se dejó de lado sin confirmar. 6 por día, 3 sesiones por revisión, un solo reintento de la comprobación.
+
+## Cuando falla
+
+| Qué pasa | Qué hace el Bridge |
+|---|---|
+| La nube no contesta al pedir | Queda en la cola y prueba cada vez más espaciado, hasta una hora. No gasta intentos ni frena al resto de la cola |
+| Se corta la respuesta y no se sabe si salió | Busca esa sesión por su clave antes de abrir otra |
+| Termina sin informe, o no termina en 90 minutos | Vuelve a la cola; a la tercera sesión se cierra como «No salió» y avisa una vez |
+| Se corta la red mientras corre | Vale lo último que se supo; el plazo corre igual |
+| El chat de la Mac termina sin cerrarla | Sale otro; si tampoco, avisa. No se unió nada |
+| Una rama aparece en `main` sin comprobar | Apaga la nube y avisa |
+
+## Cómo sale una sesión
+
+Hay una tarea programada de claude.ai, **sin horario y sin conectores**, con las reglas fijas; el trabajo está en `scripts/nube/PEDIDO.md` del SDK. El Bridge sólo la dispara con la clave, los paquetes y el foco, y rechaza un foco que parezca traer una clave.
+
+- `cloud_sessions.py` usa la CLI con el modelo rápido como caño: `exact_call.py` corta toda llamada que no sea exactamente la preparada, y sólo deja una. Se cree lo que devuelve la herramienta, no lo que dice el modelo.
+- **Permisos:** disparar una sesión pide aprobación. Se usa el modo que Bruno configuró para los agentes de este Bridge (`CLAUDE_PERMISSION_MODE`, hoy `bypassPermissions`). Si se cambia por uno que pregunta, la nube deja de salir y el trabajo queda en la cola.
+- **Lo que no tiene traba técnica:** la app de GitHub llega a todos los repositorios de Bruno. Que la nube use sólo éste lo dicen el pedido y la tarea; que una rama no llegue a `main` lo limita además el permiso de cada sesión, y el Bridge lo controla.
+
+## Cuánto gasta
+
+Sale del mismo cupo semanal; no hay consumo extra. Mientras corre, el Bridge no puede medirla: el total sí se ve en la pantalla de uso. Al volver trae su consumo (`<clave>.uso.json`), que se controla y se suma a su trabajo; se promedia aparte de lo local. Referencia del 25/12: menos de un cuarto de punto por revisión, más la comprobación en la Mac.
+
+Todo lo que habla con la nube o con GitHub corre en su propio hilo: el regulador sólo anota lo que quiere y nunca espera a la red.
+
+Datos en `.data/nube.sqlite3`; copia mínima del SDK (2 MB) en `~/.cache/nienfos-nube`. Código: `backend/app/novelties/cloud.py`. Sólo está encendida en la Mac.

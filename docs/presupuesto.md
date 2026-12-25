@@ -52,6 +52,8 @@ pregunta cómo va, lo frena y lo retoma por ssh (`~/.local/share/nienfos-fabrica
 chats, los que la prueban y los que la comparan. Va de a uno y sólo si entra en el cupo automático; si no, espera en la cola. Si la Lenovo
 no contesta, vale lo último que se supo: una red caída no es un trabajo terminado.
 
+La **revisión de paquetes del SDK** puede correr en la nube de Claude Code, con su propio tope e interruptor: [nube.md](nube.md).
+
 ## Permisos que nadie contesta
 
 El Bridge **nunca concede un permiso solo**: Permitir es siempre un toque de Bruno. Cómo se avisa y se contesta:
