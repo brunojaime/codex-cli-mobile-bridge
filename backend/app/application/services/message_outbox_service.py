@@ -15,7 +15,7 @@ import sqlite3
 import threading
 from typing import Any
 
-from backend.app.application.services.message_service import MaintenanceModeError
+from backend.app.application.services.message_service import MaintenanceModeError, MessageService
 from backend.app.bridge_work import track
 from backend.app.domain.entities.codex_options import CodexRunOptions
 
@@ -294,6 +294,9 @@ class MessageOutboxService:
             return None
 
     def _complete(self, submission_id, job):
+        payload = json.loads(self._db.execute(
+            "SELECT payload FROM message_intake WHERE id=?", (submission_id,)
+        ).fetchone()["payload"])
         result = {
             "job_id": job.id,
             "session_id": job.session_id,
@@ -302,7 +305,9 @@ class MessageOutboxService:
             "agent_type": job.agent_type.value,
             "run_id": job.run_id,
             "provider_session_id": job.provider_session_id,
-            "user_text": job.message,
+            # A text that joined a running turn is not the text of that job.
+            "user_text": payload["message"] if payload["kind"] == "text" else job.message,
+            "user_message_id": MessageService._client_submission_message_id(submission_id),
         }
         self._db.execute(
             "UPDATE message_intake SET state='accepted',result=?,error=NULL,audio=NULL WHERE id=?",
