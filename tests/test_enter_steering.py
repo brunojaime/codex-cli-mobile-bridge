@@ -189,7 +189,11 @@ def test_a_steer_whose_answer_was_lost_is_not_sent_again_by_the_queue(tmp_path):
             None,
         )
         wait_until(lambda: queue.get(submission)["state"] == "accepted")
-        assert queue.get(submission)["job"]["job_id"] == job.id
+        receipt = queue.get(submission)["job"]
+        assert receipt["job_id"] == job.id
+        # The phone shows what he wrote now, not the order that started the job.
+        assert receipt["user_text"] == "usá SQLite"
+        assert receipt["user_message_id"] in {m.id for m in repository.list_messages(session.id)}
     finally:
         queue.close()
     wait_done(provider, job.id)

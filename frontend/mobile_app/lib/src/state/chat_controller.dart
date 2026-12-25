@@ -1172,7 +1172,9 @@ class ChatController extends ChangeNotifier {
       final known = _currentSession?.id == entry.sessionId ? _currentSession?.messages : _sessionCache[entry.sessionId]?.messages;
       _optimisticTextMessages[token] = _OptimisticTextMessage(
         sessionId: accepted.sessionId,
-        knownMessageIds: (known ?? const <ChatMessage>[]).map((message) => message.id).toSet(),
+        // The Bridge may have delivered this very message before its receipt.
+        knownMessageIds: (known ?? const <ChatMessage>[]).map((message) => message.id).toSet()
+          ..remove(entry.job!['user_message_id']),
         message: ChatMessage(id: 'outbox-accepted-${entry.id}',
           text: entry.job!['user_text'] as String? ?? entry.payload['message'] as String,
           isUser: true, authorType: ChatMessageAuthorType.human,

@@ -103,6 +103,32 @@ void main() {
     }
   });
 
+  test('lo que ya se había sumado al trabajo no queda repetido en pantalla', () async {
+    final transport = QueueApi();
+    final queue = MessageOutbox(api: transport, store: MemoryStore(), pollInterval: const Duration(milliseconds: 5));
+    final server = _RolloutApi()
+      ..read = (id, _) async => _session(id).copyWith(messages: [
+          _message('primera', 'hacé la tarea', runId: 'run'),
+          _message('sumado', 'usá SQLite', runId: 'run'),
+        ]);
+    final phone = ChatController(apiClient: server, outbox: queue);
+    try {
+      await phone.selectSession('a');
+      await phone.enqueueMessage('usá SQLite', submissionId: 'envio-1');
+      await until(() => transport.submissions.isNotEmpty);
+      transport.receipts['envio-1'] = {
+        'id': 'envio-1', 'state': 'accepted', 'error': null,
+        'job': {'job_id': 'job', 'session_id': 'a', 'status': 'running', 'run_id': 'run',
+            'user_text': 'usá SQLite', 'user_message_id': 'sumado'},
+      };
+      await until(() => queue.entries.isEmpty);
+      await phone.selectSession('a');
+      expect(phone.messages.where((m) => m.isUser).map((m) => m.text), ['hacé la tarea', 'usá SQLite']);
+    } finally {
+      phone.dispose(); queue.dispose();
+    }
+  });
+
   testWidgets('Bridge colgado: el mensaje queda guardado en el teléfono a los pocos segundos', (tester) async {
     final hung = _RolloutApi()..capabilitiesGate = Completer<void>();
     final transport = QueueApi();
