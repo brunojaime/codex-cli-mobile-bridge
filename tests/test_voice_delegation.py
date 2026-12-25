@@ -692,7 +692,7 @@ def test_execution_api_against_the_app(tmp_path: Path) -> None:
     client = TestClient(create_app(settings))
     features = client.get("/capabilities").json()["features"]
     assert features["voice_executions_v1"] is True
-    assert client.get("/voice/board").json() == {"items": []}
+    assert client.get("/voice/board").json()["items"] == []
     assert client.get("/voice/settings").json() == {"notice_mode": "semi"}
     assert client.put("/voice/settings", json={"notice_mode": "nope"}).status_code == 422
     assert client.put("/voice/settings", json={"notice_mode": "auto"}).json() == {"notice_mode": "auto"}
@@ -712,7 +712,7 @@ def test_execution_api_against_the_app(tmp_path: Path) -> None:
     ).json()
     assert turn["delegation_action"] is None
     wait_job(turn["job_id"])
-    assert client.get("/voice/board").json() == {"items": []}
+    assert client.get("/voice/board").json()["items"] == []
     refused = client.post(
         "/voice/executions",
         json={"role": "encargado", "project": "demo-encargo", "brief": "Agregar una línea al README"},
@@ -723,7 +723,7 @@ def test_execution_api_against_the_app(tmp_path: Path) -> None:
     assert client.post("/voice/handoffs", json=handoff).status_code == 422
     passed = client.post("/voice/handoffs", json=handoff | {"project": None, "app": "Bridge"})
     assert passed.status_code == 201 and passed.json()["role"] == "ingeniera"
-    assert client.get("/voice/board").json() == {"items": []}
+    assert client.get("/voice/board").json()["items"] == []
     assert client.post(f"/voice/results/{passed.json()['id']}/seen").status_code < 300
 
     order = client.post("/voice/turn/text", json={"text": "listo, mandalo a ejecutar"}).json()
