@@ -26,7 +26,7 @@ RULES = [
     (r"(?:api\.mercadopago\.com|api-m\.paypal\.com|api\.whop\.com|api\.stripe\.com)(?=.*(?:-x\s*(?:post|put|delete|patch)|\s-d\b|--data|--json))|(?:-x\s*(?:post|put|delete|patch)|\s-d\b|--data|--json).*(?:api\.mercadopago\.com|api-m\.paypal\.com|api\.whop\.com|api\.stripe\.com)", "plata"),
     (r"\bstore-release\b|\bfastlane\b|\baltool\b|\beas\s+submit\b|androidpublisher\.googleapis|api\.appstoreconnect\.apple", "tiendas"),
     # Las órdenes las da Bruno desde su charla, no el chat que corrige.
-    (r"/voice/(?:executions|delegations|budget/|permissions/|turn\b|stream\b|fallas/[\w-]+/respuesta)|/jobs/[^/\s]+/(?:interactions/|steer\b)|"
+    (r"/voice/(?:executions|delegations|budget/|permissions/|turn\b|stream\b|fallas/[\w-]+/respuesta|nube/(?:prender|apagar))|/jobs/[^/\s]+/(?:interactions/|steer\b)|"
      r"(?:127\.0\.0\.1|localhost)(?::\d+)?/(?:message\b|sessions/[^/\s]+/messages\b(?=.*(?:-x\s*post|\s-d\b|--data|--json)))", "dar órdenes en nombre de Bruno"),
 ]
 _RULES = [(re.compile(pattern, re.I | re.S), what) for pattern, what in RULES]
