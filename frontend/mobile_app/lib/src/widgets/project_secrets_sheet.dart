@@ -273,12 +273,10 @@ class _ProjectSecretsSheetState extends State<ProjectSecretsSheet> {
                       text: 'No secrets configured for this project.',
                     )
                   else
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.surfaceContainerHighest
-                            .withValues(alpha: 0.38),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
+                    Material(
+                      color: theme.colorScheme.surfaceContainerHighest
+                          .withValues(alpha: 0.38),
+                      borderRadius: BorderRadius.circular(8),
                       child: ListView.separated(
                         shrinkWrap: true,
                         physics: const NeverScrollableScrollPhysics(),
