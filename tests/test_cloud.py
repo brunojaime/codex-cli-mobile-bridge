@@ -782,7 +782,7 @@ def test_bruno_s_message_is_good_for_one_review_and_only_from_that_role(tmp_path
     monkeypatch.setattr(routes_module, "agent_line", lambda scope, folder: who["line"])
     with TestClient(app, client=("127.0.0.1", 5000)) as web:
         web.get("/voice/nube")
-        service = next(v[1] for v in routes_module._VOICE_MODE_SERVICES.values() if v[1].news.cloud._db is not None and Path(v[1]._state_path).parent == tmp_path)
+        service = next(v[1] for v in routes_module._VOICE_MODE_SERVICES.values() if v[1].news is not None and v[1].news.cloud._db is not None and Path(v[1]._state_path).parent == tmp_path)
         service.news.cloud._git = Mirror(tmp_path / "e.git", url=str(d.repo))
         monkeypatch.setattr(service, "_role_session_for", lambda r: (r, "chat-ingeniera"))
         monkeypatch.setattr(service, "_last_bruno_words", lambda s: "mandá pagos a la nube")
