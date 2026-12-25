@@ -26,6 +26,8 @@ class _PendingPermissionsState extends State<PendingPermissions> {
     if (widget.openId != null) widget.openId!
   };
 
+  bool _informedOpen = false;
+
   void _answer(PendingPermission item, InteractionDecision decision) =>
       unawaited(widget.controller.answerPermission(item, decision));
 
@@ -33,12 +35,13 @@ class _PendingPermissionsState extends State<PendingPermissions> {
   Widget build(BuildContext context) {
     final c = widget.controller;
     final board = c.permissions;
+    final informed = c.informed;
     final opened = widget.openId;
     final missing = opened != null &&
         board.waiting.every((p) => p.id != opened) &&
         c.permissionsNote == null;
     if (board.waiting.isEmpty &&
-        board.informed.isEmpty &&
+        informed.isEmpty &&
         c.permissionsNote == null &&
         !missing) {
       return const SizedBox.shrink();
@@ -58,19 +61,66 @@ class _PendingPermissionsState extends State<PendingPermissions> {
                   false => 'No pude consultar el pedido. Sigo probando.',
                   null => 'Buscando el pedido…',
                 }),
-          if (board.informed.isNotEmpty) ...<Widget>[
-            _title('Siguió sin tu respuesta'),
-            for (final item in board.informed.take(3))
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3),
-                child: Text('${_where(c, item)}: ${item.description}',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white54, fontSize: 13)),
-              ),
-          ],
+          if (informed.isNotEmpty) _informedTile(c, informed),
         ],
       ),
+    );
+  }
+
+  /// Nothing to answer: one line that opens, with its own cross.
+  Widget _informedTile(
+      VoiceModeController c, List<PendingPermission> informed) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(children: <Widget>[
+          Expanded(
+            child: Semantics(
+              button: true,
+              expanded: _informedOpen,
+              child: InkWell(
+                key: const ValueKey('informed-toggle'),
+                borderRadius: BorderRadius.circular(10),
+                onTap: () => setState(() => _informedOpen = !_informedOpen),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Row(children: <Widget>[
+                    Icon(_informedOpen ? Icons.expand_less : Icons.expand_more,
+                        color: Colors.white54, size: 20),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                          'Siguió sin tu respuesta · ${informed.length}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: Colors.white70,
+                              fontWeight: FontWeight.w600)),
+                    ),
+                  ]),
+                ),
+              ),
+            ),
+          ),
+          IconButton(
+            key: const ValueKey('informed-close'),
+            tooltip: 'Descartar estos avisos',
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            color: Colors.white70,
+            icon: const Icon(Icons.close),
+            onPressed: c.dismissInformed,
+          ),
+        ]),
+        if (_informedOpen)
+          for (final item in informed)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(26, 3, 12, 3),
+              child: Text('${_where(c, item)}: ${item.description}',
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white60, fontSize: 13)),
+            ),
+      ],
     );
   }
 

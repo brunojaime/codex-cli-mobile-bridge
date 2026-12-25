@@ -2705,9 +2705,14 @@ class ApiClient {
     return VoiceTurn.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
   }
 
+  /// Gone (404) is as good as archived; any other refusal is thrown.
   Future<void> markVoiceResultSeen(String resultId) async {
-    await _client.post(Uri.parse(
+    final response = await _client.post(Uri.parse(
         '$baseUrl/voice/results/${Uri.encodeComponent(resultId)}/seen'));
+    final status = response.statusCode;
+    if (status ~/ 100 != 2 && status != 404) {
+      throw VoiceTurnException(status, response.body);
+    }
   }
 
   /// How much of the summary Bruno heard: what was cut stays pending.

@@ -116,7 +116,7 @@ void main() {
     await tester.pump();
     expect(backend.answers.last, ('b', 'deny'));
     expect(find.text('Necesita permiso'), findsNothing);
-    expect(find.text('Siguió sin tu respuesta'), findsOneWidget);
+    expect(find.text('Siguió sin tu respuesta · 1'), findsOneWidget);
   });
 
   testWidgets('«Ver todo» muestra el comando', (tester) async {
