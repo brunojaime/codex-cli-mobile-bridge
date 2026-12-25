@@ -33,6 +33,8 @@ WEEK_BAR, SESSION_BAR = "Current week (all models)", "Current session"
 SIZES = {"chico": .7, "medio": 2.0, "grande": 5.0}                     # Puntos supuestos hasta tener dos trabajos medidos (el asistente entero: 2).
 READY, RUNNING, PAUSED, DONE, STUCK, OUT = "lista", "corriendo", "en_pausa", "hecha", "frenada", "sacada"
 OVERRUN = 2.0                                                          # Pasarse hasta acá sale de lo automático de mañana.
+NO_QUOTA = "Se terminó lo automático de hoy"
+ORDER_FLOOR = 5.0                                                      # Con esto o menos de la semana, tampoco sale lo que mandó Bruno a esta cola.
 LEFTOVER = 2.0                                                         # Con esto o más sin usar y la cola vacía, se avisa.
 SESSION_LIMIT = 85
 STALE = timedelta(minutes=45)                                          # Sin lecturas en este rato, tampoco sigue lo que corre.
@@ -124,6 +126,7 @@ class Governor:
         self.seeks: Callable[[], bool] = lambda: False             # Si con la cola vacía sale solo a buscar.
         self.apps: dict[str, Callable[[dict], str]] = {}  # De qué app es un trabajo según de dónde vino: con eso se sabe a qué rol le toca.
         self.runners: dict[str, object] = {}  # Lo que no es un chat de este Bridge (la fábrica): se lanza, frena y mide igual.
+        self.ordered: Callable[[dict], bool] = lambda _item: False  # Lo mandó Bruno: cuenta como sus chats, no como lo automático.
         self._rows: dict[str, tuple[datetime, list]] = {}
         self._budget = Budget(False, "Recién arranco: todavía no leí el uso.")
         self._state: dict = {}
@@ -171,6 +174,14 @@ class Governor:
 
     def resume(self) -> None:
         self._meta("pausa", "no")
+
+    def halt(self, source: str, why: str) -> None:
+        """Frena lo que corre de un origen que se apagó. Queda en la cola y se retoma al prenderlo."""
+        with self._lock:
+            self.follow()
+            for item in self._items(RUNNING):
+                if item["source"] == source:
+                    self._stop(item, why)
 
     # -- cola --------------------------------------------------------------------
     def _items(self, *states: str) -> list[dict]:
@@ -231,7 +242,7 @@ class Governor:
         with self._lock:
             waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"]) and not self._waiting_for(i)]
             room = 0.0 if self._too_much(self._budget) else self._budget.auto_left
-            return len(waiting), room - sum(self._share(i) for i in [*waiting, *self._items(RUNNING)])
+            return len(waiting), room - sum(self._share(i) for i in [*waiting, *self._items(RUNNING)] if not self.ordered(i))
 
     def _share(self, item: dict) -> float:
         """Lo que aparta hoy un trabajo."""
@@ -272,14 +283,22 @@ class Governor:
                          done=o["step"] or "Primer paso probado en dev, con pruebas y cómo volver atrás", first=o["state"] == "aceptada")
                 self._decide(o["id"], "en_cola", "En la cola del regulador")
 
+    def _apart(self, source: str) -> bool:
+        """Si ese origen lleva solo sus intentos y sus caídas (la nube)."""
+        return bool(getattr(self.runners.get(source), "apart", False))
+
     def estimate(self, item: dict) -> float:
         """Lo que se espera que cueste lo que falta de un trabajo, en puntos."""
-        return max(.3, self.usual(item["size"]) - (item["points"] or 0))
+        source = item["source"] if "source" in item.keys() else ""
+        return max(.3, (self.usual(item["size"], source) if self._apart(source) else self.usual(item["size"])) - (item["points"] or 0))
 
-    def usual(self, size: str) -> float:
-        """Lo que cuesta uno de ese tamaño: el promedio de los ya medidos, o el supuesto."""
+    def usual(self, size: str, source: str = "") -> float:
+        """Lo que cuesta uno de ese tamaño: el promedio de los ya medidos, o el supuesto. Lo de la nube se promedia aparte: gasta distinto."""
+        apart = [s for s in self.runners if self._apart(s)]
+        where = "source=?" if source in apart else f"source NOT IN ({','.join('?' * len(apart))})"
         with self._lock:
-            known = [r["points"] for r in self._db.execute("SELECT points FROM queue WHERE state=? AND size=? AND points>0 ORDER BY ended DESC LIMIT 5", (DONE, size))]
+            known = [r["points"] for r in self._db.execute(f"SELECT points FROM queue WHERE state=? AND size=? AND points>0 AND {where} ORDER BY ended DESC LIMIT 5",
+                                                           (DONE, size, *([source] if source in apart else apart)))]
         return sum(known) / len(known) if len(known) >= 2 else SIZES[size]
 
     # -- medir ---------------------------------------------------------------------
@@ -292,13 +311,17 @@ class Governor:
         for source, runner in self.runners.items():
             if self._db.execute("SELECT 1 FROM queue WHERE source=? AND state<>?", (source, OUT)).fetchone():
                 runner.refresh()
+                if hasattr(runner, "usage"):  # Lo gastado allá no está en los registros de ninguna de las máquinas.
+                    self._rows[f"{source}:"] = (self._now(), runner.usage())
 
     def _spends(self) -> list[Spend] | None:
         now, rule = self._now(), self._rule()
         if "" not in self._rows or now - self._rows[""][0] > timedelta(minutes=20):
             return None
         since: dict[str, datetime] = {}
-        for item in self._db.execute("SELECT sessions, started FROM queue WHERE started IS NOT NULL"):
+        for item in self._db.execute("SELECT id, source, sessions, started FROM queue WHERE started IS NOT NULL"):
+            if self.ordered(dict(item)):
+                continue
             for session in json.loads(item["sessions"]):
                 since[session] = datetime.fromisoformat(item["started"])
         for extra in rule["sesiones"]:
@@ -329,7 +352,7 @@ class Governor:
             recent = iso(self._now() - timedelta(hours=1))
             for item in [*self._items(RUNNING), *(i for i in self._items(DONE, STUCK, PAUSED) if (i["ended"] or "") > recent)]:
                 mine = set(json.loads(item["sessions"]))
-                usd = sum(s.usd for s in spends if s.automatic and s.session in mine)
+                usd = sum(s.usd for s in spends if (s.automatic or self.ordered(item)) and s.session in mine)
                 if usd > item["usd"]:
                     self._set(item["id"], usd=round(usd, 3), points=round((item["points"] or 0) + (usd - item["usd"]) / budget.usd_per_point, 2))
         return budget
@@ -399,7 +422,7 @@ class Governor:
             return "Hace rato que no puedo medir el uso"
         if self._must_yield():
             return "El Bridge espera para reiniciarse"
-        return "Se terminó lo automático de hoy" if budget.ok and self._too_much(budget) else ""
+        return NO_QUOTA if budget.ok and self._too_much(budget) else ""
 
     def _blind(self, budget: Budget) -> bool:
         """Lo que corre no puede seguir a ciegas: se frena a los 45 minutos sin poder medir. Recién renovada la semana, se cuenta desde ahí."""
@@ -423,18 +446,27 @@ class Governor:
             self._take_opportunities()
             running = self._items(RUNNING)
             stop = self._why_stop(budget) if running else ""
-            if stop:
+            if stop and budget.ok and stop == NO_QUOTA:
+                running = [i for i in running if not self.ordered(i)]
+            if stop and running:
                 self._stop((self._cut() if self._must_yield() else running)[-1], stop)
                 return
+            running = self._items(RUNNING)
             why = self.blocked()
-            if why or not budget.ok or self._too_much(budget):
+            if why or not budget.ok:
                 return
+            tight = self._too_much(budget)
             others = sum(1 for d in self._delegation.board() if d["status"] == WORKING and d["id"] not in {i["delegation"] for i in running})
-            room = budget.auto_left - sum(self._share(i) for i in running)
+            room = budget.auto_left - sum(self._share(i) for i in running if not self.ordered(i))
             waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"])]
             here = len(self._here())  # La fábrica trabaja en otra máquina: no ocupa lugar en ésta.
             self.crowded = here >= int(self._rule()["simultaneas"]) or here + others >= 3
             able = [i for i in waiting if (not self.crowded or i["source"] in self.runners) and not self._waiting_for(i)]
+            if budget.free > ORDER_FLOOR and (mine := next((i for i in able if self.ordered(i)), None)):
+                self._launch(mine, self.estimate(mine))
+                return
+            if tight:
+                return
             if able:
                 fits = next((i for i in able if self._fits(i, room)), None)
                 if fits is None and budget.days_left == 1 and room >= .5:
@@ -447,7 +479,7 @@ class Governor:
 
     def _waiting_for(self, item: dict) -> str:
         runner = self.runners.get(item["source"])
-        why = self.waits(item) or (runner.full(item["id"]) if runner and not item["delegation"] else "")
+        why = self.waits(item) or (runner.full(item["id"]) if runner and (not item["delegation"] or self._apart(item["source"])) else "")
         if why != (item["note"] or "") and (why or (item["note"] or "").startswith("Espera a que termine")):
             self._set(item["id"], note=why)  # Se ve en la cola por qué no sale.
         return why
@@ -484,6 +516,9 @@ class Governor:
             if runner and not item["delegation"] and (full := runner.full(item["id"])):
                 self._set(item["id"], note=full)  # Se ocupó justo antes: es esperar, no una falla.
                 return
+            if self._apart(item["source"]):
+                self._set(item["id"], note=f"No arrancó: {clean(str(exc), 160)}")
+                return
             tries = item["tries"] + 1
             self._set(item["id"], tries=tries, note=f"No arrancó: {clean(str(exc), 160)}", **({"state": STUCK, "ended": now} if tries >= 5 else {}))
             self._stumble()
@@ -506,6 +541,9 @@ class Governor:
                 continue
             note = clean((work or {}).get("question") or (work or {}).get("summary") or "", 300)
             quick = self._now() - datetime.fromisoformat(item["launched"] or item["started"]) < QUICK
+            if self._apart(item["source"]) and status in (STOPPED, FAILED):
+                self._set(item["id"], state=PAUSED, note=note, ended=now)  # Los intentos y la espera los lleva ella.
+                continue
             if work and work.get("cancelled"):
                 self._set(item["id"], state=STUCK, note="Lo frenaron desde el chat: sigue si lo pedís.", ended=now)
                 continue
@@ -518,7 +556,7 @@ class Governor:
             self._meta("tropiezos", "0")
             if status == FINISHED:
                 self._set(item["id"], state=DONE, note=note, ended=now)
-                if item["source"] in ("motor", "idea", *self.runners):
+                if item["source"] in ("motor", "idea", *(s for s, r in self.runners.items() if not getattr(r, "apart", False))):
                     self._decide(item["id"], "hecha", note)
             elif status == FAILED and work and item["tries"] < 1:
                 self._set(item["id"], state=PAUSED, tries=item["tries"] + 1, note=note, ended=now)

@@ -26,6 +26,7 @@ from backend.app.application.services.role_connectors import ConnectorError, par
 from backend.app.application.services.voice_delegation_service import WORKING
 from backend.app.budget.governor import RULES as BUDGET_RULES
 from backend.app.novelties.agenda import RULES as AGENDA_RULES
+from backend.app.novelties.cloud import RULES as CLOUD_RULES
 from backend.app.novelties.hunt import RULES as HUNT_RULES
 from backend.app.novelties.radar import RULES as RADAR_RULES
 from backend.app.novelties.dates import ART, friendly
@@ -164,6 +165,8 @@ ABOUT_BUDGET = {
     "cola": (rf"(?:suma|agrega|encola|anota|pone|mete|manda|pasa|deja){_IT}|(?:sumar|agregar|encolar|anotar|poner|meter|mandar|pasar){_IT}|sumemos{_IT}", _TOPIC),
     "primero": (rf"(?:pone|pasa|manda|deja|hace|arranca|empeza|adelanta|prioriza){_IT}", r"\b(?:primer[oa]?|prioridad|prioriza\w*|adelanta\w*)\b"),
     "sacar": (rf"(?:saca|quita|borra|elimina|descarta){_IT}", _TOPIC + _THAT),
+    "prender_nube": (r"prend(?:e|ela|er|erla)|encend(?:e|ela|er|erla)|activ(?:ala|ar|arla)|reactiv(?:a|ala|ar)|volve a usar", r"\bnube\b"),
+    "mandar_nube": (r"manda(?:le|lo|la|los)?|mandar(?:le|lo|la)?|lanza(?:la|lo)?|pasa(?:le|lo|la)", r"\bnube\b"),
     "fuente": (r"suma(?:le|me)?|agrega(?:le|me)?|silencia\w*|segui|anota(?:me)?|activa|saca|deja de (?:leer|seguir|mirar)", r"\b(?:fuente|radar|blog|changelog|novedades de)\b"),
     "reintentar": (rf"reintenta{_IT}|(?:proba|hace|lanza|intenta|manda){_IT} (?:de nuevo|otra vez)|volve a (?:probar|intentar|hacer|lanzar|mandar){_IT}|retoma{_IT}", ""),
 }
@@ -203,6 +206,7 @@ class NoveltyDesk:
         self._reminded: datetime | None = None
         self.radar = None  # El radar tecnológico, si está configurado.
         self.hunt = None  # La búsqueda propia (hunt.py), si está configurada.
+        self.cloud = None  # Las revisiones del SDK en la nube (cloud.py), si está configurada.
         self.fixes = None  # Las fallas que se corrigen solas (fixes.py), si está configurado.
         self.agenda = None  # Los compromisos con fecha en Google Calendar (agenda.py), si está configurado.
         self.budget = None  # El regulador (backend/app/budget), si está configurado.
@@ -263,6 +267,7 @@ class NoveltyDesk:
             "\n" + BUDGET_RULES.format(url=url, role=role) if self.budget is not None and self.budget.active else "") + (
             "\n" + RADAR_RULES.format(url=url, role=role) if self.radar is not None and self.radar.active else "") + (
             "\n" + HUNT_RULES.format(url=url, role=role) if self.hunt is not None and self.hunt.active else "") + (
+            "\n" + CLOUD_RULES.format(url=url, role=role) if self.cloud is not None and self.cloud.configured else "") + (
             "\n" + self.fixes.rules(role) if self.fixes is not None and self.fixes.active else "")
 
     def _cap(self) -> int:
