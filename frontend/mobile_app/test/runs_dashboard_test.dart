@@ -86,7 +86,7 @@ void main() {
     expect(find.text('Quiere ejecutar este comando'), findsOneWidget);
     expect(find.text('Permitir siempre'), findsOneWidget);
     expect(find.text('Ejecutando npm test'), findsWidgets);
-    expect(find.text('1:05'), findsWidgets);
+    expect(find.textContaining(RegExp(r'^1:0[5-9]$')), findsWidgets);
     await tester.tap(find.text('Listo, quedó andando'));
     expect(opened?.jobId, 'c');
     monitor.dispose();

@@ -10237,15 +10237,18 @@ class _SourceExcerptDisclosure extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ExpansionTile(
-      tilePadding: EdgeInsets.zero,
-      childrenPadding: EdgeInsets.zero,
-      visualDensity: VisualDensity.compact,
-      title: const Text(
-        'Source excerpt',
-        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w900),
+    return Material(
+      type: MaterialType.transparency,
+      child: ExpansionTile(
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: EdgeInsets.zero,
+        visualDensity: VisualDensity.compact,
+        title: const Text(
+          'Source excerpt',
+          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w900),
+        ),
+        children: <Widget>[_SourceBlock(text: _sourceExcerpt(text))],
       ),
-      children: <Widget>[_SourceBlock(text: _sourceExcerpt(text))],
     );
   }
 }
