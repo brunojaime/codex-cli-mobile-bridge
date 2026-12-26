@@ -6,7 +6,6 @@ import { decryptPollVote, jidNormalizedUser, normalizeMessageContent } from '@wh
 const PROJECTS_PER_PAGE = 5
 // Later messages would join a poll already scrolled away, with no visible answer.
 const JOIN_WINDOW_MS = 2 * 60000
-const RECIPIENT = '5491132788446@s.whatsapp.net'
 async function read(file) {
   try { return JSON.parse(await readFile(file, 'utf8')) }
   catch (error) { if (error.code === 'ENOENT') return null; throw error }
@@ -17,7 +16,8 @@ async function save(file, value) {
   await rename(`${file}.tmp`, file)
 }
 export class InteractiveIntake {
-  constructor({ dataDir, recipient = RECIPIENT, settleMs = 6000, joinWindowMs = JOIN_WINDOW_MS }) {
+  constructor({ dataDir, recipient, settleMs = 6000, joinWindowMs = JOIN_WINDOW_MS }) {
+    if (!recipient) throw new Error('InteractiveIntake necesita el destinatario autorizado')
     this.dataDir = dataDir
     this.root = path.join(dataDir, 'interactive')
     this.file = path.join(this.root, 'dialog.json')

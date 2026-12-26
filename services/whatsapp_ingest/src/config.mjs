@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -41,6 +41,7 @@ export function loadSettings() {
     groupsFile: path.resolve(
       process.env.WHATSAPP_GROUPS_FILE || path.join(serviceRoot, 'config', 'groups.json'),
     ),
+    ownerFile: path.resolve(process.env.WHATSAPP_OWNER_FILE || path.join(dataDir, 'owner.json')),
     logLevel: process.env.WHATSAPP_LOG_LEVEL || 'info',
     reconnectDelayMs: Math.max(
       1_000,
@@ -49,6 +50,28 @@ export function loadSettings() {
     repoRoot,
     serviceRoot,
   }
+}
+
+/**
+ * WhatsApp de la única persona autorizada en el chat directo. Vive en un archivo privado, nunca en el código:
+ * el repositorio es público. Sin él no se arranca, y los errores no muestran lo que contiene.
+ */
+export async function loadOwnerJid(ownerFile) {
+  const help = `${ownerFile} debe ser {"version":1,"phone":"<código de país y número, sólo dígitos>"} con permisos 0600`
+  let raw
+  try {
+    if ((await stat(ownerFile)).mode & 0o077) throw new Error(`El archivo privado del dueño lo pueden leer otros usuarios: ${help}`)
+    raw = await readFile(ownerFile, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw new Error(`Falta el archivo privado del dueño: ${help}`)
+    throw error
+  }
+  let payload
+  try { payload = JSON.parse(raw) } catch { payload = null }
+  if (payload?.version !== 1 || typeof payload.phone !== 'string' || !/^[1-9]\d{7,14}$/.test(payload.phone)) {
+    throw new Error(`El archivo privado del dueño no es válido: ${help}`)
+  }
+  return `${payload.phone}@s.whatsapp.net`
 }
 
 export async function loadGroupMappings(groupsFile) {

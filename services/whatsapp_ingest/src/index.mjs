@@ -21,13 +21,14 @@ import {
   isDirectCliDirective,
   parseDirectProjectDirective,
 } from './direct-intake.mjs'
-import { loadGroupMappings, loadSettings } from './config.mjs'
+import { loadGroupMappings, loadOwnerJid, loadSettings } from './config.mjs'
 import { downloadInboundMedia, parseInboundContent, parseSharedContacts, timestampSeconds } from './message-content.mjs'
 import { ProjectFactoryClient } from './project-factory-client.mjs'
 import { normalizeIdentity, participantJids, ProjectReconciler } from './project-reconciler.mjs'
 import { IntakeStore } from './store.mjs'
 
 const settings = loadSettings()
+const ownerJid = await loadOwnerJid(settings.ownerFile)
 const logger = pino({ level: settings.logLevel })
 const whatsappLogger = logger.child({ component: 'baileys' })
 whatsappLogger.level = process.env.WHATSAPP_PROTOCOL_LOG_LEVEL || 'warn'
@@ -53,8 +54,8 @@ const communities = new CommunityManager({
   subject: settings.communitySubject,
 })
 
-const pollEcho = new PollEcho({ file: path.join(settings.dataDir, 'poll-echo.json'), recipient: '5491132788446@s.whatsapp.net' })
-const interactive = new InteractiveIntake({ dataDir: settings.dataDir })
+const pollEcho = new PollEcho({ file: path.join(settings.dataDir, 'poll-echo.json'), recipient: ownerJid })
+const interactive = new InteractiveIntake({ dataDir: settings.dataDir, recipient: ownerJid })
 const runtime = createRuntimeState()
 createAdminServer({
   state: runtime,
