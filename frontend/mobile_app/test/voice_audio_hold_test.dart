@@ -15,7 +15,17 @@ class FakePlayer extends Fake implements AudioPlayer {
   FakePlayer(this.log);
   final List<String> log;
   final _complete = StreamController<void>.broadcast();
-  void finish() => _complete.add(null);
+  bool _playing = false;
+
+  /// Ends the phrase once it is really sounding: on a slow machine a fixed wait
+  /// could end it before it started, and the test hung.
+  Future<void> finish() async {
+    while (!_playing || !_complete.hasListener) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    _playing = false;
+    _complete.add(null);
+  }
 
   @override
   Stream<void> get onPlayerComplete => _complete.stream;
@@ -29,6 +39,7 @@ class FakePlayer extends Fake implements AudioPlayer {
       Duration? position,
       PlayerMode? mode}) async {
     log.add('play');
+    _playing = true;
   }
 
   @override
@@ -81,8 +92,7 @@ void main() {
     final speaker = AudioPlayerVoiceSpeaker(player: player, hold: FakeHold(log));
     for (var i = 0; i < 2; i++) {
       final playing = speaker.play(<int>[1, 2, 3]);
-      await settle();
-      player.finish();
+      await player.finish();
       await playing;
     }
     expect(log, <String>['hold', 'play', 'hold', 'play'],
@@ -127,8 +137,7 @@ void main() {
       final speaker = AudioPlayerVoiceSpeaker(
           player: player, equipoAudio: !car, callAudio: car);
       final playing = speaker.play(<int>[1]);
-      await settle();
-      player.finish();
+      await player.finish();
       await playing;
       await speaker.dispose();
       expect(calls, <String>['holdAudioOutput', 'unholdAudioOutput'],
