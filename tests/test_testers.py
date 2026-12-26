@@ -41,7 +41,7 @@ def test_phone_pretty():
 
 
 def test_hint_does_not_give_the_address():
-    assert hint("carolina.perez@gmail.com") == "ca•••@gmail.com" and hint(None) == ""
+    assert hint("carolina.perez@ejemplo.com") == "ca•••@ejemplo.com" and hint(None) == ""
 
 
 class Clock:
