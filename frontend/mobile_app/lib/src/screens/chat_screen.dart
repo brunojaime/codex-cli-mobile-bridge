@@ -47,6 +47,7 @@ import '../services/voice_mode_adapters.dart';
 import '../services/car_call.dart';
 import '../services/voice_mode_controller.dart';
 import 'team_screen.dart';
+import 'testers_screen.dart';
 import 'voice_mode_screen.dart';
 import '../services/delegated_notice_preference.dart';
 import '../services/api_client.dart';
@@ -62,6 +63,7 @@ import 'notification_settings_screen.dart';
 import '../services/reply_playback_service.dart';
 import '../services/server_profile_store.dart';
 import '../services/team_bridges.dart';
+import '../services/testers_client.dart';
 import '../state/chat_controller.dart';
 import '../utils/chat_timestamp_formatter.dart';
 import '../utils/chat_message_visibility.dart';
@@ -456,6 +458,7 @@ enum _AppBarOverflowAction {
   saveCurrentAgent,
   replyMode,
   operations,
+  testers,
   relevo,
   machines,
   servers,
@@ -5722,6 +5725,11 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                 label: 'Computadoras',
               ),
             _buildAppBarOverflowMenuItem(
+              action: _AppBarOverflowAction.testers,
+              icon: Icons.groups_outlined,
+              label: 'Testers',
+            ),
+            _buildAppBarOverflowMenuItem(
               action: _AppBarOverflowAction.relevo,
               icon: Icons.swap_horiz_rounded,
               label: 'Pasar a otro equipo',
@@ -5813,6 +5821,15 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                         baseUrl: widget.initialApiBaseUrl),
               ],
       );
+
+  /// The testers live where Equipo lives, whatever server the app is on.
+  Future<TestersClient> _connectTesters() async {
+    final found = await _teamBridges.find();
+    if (found.home == null) {
+      throw const TestersError('La Mac no responde ahora. Probá en un rato.');
+    }
+    return TestersClient(baseUrl: found.home!.url);
+  }
 
   Widget _buildVoiceMode(TeamPlace place, Widget header,
       {required bool announceNotices}) {
@@ -5961,6 +5978,12 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
         return;
       case _AppBarOverflowAction.machines:
         await _openMachines();
+        return;
+      case _AppBarOverflowAction.testers:
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute<void>(
+              builder: (_) => TestersScreen(connect: _connectTesters)),
+        );
         return;
       case _AppBarOverflowAction.relevo:
         await Navigator.of(context).push<void>(

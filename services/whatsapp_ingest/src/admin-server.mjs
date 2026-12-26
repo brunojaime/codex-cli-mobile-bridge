@@ -63,12 +63,13 @@ refresh().catch(console.error); setInterval(() => refresh().catch(console.error)
 </body>
 </html>`
 
-export function createAdminServer({ state, host, port, logger, outbound = null, teamGroups = null, clientMinutes = null, groupAudience = null, getSocket = null }) {
+export function createAdminServer({ state, host, port, logger, outbound = null, teamGroups = null, clientMinutes = null, testerNotices = null, groupAudience = null, getSocket = null }) {
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url || '/', 'http://localhost')
     const pathname = stripPublicPrefix(url.pathname)
     if (pathname.startsWith('/api/outbound')) return handleOutbound(request, response, pathname, outbound, logger)
     if (pathname.startsWith('/api/minutas')) return handleMinutes(request, response, pathname, { outbound, clientMinutes, groupAudience, state, logger })
+    if (pathname.startsWith('/api/testers')) return handleTesters(request, response, pathname, url, { outbound, testerNotices, logger })
     // Delete a group created for the team (same local key as outbound sends).
     if (pathname === '/api/team-groups/delete' && request.method === 'POST') {
       if (!outbound?.authorized(request.headers['x-outbound-key'])) return sendJson(response, 401, { error: 'unauthorized' })
@@ -158,6 +159,25 @@ export async function handleMinutes(request, response, pathname, { outbound, cli
     return sendJson(response, result.error ? 422 : 200, result)
   } catch (error) {
     logger?.warn({ err: { message: error?.message } }, 'Client minutes request failed')
+    return sendJson(response, 500, { error: 'failed' })
+  }
+}
+
+// Avisos a testers: una app y una persona. El texto lo arma tester-notices.mjs; no hay un campo para escribir otro.
+export async function handleTesters(request, response, pathname, url, { outbound, testerNotices, logger }) {
+  if (!testerNotices || !outbound?.enabled) return sendJson(response, 503, { error: 'testers_disabled' })
+  if (!outbound.authorized(request.headers['x-outbound-key'])) return sendJson(response, 401, { error: 'unauthorized' })
+  try {
+    if (request.method === 'GET' && pathname === '/api/testers') return sendJson(response, 200, await testerNotices.status(url.searchParams.getAll('id').slice(0, 500)))
+    if (request.method !== 'POST' || !['/api/testers/modo', '/api/testers/enviar'].includes(pathname)) return sendJson(response, 404, { error: 'not_found' })
+    const body = await readBody(request, 16 * 1024)
+    if (body === null) return sendJson(response, 413, { error: 'body_too_large' })
+    let parsed
+    try { parsed = JSON.parse(body) } catch { return sendJson(response, 400, { error: 'invalid_json' }) }
+    const result = pathname.endsWith('/modo') ? await testerNotices.setMode(parsed?.mode) : await testerNotices.send(parsed)
+    return sendJson(response, result.error && !result.status ? 422 : 200, result)
+  } catch (error) {
+    logger?.warn({ err: { message: error?.message } }, 'Tester notices request failed')
     return sendJson(response, 500, { error: 'failed' })
   }
 }
