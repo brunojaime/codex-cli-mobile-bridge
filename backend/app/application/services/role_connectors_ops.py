@@ -980,7 +980,7 @@ class StoresConnector:
                     status = 429
                 raise rejected("Google Play", status if status != 200 else 502)
             state = lambda r: str(r.get("releaseLifecycleState", "")).removeprefix("RELEASE_LIFECYCLE_STATE_")  # noqa: E731
-            return [{"canal": self.TRACKS[name], "version": r.get("releaseName"),
+            return [{"canal": self.TRACKS.get(name, name), "version": r.get("releaseName"),
                      "numeros": [a.get("versionCode") for a in r.get("activeArtifacts", [])],
                      "estado": self._PLAY_STATES.get(state(r), state(r) or None)} for r in body.get("releases", [])]
 
