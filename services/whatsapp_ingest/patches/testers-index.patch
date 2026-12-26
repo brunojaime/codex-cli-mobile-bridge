@@ -1,0 +1,70 @@
+--- a/src/index.mjs
++++ b/src/index.mjs
+@@ -19,6 +19,7 @@
+ import { OutboundSender } from './outbound.mjs'
+ import { TeamGroupSync } from './team-groups.mjs'
+ import { GroupNotices } from './group-notices.mjs'
++import { TesterNotices } from './tester-notices.mjs'
+ import { createDrafter } from './group-drafter.mjs'
+ import { ClientMinutes, createMinuteWriter, recentGroupTexts } from './client-minutes.mjs'
+ import { CommunityManager } from './community-manager.mjs'
+@@ -133,6 +134,15 @@
+   otherQuestionOpen: () => interactive.waiting(),
+   logger,
+ })
++// Aviso a testers cuando una app entra en la prueba cerrada de Google Play. Arranca en «sólo Bruno».
++const testerNotices = new TesterNotices({
++  dataDir: settings.dataDir,
++  owner: BRUNO_DIRECT_JID,
++  guideBase: process.env.TESTER_GUIDE_URL || 'https://nienfos-testers-dev.nienfos.workers.dev',
++  getSocket: () => (runtime.connection === 'connected' ? activeSocket : null),
++  logger,
++})
++await testerNotices.status()
+ setInterval(() => { clientMinutes.tick().catch((error) => logger.warn({ err: error }, 'Client minutes tick failed; it will retry')) }, 5000).unref()
+ if (teamGroups.enabled) {
+   setInterval(() => {
+@@ -152,6 +162,7 @@
+   outbound,
+   teamGroups,
+   clientMinutes,
++  testerNotices,
+   groupAudience,
+   getSocket: () => (runtime.connection === 'connected' ? activeSocket : null),
+ })
+@@ -180,7 +191,7 @@
+         keys: makeCacheableSignalKeyStore(authState.keys, whatsappLogger),
+       },
+       emitOwnEvents: false,
+-      getMessage: async (key) => groupNotices.messageFor(key?.id),
++      getMessage: async (key) => groupNotices.messageFor(key?.id) || testerNotices.messageFor(key?.id),
+       logger: whatsappLogger,
+       markOnlineOnConnect: false,
+       syncFullHistory: false,
+@@ -190,14 +201,15 @@
+     // initial description of groups this service creates) may be touched.
+     guardSocket(socket, {
+       isAllowedGroup: (jid) => adminGroups.isAdminGroup(jid),
+-      permit: (method, jid, args) => teamGroups.consumePermit(method, jid) || groupNotices.consumePermit(method, jid, args),
++      isTeamPerson: (jid) => jid === BRUNO_DIRECT_JID || adminGroups.coreParticipants().includes(jid),
++      permit: (method, jid, args) => teamGroups.consumePermit(method, jid) || groupNotices.consumePermit(method, jid, args) || testerNotices.consumePermit(method, jid, args),
+       logger,
+       onBlocked: () => { runtime.blockedOutgoing += 1 },
+     })
+     activeSocket = socket
+ 
+     // Acuse del servidor: la única señal de que WhatsApp recibió un mensaje a un grupo.
+-    socket.ws.on('CB:ack,class:message', (node) => { if (node?.attrs?.id && !node.attrs.error) groupNotices.noteAck(node.attrs.id) })
++    socket.ws.on('CB:ack,class:message', (node) => { if (node?.attrs?.id && !node.attrs.error) { groupNotices.noteAck(node.attrs.id); testerNotices.noteAck(node.attrs.id) } })
+     socket.ev.on('creds.update', saveCreds)
+     socket.ev.on('connection.update', async (update) => {
+       if (update.qr) {
+@@ -240,7 +252,7 @@
+     })
+ 
+     socket.ev.on('groups.upsert', () => refreshGroups(socket))
+-    socket.ev.on('messages.update', (updates) => groupNotices.noteUpdates(updates))
++    socket.ev.on('messages.update', (updates) => { groupNotices.noteUpdates(updates); testerNotices.noteUpdates(updates) })
+     socket.ev.on('messages.upsert', async (upsert) => {
+       if (upsert.type !== 'notify') return
+       for (const message of upsert.messages) {
