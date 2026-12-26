@@ -372,6 +372,11 @@ Estos cambios no activan servicios ni publican backend o APK.
 
 ### Flujo conectado para Bruno (26/10/2026)
 
+El número autorizado vive sólo en `.data/whatsapp_ingest/owner.json` (`0600`, fuera de Git;
+otra ruta con `WHATSAPP_OWNER_FILE`): `{"version":1,"phone":"5491100000000"}`. Si falta, es
+inválido o lo pueden leer otros usuarios, el servicio no arranca. Nunca escribirlo en el código:
+este repositorio es público.
+
 La activación explícita vive en `.data/whatsapp_ingest/interactive/config.json`.
 Sólo se atiende el privado autorizado; los grupos conservan su flujo. Las nuevas
 entradas se guardan sin `READY` mientras se elige. Luego de unos segundos de pausa,
