@@ -98,7 +98,8 @@ class TestersClient {
   final http.Client _client;
 
   Future<TestersState> load() => _call('GET', '');
-  Future<TestersState> add(Map<String, Object?> body) => _call('POST', '', body);
+  Future<TestersState> add(Map<String, Object?> body) =>
+      _call('POST', '', body);
   Future<TestersState> edit(String id, Map<String, Object?> body) =>
       _call('PATCH', '/$id', body);
   Future<TestersState> remove(String id) => _call('DELETE', '/$id');
