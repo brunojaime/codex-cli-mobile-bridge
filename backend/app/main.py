@@ -17,6 +17,7 @@ from backend.app.api.objective_team_routes import router as objective_team_route
 from backend.app.api.quality_routes import router as quality_router
 from backend.app.api.relevo_routes import router as relevo_router
 from backend.app.api.claude_usage_routes import router as claude_usage_router
+from backend.app.api.tester_routes import router as tester_router
 from backend.app.api.whatsapp_usage_routes import router as whatsapp_usage_router
 from backend.app.api.fleet_routes import install_fleet
 from backend.app.machine.routes import install_machine
@@ -54,6 +55,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(claude_usage_router, prefix="/api/v1")
     app.include_router(whatsapp_usage_router)
     app.include_router(whatsapp_usage_router, prefix="/api/v1")
+    app.include_router(tester_router)
+    app.include_router(tester_router, prefix="/api/v1")
     app.include_router(agent_launch_router)
     app.include_router(agent_launch_router, prefix="/api/v1")
     app.include_router(agent_proposal_router)

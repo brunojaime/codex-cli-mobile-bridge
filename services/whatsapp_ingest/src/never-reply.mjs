@@ -33,7 +33,7 @@ const GUARDED_METHODS = [
 
 export class ClientGroupReplyBlocked extends Error {
   constructor(method, jid) {
-    super(`Blocked ${method} towards client group ${jid}: the intake never replies in groups`)
+    super(isPersonJid(jid) ? `Blocked ${method} towards a person outside the team` : `Blocked ${method} towards client group ${jid}: the intake never replies in groups`)
     this.name = 'ClientGroupReplyBlocked'
     this.method = method
     this.jid = jid
@@ -53,6 +53,12 @@ export function targetJids(method, args) {
   return []
 }
 
+/** Una persona. Escribirle a alguien que no es del equipo también necesita permiso. */
+export function isPersonJid(jid) {
+  return typeof jid === 'string' && /@(s\.whatsapp\.net|c\.us|lid|hosted|hosted\.lid)$/.test(jid)
+}
+const PERSON_METHODS = new Set(['sendMessage', 'relayMessage'])
+
 export function isGroupJid(jid) {
   return typeof jid === 'string' && jid.endsWith('@g.us')
 }
@@ -64,7 +70,7 @@ export function isGroupJid(jid) {
  */
 const OWN_GROUP_SETUP_METHODS = new Set(['groupUpdateDescription', 'groupUpdateSubject'])
 
-export function guardSocket(socket, { isAllowedGroup, permit = null, logger = null, onBlocked = null }) {
+export function guardSocket(socket, { isAllowedGroup, isTeamPerson = null, permit = null, logger = null, onBlocked = null }) {
   if (!socket || socket.__neverReplyGuard) return socket
   // Groups this very process just created (admin command or configured
   // integration) may get their initial description; nothing else.
@@ -90,10 +96,11 @@ export function guardSocket(socket, { isAllowedGroup, permit = null, logger = nu
       const jids = targetJids(method, args)
       const blocked = method === 'sendPresenceUpdate' && !jids.length
         ? 'broadcast-presence'
-        : jids.find((jid) => isGroupJid(jid) && !allowed(method, jid, args))
+        : jids.find((jid) => (isGroupJid(jid) && !allowed(method, jid, args))
+          || (isTeamPerson && PERSON_METHODS.has(method) && isPersonJid(jid) && !isTeamPerson(jid) && !permit?.(method, jid, args)))
       if (blocked) {
         const error = new ClientGroupReplyBlocked(method, blocked)
-        logger?.error?.({ method, groupId: blocked }, 'Refused an outgoing action towards a client group')
+        logger?.error?.({ method, groupId: isPersonJid(blocked) ? 'person' : blocked }, isGroupJid(blocked) ? 'Refused an outgoing action towards a client group' : 'Refused an outgoing action')
         onBlocked?.(error)
         return Promise.reject(error)
       }
