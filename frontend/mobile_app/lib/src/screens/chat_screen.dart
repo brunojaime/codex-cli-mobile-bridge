@@ -5673,6 +5673,11 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
               label: 'Apps',
             ),
             _buildAppBarOverflowMenuItem(
+              action: _AppBarOverflowAction.testers,
+              icon: Icons.groups_outlined,
+              label: 'Testers',
+            ),
+            _buildAppBarOverflowMenuItem(
               action: _AppBarOverflowAction.secrets,
               icon: Icons.lock_outline_rounded,
               label: 'Secrets',
@@ -5724,11 +5729,6 @@ Durante intake el reviewer esta apagado a proposito. Cuando el usuario confirme 
                 icon: Icons.computer_outlined,
                 label: 'Computadoras',
               ),
-            _buildAppBarOverflowMenuItem(
-              action: _AppBarOverflowAction.testers,
-              icon: Icons.groups_outlined,
-              label: 'Testers',
-            ),
             _buildAppBarOverflowMenuItem(
               action: _AppBarOverflowAction.relevo,
               icon: Icons.swap_horiz_rounded,
