@@ -64,8 +64,9 @@ void main() {
     addTearDown(tester.view.reset);
     final client = MockClient((request) async {
       final body = request.body.isEmpty ? null : jsonDecode(request.body);
-      if (request.method != 'GET')
+      if (request.method != 'GET') {
         calls.add((request.method, request.url.path, body));
+      }
       final (code, out) =
           request.method == 'GET' ? (200, state) : answer ?? (200, state);
       return http.Response(jsonEncode(out), code,
