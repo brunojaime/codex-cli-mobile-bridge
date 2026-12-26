@@ -148,7 +148,8 @@ class _TestersScreenState extends State<TestersScreen> {
         : '${ready.take(3).map((m) => m.name).join(', ')} y ${ready.length - 3} más';
     if (await _confirm('¿Mandar ${app.name}?',
         'Le llega por WhatsApp a $names, de a uno.', 'Mandar')) {
-      await _doAndSay((c) => c.sendMissing(app.package), 'Van saliendo de a uno.');
+      await _doAndSay(
+          (c) => c.sendMissing(app.package), 'Van saliendo de a uno.');
     }
   }
 
@@ -159,8 +160,8 @@ class _TestersScreenState extends State<TestersScreen> {
         showDragHandle: true,
         builder: (context) => _TesterForm(
           tester: tester,
-          save: (body) => _do((c) =>
-              tester == null ? c.add(body) : c.edit(tester.id, body)),
+          save: (body) => _do(
+              (c) => tester == null ? c.add(body) : c.edit(tester.id, body)),
           remove: tester == null || tester.owner
               ? null
               : () async {
@@ -204,12 +205,15 @@ class _TestersScreenState extends State<TestersScreen> {
                     ? const CircularProgressIndicator()
                     : Padding(
                         padding: const EdgeInsets.all(32),
-                        child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
-                          Text(_error!, textAlign: TextAlign.center),
-                          const SizedBox(height: 16),
-                          FilledButton(
-                              onPressed: _load, child: const Text('Reintentar')),
-                        ]),
+                        child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Text(_error!, textAlign: TextAlign.center),
+                              const SizedBox(height: 16),
+                              FilledButton(
+                                  onPressed: _load,
+                                  child: const Text('Reintentar')),
+                            ]),
                       ))
             : RefreshIndicator(onRefresh: _load, child: _list(state)),
       ),
@@ -218,7 +222,8 @@ class _TestersScreenState extends State<TestersScreen> {
 
   Widget _list(TestersState state) {
     final fresh = state.apps.where((a) => a.state != 'anterior').toList();
-    final old = state.apps.where((a) => a.state == 'anterior').map((a) => a.name);
+    final old =
+        state.apps.where((a) => a.state == 'anterior').map((a) => a.name);
     final withPhone = state.testers.where((t) => t.phone != null).length;
     final stopped = state.serviceAt == null ||
         DateTime.now().toUtc().difference(state.serviceAt!) >
@@ -248,11 +253,15 @@ class _TestersScreenState extends State<TestersScreen> {
         for (final t in trouble)
           Padding(
             padding: const EdgeInsets.only(top: 12),
-            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[
-              const Icon(Icons.warning_amber_rounded, color: _amber, size: 20),
-              const SizedBox(width: 8),
-              Expanded(child: Text(t, style: const TextStyle(color: _amber))),
-            ]),
+            child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Icon(Icons.warning_amber_rounded,
+                      color: _amber, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                      child: Text(t, style: const TextStyle(color: _amber))),
+                ]),
           ),
         const SizedBox(height: 24),
         const _Title('Apps nuevas'),
@@ -272,7 +281,8 @@ class _TestersScreenState extends State<TestersScreen> {
                 style: const TextStyle(color: _muted, fontSize: 14)),
           ),
         const SizedBox(height: 24),
-        _Title('Personas', trailing: '$withPhone de ${state.testers.length} con celular'),
+        _Title('Personas',
+            trailing: '$withPhone de ${state.testers.length} con celular'),
         Card(
           margin: EdgeInsets.zero,
           color: _card,
@@ -307,9 +317,11 @@ class _Title extends StatelessWidget {
           spacing: 12,
           children: <Widget>[
             Text(text,
-                style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+                style:
+                    const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
             if (trailing != null)
-              Text(trailing!, style: const TextStyle(color: _muted, fontSize: 14)),
+              Text(trailing!,
+                  style: const TextStyle(color: _muted, fontSize: 14)),
           ],
         ),
       );
@@ -337,13 +349,16 @@ class _PersonTile extends StatelessWidget {
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          if (t.phone != null) Text(t.phone!, style: const TextStyle(color: _muted)),
+          if (t.phone != null)
+            Text(t.phone!, style: const TextStyle(color: _muted)),
           if (warnings.isNotEmpty)
             Text(warnings.join(' · '),
-                style: TextStyle(color: t.paused && warnings.length == 1 ? _muted : _amber)),
+                style: TextStyle(
+                    color: t.paused && warnings.length == 1 ? _muted : _amber)),
         ],
       ),
-      trailing: Icon(t.phone == null ? Icons.add_call : Icons.chevron_right_rounded,
+      trailing: Icon(
+          t.phone == null ? Icons.add_call : Icons.chevron_right_rounded,
           color: t.phone == null ? _teal : _muted,
           semanticLabel: t.phone == null ? 'Cargar celular' : 'Editar'),
     );
@@ -366,7 +381,8 @@ class _AppCard extends StatelessWidget {
     if (at == null) return '';
     String two(int n) => n.toString().padLeft(2, '0');
     final now = DateTime.now();
-    final today = at.year == now.year && at.month == now.month && at.day == now.day;
+    final today =
+        at.year == now.year && at.month == now.month && at.day == now.day;
     return ' ${today ? '' : '${at.day}/${at.month} '}${two(at.hour)}:${two(at.minute)}';
   }
 
@@ -387,7 +403,8 @@ class _AppCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final ready = app.missing.where((m) => m.why == 'listo').length;
+    final waitingFor = app.missing.where((m) => m.why == 'listo').toList();
+    final ready = waitingFor.length;
     const reasons = <String, String>{
       'sin_celular': 'sin celular',
       'falta_google': 'falta en Google Play',
@@ -400,7 +417,8 @@ class _AppCard extends StatelessWidget {
     }
     final waiting = switch (app.play) {
       null => 'Esperando que salga en Google Play.',
-      'publicada' => 'Ya salió. Se avisa en unas 2 horas, cuando el enlace funcione.',
+      'publicada' =>
+        'Ya salió. Se avisa en unas 2 horas, cuando el enlace funcione.',
       'en revisión' => 'Google la está revisando.',
       'RECHAZADA' => 'Google la rechazó.',
       final p => p.endsWith('.') ? p : '$p.',
@@ -418,7 +436,8 @@ class _AppCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             Text(app.name,
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                style:
+                    const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
             if (app.state == 'espera')
               Text(waiting[0].toUpperCase() + waiting.substring(1),
                   style: const TextStyle(color: _muted)),
@@ -458,7 +477,7 @@ class _AppCard extends StatelessWidget {
                   key: ValueKey('tester-send-${app.package}'),
                   onPressed: onSend,
                   child: Text(ready == 1
-                      ? 'Mandar a 1 que falta'
+                      ? 'Mandar a ${waitingFor.single.name}'
                       : 'Mandar a los $ready que faltan'),
                 ),
               ),
@@ -537,7 +556,8 @@ class _TesterFormState extends State<_TesterForm> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             Text(t == null ? 'Agregar tester' : t.label,
-                style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+                style:
+                    const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
             const SizedBox(height: 16),
             TextField(
               key: const Key('tester-name'),
@@ -578,7 +598,9 @@ class _TesterFormState extends State<_TesterForm> {
                 key: const Key('tester-paused'),
                 contentPadding: EdgeInsets.zero,
                 title: const Text('En pausa'),
-                subtitle: const Text('No le llegan avisos'),
+                subtitle: Text(_paused
+                    ? 'No le llegan avisos'
+                    : 'Activalo para dejar de avisarle'),
                 value: _paused,
                 onChanged: _saving ? null : (v) => setState(() => _paused = v),
               ),
