@@ -517,6 +517,82 @@ def test_a_new_whatsapp_contact_is_one_line(tmp_path):
     assert [i["title"] for s in sent for i in s["items"] if i["level"] != "registro"] == [title]
 
 
+class Chats(Fake):
+    """La lista trae sólo el último mensaje de cada chat; «ver=chat» trae la conversación, como el conector real."""
+
+    def __init__(self):
+        super().__init__("whatsapp", {})
+        self.talks: dict[str, list] = {}
+        self.names: dict[str, str] = {}
+
+    def write(self, id, text, when, by="el contacto"):
+        self.talks.setdefault(id, []).append({"hora": when.isoformat(), "de": by, "texto": text})
+
+    def read(self, params):
+        if params.get("ver") == "chat":
+            self.data = {"mensajes": self.talks[params["chat"]]}
+        else:
+            self.data = {"chats": [{"id": id, "nombre": self.names.get(id), "ultimo_mensaje": m[-1]["hora"], "lo_escribio": m[-1]["de"],
+                                    "texto": m[-1]["texto"], "atiende": "una persona"} for id, m in self.talks.items()]}
+        return super().read(params)
+
+    @property
+    def opened(self):
+        return [p["chat"] for p in self.asked if p.get("ver") == "chat"]
+
+
+def whatsapp_day(tmp_path, chats, clock, sent):
+    """Una pasada enseguida y otra pasadas las cuatro horas. Devuelve lo que se avisa, lo que queda en el registro y lo abierto."""
+    d = detector(tmp_path, chats, clock, sent)
+    start = len(sent)
+    for wait in (timedelta(minutes=2), timedelta(hours=5)):
+        clock[0] += wait
+        assert "error" not in d.poll("whatsapp")
+    items = [i for s in sent[start:] for i in s["items"]]
+    return ([i["title"] for i in items if i["level"] != "registro"], [i["title"] for i in items if i["level"] == "registro"],
+            [o["title"] for o in sent[-1]["open"]])
+
+
+def test_an_automatic_whatsapp_without_content_stays_in_the_log(tmp_path):
+    chats, clock, sent = Chats(), [NOW], []
+    detector(tmp_path, chats, clock, sent).poll("whatsapp")
+    chats.write("movi", "[unsupported]", clock[0])
+    told, logged, opened = whatsapp_day(tmp_path, chats, clock, sent)
+    assert (told, len(logged), opened) == ([], 1, [])
+    # Dos días después manda otro: tampoco. Y el chat se abre una vez por mensaje, no en cada pasada.
+    clock[0] += timedelta(days=2)
+    chats.write("movi", "Hola, soy el asistente", clock[0], "asistente")
+    chats.write("movi", "[unsupported]", clock[0])
+    told, logged, opened = whatsapp_day(tmp_path, chats, clock, sent)
+    assert (told, len(logged), opened, chats.opened) == ([], 1, [], ["movi", "movi"])
+    # Ese mismo número escribe algo legible: es un contacto nuevo y espera respuesta.
+    chats.write("movi", "Hola, quiero una web", clock[0])
+    told, _, opened = whatsapp_day(tmp_path, chats, clock, sent)
+    assert told == ["Un número sin nombre (contacto nuevo) escribió al WhatsApp de Nienfos", "Un número sin nombre sigue sin respuesta por WhatsApp"]
+    assert len(opened) == 1
+
+
+def test_the_answer_to_an_automatic_whatsapp_is_not_a_new_contact(tmp_path):
+    chats, clock, sent = Chats(), [NOW], []
+    detector(tmp_path, chats, clock, sent).poll("whatsapp")
+    chats.write("movi", "[unsupported]", clock[0])
+    chats.write("movi", "Hola, soy el asistente", clock[0], "asistente")
+    assert whatsapp_day(tmp_path, chats, clock, sent) == ([], [], [])
+
+
+@pytest.mark.parametrize("name, texts", [
+    (None, ["Hola, quiero una web"]), (None, ["Hola, quiero una web", "[unsupported]"]), (None, ["[Foto]"]), (None, ["[Audio]"]), ("Pedro", ["[unsupported]"])])
+def test_a_person_without_answer_on_whatsapp_is_still_told(tmp_path, name, texts):
+    chats, clock, sent = Chats(), [NOW], []
+    detector(tmp_path, chats, clock, sent).poll("whatsapp")
+    if name:
+        chats.names["c1"] = name
+    for text in texts:
+        chats.write("c1", text, clock[0])
+    told, _, opened = whatsapp_day(tmp_path, chats, clock, sent)
+    assert told[-1] == f"{name or 'Un número sin nombre'} sigue sin respuesta por WhatsApp" and len(told) == 2 and len(opened) == 1
+
+
 def test_low_mail_credit_warns_once_and_stays_open(tmp_path):
     f, _ = CASES["zeptomail"]()[:2]
     clock, sent = [NOW], []
