@@ -333,3 +333,17 @@ def test_adding_a_healthy_source_again_hides_nothing(tmp_path):
     d.web["https://a.dev/n"] = page("Novedad número dos", "Novedad número uno")
     d.clock[0] += timedelta(days=1)
     assert d.radar.read()["ejemplos"] == ["Novedad número dos"]
+
+
+def test_what_expires_or_costs_more_goes_before_a_long_line_of_news(tmp_path):
+    d = radar(tmp_path)
+    d.radar.add_source(name="A", kind="rss", url="https://a.dev/feed")
+    d.radar.add_source(name="B", kind="rss", url="https://b.dev/feed")
+    old = NOW - timedelta(days=5)
+    d.web["https://a.dev/feed"] = feed(*((f"Noticia {n}", NOW) for n in range(60)), ("Storage price increase in 2027", old), ("CVE-2026-1234 in a parser", old), ("The old API is deprecated", old))
+    d.web["https://b.dev/feed"] = feed(("Retired teacher opens a shop", NOW), ("Hotel prices this summer", NOW))
+    d.radar.read()
+    titles = [i["title"] for i in d.radar.pending()]
+    assert set(titles[:3]) == {"Storage price increase in 2027", "CVE-2026-1234 in a parser", "The old API is deprecated"} and len(titles) == 40
+    assert {"Retired teacher opens a shop", "Hotel prices this summer"} <= set(titles[3:])
+    assert set(d.radar.pending()[0]) == {"id", "title", "url", "at", "detail", "source", "front"}

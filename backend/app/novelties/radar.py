@@ -41,6 +41,10 @@ MAX_BYTES = 25_000_000
 IN_QUEUE = ("lista", "corriendo", "en_pausa")                              # Estados de la cola del regulador que todavía ocupan lugar.
 BLOCKED = re.compile(r"verify (?:that )?you are|are you a (?:human|robot)|just a moment|attention required|access denied|captcha|enable javascript|security check|"
                      r"under maintenance|be right back|temporarily unavailable|mantenimiento|volvemos (?:pronto|enseguida)", re.I)
+# Lo que vence, cambia de precio o toca seguridad. Sólo ordena la tanda: no decide nada, así que uno de más no molesta.
+PRESSING = re.compile(r"\bCVE-\d{4}|\bGHSA-|vulnerabilit|security (?:release|update|advisor|fix|patch|issue|flaw)|deprecat|end[- ]of[- ](?:life|support|sale)|\bsunset(?:ting|s)?\b.{0,40}\b(?:api|version|support)|"
+                      r"no longer (?:be )?(?:supported|available|maintained)|(?:price|pricing|rate) (?:increase|change)|(?:raising|increasing) the price|new pricing|must (?:migrate|upgrade|update)|"
+                      r"vulnerabilidad|falla de seguridad|deja de (?:funcionar|tener soporte)|fin de soporte|(?:aumento|cambio) de precio", re.I)
 FAILS_TO_TELL = 3
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 AGENT = "Mozilla/5.0 (compatible; lector-de-novedades/1.0)"
@@ -410,14 +414,16 @@ class Radar:
             return None
 
     def pending(self) -> list[dict]:
-        """Lo nuevo sin evaluar, repartido entre fuentes para que una sola no tape a las demás."""
+        """Lo nuevo sin evaluar, repartido entre fuentes para que una sola no tape a las demás. Lo que apura va adelante."""
         with self._lock:
             rows = [dict(r) for r in self._db.execute(
                 "SELECT i.id,i.title,i.url,i.at,i.detail,s.name AS source,s.front FROM items i LEFT JOIN sources s ON s.id=i.source WHERE i.state=? ORDER BY i.seen DESC, i.at DESC", (NEW,))]
-        turns: dict[str, int] = {}
+        turns: dict[tuple, int] = {}
         for row in rows:
-            turns[row["source"]] = row["turn"] = turns.get(row["source"], 0) + 1
-        return [{k: v for k, v in r.items() if k != "turn"} for r in sorted(rows, key=lambda r: ((r["front"] != "seguridad"), r["turn"]))[:BATCH]]
+            row["calm"] = row["front"] != "seguridad" and not PRESSING.search(f"{row['title']} {row['detail'] or ''}")
+            turn = (row["source"], row["calm"])
+            turns[turn] = row["turn"] = turns.get(turn, 0) + 1
+        return [{k: v for k, v in r.items() if k not in ("turn", "calm")} for r in sorted(rows, key=lambda r: (r["calm"], r["turn"]))[:BATCH]]
 
     # -- entregar una pasada -------------------------------------------------------
     @staticmethod
