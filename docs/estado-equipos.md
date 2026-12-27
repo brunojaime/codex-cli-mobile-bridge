@@ -46,6 +46,10 @@ Una copia entera se va sólo si, preguntándole a GitHub en ese momento, están 
 stash, operaciones a medias, otras copias enlazadas ni archivos sueltos (`.env`, bases locales, notas, entregas). Antes de borrar se
 aparta, se vuelve a comprobar y, si algo cambió, vuelve a su lugar.
 
+Preguntarle a GitHub no baja nada a la copia: se piden las puntas de las ramas y, sólo si la copia quedó atrás, la lista de commits sin
+archivos (0,7 MB en nienfos-platform, contra más de 200 MB del historial). Va a una carpeta propia que se borra aunque la bajada se corte,
+una vez por repositorio, y nunca con menos de 0,5 GB libres. `simular` tampoco ocupa disco.
+
 No se toca nada de una copia que use un proceso, un servicio, un instalador o un chat, que otra carpeta enlace o que sincronice
 Syncthing. Un comando que nombra más de 4 copias cuenta como listado, no como uso.
 
