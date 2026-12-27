@@ -522,6 +522,11 @@ class Meta(Adapter):
                      level=NORMAL if p["comentarios"] else LOG, topic="meta:instagram") for p in data["ultimas"]]
 
 
+# Así rotula el servicio lo que WhatsApp entrega sin contenido (los automáticos de una empresa, por ejemplo). Una foto o un
+# audio llegan como «[Foto]» o «[Audio]»: ésos los mandó una persona y se avisan.
+_UNREADABLE = re.compile(r"\s*\[(?:unsupported|unknown|system)\]\s*", re.I)
+
+
 class WhatsApp(Adapter):
     id, every, role = "whatsapp", 2 * MIN, "vendedora"
     WAIT = timedelta(hours=4)
@@ -530,10 +535,48 @@ class WhatsApp(Adapter):
         # La primera vez conoce a todos: después, quien aparece por primera vez es un contacto nuevo.
         return {"dias": _days(now, memo, 3, 30) if memo.get("read_at") else "90", "limite": "100"}
 
+    def poll(self, read, now, memo):
+        checked: dict[str, list] = {}
+
+        def marked(params: dict[str, str]) -> Reading:
+            reading = read(params)
+            for c in reading.data["chats"]:
+                c["automatico"] = self._automatic(c, read, memo, checked)
+            return reading
+
+        poll = super().poll(marked, now, memo)
+        poll.memo["revisados"] = checked
+        return poll
+
+    @staticmethod
+    def _automatic(c: dict, read: Read, memo: dict, checked: dict[str, list]) -> bool:
+        """Un número sin nombre que nunca escribió nada legible. La lista trae sólo el último mensaje, así que se mira el chat:
+        si alguna vez escribió algo legible, es una persona. Abrirlo queda registrado allá: se mira una vez por mensaje."""
+        id, at, known = str(c["id"]), c["ultimo_mensaje"], memo.get("chats")
+        if c.get("nombre"):
+            return False
+        if c["lo_escribio"] == "el contacto":
+            if not _UNREADABLE.fullmatch(c["texto"] or ""):
+                return False
+        elif known is None or id in known:  # Contestado: sólo importa si iba a salir como contacto nuevo.
+            return False
+        before = (memo.get("revisados") or {}).get(id)
+        if not before or before[0] != at:
+            wrote = [m["texto"] or "" for m in read({"ver": "chat", "chat": id, "limite": "200"}).data["mensajes"] if m["de"] == "el contacto"]
+            before = [at, bool(wrote) and all(_UNREADABLE.fullmatch(text) for text in wrote)]
+        checked[id] = before
+        return before[1]
+
     def items(self, data, now, memo):
         known = memo.get("chats")
-        poll = Poll(memo={"chats": sorted({*(known or []), *(str(c["id"]) for c in data["chats"])})})
+        # Un automático no cuenta como conocido: si ese número escribe algo legible, es un contacto nuevo.
+        poll = Poll(memo={"chats": sorted({*(known or []), *(str(c["id"]) for c in data["chats"] if not c.get("automatico"))})})
         for c in data["chats"]:
+            if c.get("automatico"):
+                if c["lo_escribio"] == "el contacto":
+                    poll.items.append(Item(f"{c['id']}|{c['ultimo_mensaje']}", "Un número sin nombre mandó un mensaje automático sin contenido por WhatsApp",
+                                           self.role, at=c["ultimo_mensaje"], thread=c["id"], topic="whatsapp:automaticos", level=LOG))
+                continue
             who = clean(c.get("nombre") or "Un número sin nombre", 40)
             new, wrote = known is not None and str(c["id"]) not in known, c["lo_escribio"] == "el contacto"
             # Si además espera respuesta, va una sola línea.
