@@ -8,7 +8,7 @@ colección → servicio «reels» (Mac o Lenovo, con turno, cada 5 min) → POST
 ```
 
 ## Cuándo los analiza sola
-- Pasaron 6 minutos desde el último que llegó: si está guardando varios, van todos (hasta 8) en un solo mensaje y con un solo aviso.
+- Pasaron 6 minutos desde el último que llegó: si está guardando varios, van todos (hasta 8) en un solo mensaje y con un solo aviso, que no espera a los agentes que trabajan en el proyecto.
 - La Ingeniera está libre: nada en curso en su charla, 15 minutos sin que Bruno le hable ni ella le conteste, y ninguna pregunta reciente esperando un botón. Lo que corre de fondo no cuenta.
 - De 8 a 22, con cupo de Claude y sin «Pausá lo automático». El mínimo de disco de la cola automática no corre: analizar no clona nada (con menos de 2 GB sí se frena).
 - Si Bruno le habla mientras analiza sola, se corta, lo de él va primero y los reels vuelven a la lista. Si él lo frena, no insiste.

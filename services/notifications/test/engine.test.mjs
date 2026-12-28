@@ -80,3 +80,20 @@ test('a novelty never reaches an unverified device',async t=>{
  f.db.prepare("INSERT INTO bridge_push_events(id,event_key,session_id,message_id,job_id,kind,created_at,ready_at) VALUES('nov-1','novelty:1','chat','n1','n1','novelty',?,?)").run(f.time,f.time);
  await f.engine.tick();assert.equal(f.sent.length,0);
 });
+test('what a team role says by itself does not wait for other chats of the project',async t=>{
+ const f=fixture(t);await register(f);finish(f);
+ f.db.exec("UPDATE sessions SET active_agent_run_id=NULL;INSERT INTO sessions VALUES('other','Other','/project','Project','other-run',NULL)");
+ await f.engine.tick();assert.equal(f.sent.length,0);
+ f.db.exec("UPDATE bridge_push_events SET kind='team'");
+ await f.engine.tick();await f.engine.tick();assert.equal(f.sent.length,1);
+});
+test('many chats waiting in a busy project do not hold a permission, a novelty or another project',async t=>{
+ const f=fixture(t);await register(f);
+ const add=f.db.prepare("INSERT INTO bridge_push_events(id,event_key,session_id,message_id,job_id,kind,created_at,ready_at) VALUES(?,?,?,?,?,?,?,?)");
+ for(let i=0;i<60;i++)add.run('w'+i,'w'+i,'chat','m','m','chat.completed',f.time-1000+i,null);
+ f.db.exec("INSERT INTO sessions VALUES('free','Free','/free','Free',NULL,NULL);INSERT INTO messages VALUES('done','free','assistant','completed',NULL,'done','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','x')");
+ f.db.exec("DELETE FROM bridge_push_events WHERE message_id='done'");
+ add.run('free','free','free','done','done','chat.completed',f.time,null);add.run('p','p','chat','p','p','permission',f.time,f.time);
+ await f.engine.tick();assert.equal(f.sent.length,2);
+ assert.equal(f.db.prepare("SELECT count(*) AS n FROM bridge_push_events WHERE expanded_at IS NULL").get().n,60);
+});

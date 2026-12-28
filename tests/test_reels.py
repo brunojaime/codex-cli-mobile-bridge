@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
@@ -64,6 +65,7 @@ class World:
         (tmp_path / "mano.py").write_text(PROGRAM)
         self.config = {"reels": {"activo": True, "programa": [sys.executable, str(tmp_path / "mano.py"), str(tmp_path)]}}
         self.plan(falla={}, revisar={"ok": True, "consultada": True, "motivo": "", "items": []}, autores={A: "prompteafacil", B: "oscarboix.ia", C: "capazeroo"})
+        self.pushed: list[str] = []
         self.start()
 
     def plan(self, **values) -> None:
@@ -79,7 +81,7 @@ class World:
         delegation = DelegationService(message_service=self.bridge, state_path=str(self.tmp / "delegations.json"), platform_workspace="/ws/nienfos-platform", now=lambda: self.clock[0])
         self.voice = VoiceModeService(message_service=self.bridge, transcribe=lambda *_, **__: "", state_path=str(self.tmp / "voice.json"), now=lambda: self.clock[0], delegation=delegation)
         self.reels = Reels(path=self.tmp / "reels.sqlite3", config=lambda: self.config, now=lambda: self.clock[0], governor=self.governor, voice=self.voice, notify=self.told.append,
-                           home=lambda: self.tmp / "platform", free_gb=lambda: self.free)
+                           home=lambda: self.tmp / "platform", free_gb=lambda: self.free, push=self.pushed.append)
 
     def arrive(self, *codes: str) -> dict:
         return self.reels.receive([{"code": c, "autor": "x", "detectado": "2026-12-28T11:50:00"} for c in codes])
@@ -446,3 +448,33 @@ def test_the_api(w, tmp_path) -> None:
     assert client.post(f"/voice/reels/{A}/analizar").status_code == 422
     assert here.post(f"/voice/reels/{A}/anotar", json={"role": "ingeniera", "decision": "x"}).status_code == 409
     assert client.post(f"/voice/reels/{A}/reintentar").status_code == 200
+
+
+def test_the_notice_of_what_she_said_alone_goes_out_at_once(w):
+    w.arrive(A, B)
+    w.after(10)
+    w.after(10)
+    assert len(w.said) == 1 and w.pushed == []
+    w.answers()
+    assert len(w.pushed) == 1  # Uno por mensaje, no uno por reel.
+    w.after(5)
+    assert len(w.pushed) == 1
+
+
+def test_a_reel_bruno_opened_does_not_ring(w):
+    w.arrive(A)
+    w.reels.open(A)
+    w.answers()
+    assert w.states()[A] == "analizado" and w.pushed == []
+
+
+def test_team_push_marks_only_that_pending_notice(tmp_path):
+    from backend.app.novelties.desk import team_push
+    path = str(tmp_path / "chat.sqlite3")
+    team_push(path)("j1")  # Sin avisos configurados no hace nada.
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE bridge_push_events(job_id, kind, expanded_at, cancelled_at)")
+        db.executemany("INSERT INTO bridge_push_events VALUES(?,?,?,?)", [("j1", "chat.completed", None, None), ("j2", "chat.completed", None, None), ("j1", "chat.completed", 5, None)])
+    team_push(path)("j1")
+    with sqlite3.connect(path) as db:
+        assert [k for (k,) in db.execute("SELECT kind FROM bridge_push_events ORDER BY rowid")] == ["team", "chat.completed", "chat.completed"]

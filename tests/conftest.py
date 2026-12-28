@@ -37,6 +37,9 @@ for _name in ("FLEET_REGISTRY", "FLEET_HOSTS_FILE", "FLEET_SELF_HOST", "FLEET_KE
     os.environ.pop(_name, None)
 os.environ["RELEVO_HOSTS_FILE"] = "/nonexistent/flota-de-pruebas.json"
 
+# Ni las novedades de este equipo: con los reels o la nube encendidos acá, la app de prueba también los encendía.
+os.environ["NOVEDADES_CONFIG"] = "/nonexistent/novedades-de-pruebas.json"
+
 # El Bridge arranca sus apps MCP con ``uv run --project``: con un ``.venv`` enlazado al de producción
 # reinstaló ahí el paquete apuntando a un clon de prueba (24/12/2026). Las pruebas usan lo que ya está.
 os.environ["UV_NO_SYNC"] = "1"

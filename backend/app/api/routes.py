@@ -369,7 +369,7 @@ from backend.app.application.services.fleet_service import load_config as load_f
 from backend.app.application.services.permission_desk import PermissionDesk
 from backend.app.application.services.voice_delegation_service import is_quiet
 from backend.app.novelties.agenda import PendingCalendar
-from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, permission_push, permission_push_off, push_event
+from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, permission_push, permission_push_off, push_event, team_push
 from backend.app.novelties.inbox import BadNews
 from backend.app.novelties.reels import Reels
 from backend.app.novelties.radar import GUIDE as RADAR_GUIDE, BadCard, Radar
@@ -8525,7 +8525,7 @@ def _start_cloud(container: AppContainer, desk: NoveltyDesk, delegation: Delegat
 def _start_reels(container: AppContainer, desk: NoveltyDesk, service: VoiceModeService) -> Reels:
     """Los reels para analizar con la Ingeniera. Sin «reels» en la configuración no hace nada (docs/reels.md)."""
     reels = Reels(path=Path(container.settings.voice_mode_state_path).parent / "reels.sqlite3", config=desk._config, now=desk._now, governor=desk.budget, voice=service,
-                  notify=desk.inbox.receive, home=lambda: Path(container.settings.projects_root) / "nienfos-platform")
+                  notify=desk.inbox.receive, home=lambda: Path(container.settings.projects_root) / "nienfos-platform", push=team_push(container.settings.chat_store_path))
 
     def loop() -> None:
         while True:
