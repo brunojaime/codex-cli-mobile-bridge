@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -53,6 +54,17 @@ class _Backend extends FakeBackend {
   Future<void> retryReel(String code) async {
     if (fails) throw Exception('sin red');
     retried.add(code);
+  }
+}
+
+class _SlowMic extends FakeMic {
+  final Completer<void> opening = Completer<void>();
+  final Completer<void> open = Completer<void>();
+
+  @override
+  Future<void> start({bool overPlayback = false}) {
+    opening.complete();
+    return open.future;
   }
 }
 
@@ -137,11 +149,26 @@ void main() {
     final backend = _Backend()
       ..board = ReelBoard(waiting: <SavedReel>[_reel('A', 'midu.dev')]);
     final c = await _open(tester, backend);
+    c.muted = true; // Como abre Equipo: sin escuchar.
     await tester.tap(_key('reel-A'));
     await tester.pump();
     expect(backend.asked, <String>['A']);
     expect(c.lines.map((l) => l.text),
         contains('Veamos: el reel de @midu.dev'));
+  });
+
+  test('cerrar mientras abre el micrófono no lo deja grabando', () async {
+    final mic = _SlowMic();
+    final c = VoiceModeController(
+        backend: _Backend(), microphone: mic, speaker: FakeSpeaker());
+    c.roles = await _Backend().roles();
+    c.selectedRoleId = 'ingeniera';
+    final opened = c.openReel(_reel('A', 'x'));
+    await mic.opening.future;
+    c.dispose();
+    mic.open.complete();
+    await opened;
+    expect(mic.cancels, 1);
   });
 
   testWidgets('el que está mirando no se manda dos veces', (tester) async {

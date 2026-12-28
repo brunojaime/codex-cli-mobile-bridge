@@ -1775,6 +1775,11 @@ class VoiceModeController extends ChangeNotifier {
         _fail('No pude abrir el micrófono.');
         return;
       }
+      // Se cerró la pantalla mientras abría: no queda grabando.
+      if (_disposed) {
+        unawaited(_microphone.cancel());
+        return;
+      }
       _recording = true;
       _speechDetected = false;
       _speechTime = Duration.zero;
