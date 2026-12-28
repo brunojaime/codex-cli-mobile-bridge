@@ -650,6 +650,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (!_voiceModeOpen) await _openVoiceMode();
       return;
     }
+    if (target.teamRole != null) {
+      VoiceModeScreen.askedRole.value = target.teamRole;
+      if (!_voiceModeOpen) await _openVoiceMode();
+      return;
+    }
     if (_voiceModeOpen) return; // The open voice mode says pending notices.
     // Whatever machine it came from, Equipo has it: the server stays as it is.
     await _openVoiceMode(announceNotices: true);

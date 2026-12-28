@@ -127,6 +127,9 @@ class VoiceModeScreen extends StatefulWidget {
   static final ValueNotifier<String?> askedPermission =
       ValueNotifier<String?>(null);
 
+  /// Role whose chat shows, set by whoever handles the tap on its notice.
+  static final ValueNotifier<String?> askedRole = ValueNotifier<String?>(null);
+
   final VoiceModeController Function() controllerFactory;
   final bool keepScreenOn;
 
@@ -204,6 +207,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     }
     unawaited(_open());
     VoiceModeScreen.askedPermission.addListener(_openAsked);
+    VoiceModeScreen.askedRole.addListener(_showAskedRole);
     WidgetsBinding.instance.addPostFrameCallback((_) => _openAsked());
   }
 
@@ -224,6 +228,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
     } catch (_) {}
     if (!mounted) return;
     await _controller.start();
+    _showAskedRole();
     // The players set their audio mode when created: route again after them.
     unawaited(widget.audioRouter.apply(_output));
     _bluetoothTimer = Timer.periodic(widget.bluetoothEvery, (_) async {
@@ -293,6 +298,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
   @override
   void dispose() {
     VoiceModeScreen.askedPermission.removeListener(_openAsked);
+    VoiceModeScreen.askedRole.removeListener(_showAskedRole);
     _bluetoothTimer?.cancel();
     unawaited(widget.audioRouter.release());
     if (widget.keepScreenOn) {
@@ -345,8 +351,9 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
         VoiceNoticeMode.semi => 'Semi',
         VoiceNoticeMode.manual => 'Manual',
       });
-      final mine = c.resultsFor(c.currentRoleId).length;
-      final others = c.results.length - mine;
+      final role = c.currentRoleId;
+      final mine = c.resultsFor(role).length + c.reelsFor(role);
+      final others = c.results.length + c.reelsFor(null) - mine;
       // De este rol; entre paréntesis, los de los otros roles.
       final waiting = c.permissions.waiting.length;
       if (waiting > 0) {
@@ -356,6 +363,16 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
       parts.add(others > 0 ? '$label (+$others)' : label);
     }
     return parts.join(' · ');
+  }
+
+  /// The notice of something a role wrote on her own was tapped: her chat.
+  void _showAskedRole() {
+    final id = VoiceModeScreen.askedRole.value;
+    if (id == null || !mounted || !_controller.roles.any((r) => r.id == id)) {
+      return; // Without the roles yet: [_open] shows it when they arrive.
+    }
+    VoiceModeScreen.askedRole.value = null;
+    _controller.selectRole(id);
   }
 
   /// A permission notice was tapped: its card, whole.
@@ -487,6 +504,7 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
           _NoticeBar(
             mode: c.noticeMode,
             pending: c.resultsFor(c.currentRoleId).length +
+                c.reelsFor(c.currentRoleId) +
                 c.permissions.waiting.length,
             onMode: (m) => unawaited(c.setNoticeMode(m)),
             onPending: () => unawaited(_showPending()),
@@ -549,7 +567,8 @@ class _VoiceModeScreenState extends State<VoiceModeScreen>
                       summary: _summary(c),
                       color: color,
                       pending: c.resultsSupported
-                          ? c.resultsFor(c.currentRoleId).length
+                          ? c.resultsFor(c.currentRoleId).length +
+                              c.reelsFor(c.currentRoleId)
                           : 0,
                       onPending: () => unawaited(_showPending()),
                       onToggle: _togglePanel,

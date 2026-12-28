@@ -235,7 +235,7 @@ class _LocalChatNotificationService
     } catch (_) {/* Other notification kinds have their own parser. */}
     final chat = ChatNotificationTarget.parse(payload);
     if (chat != null) {
-      if (chat.permissionId != null) {
+      if (chat.permissionId != null || chat.teamRole != null) {
         _pendingVoice = chat;
         _voiceTaps.add(chat);
         return;

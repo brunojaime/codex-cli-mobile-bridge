@@ -271,7 +271,8 @@ class BridgePushClient {
               messageId: event['message_id'] as String?,
               delegated: event['delegated'] == true,
               roleId: event['role_id'] as String?,
-              permissionId: event['permission_id'] as String?);
+              permissionId: event['permission_id'] as String?,
+              teamRole: event['team_role'] as String?);
       if (open && target != null) {
         openPayload(target.payload);
       } else {

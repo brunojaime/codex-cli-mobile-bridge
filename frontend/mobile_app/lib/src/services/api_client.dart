@@ -1,4 +1,5 @@
 import '../models/pending_permission.dart';
+import '../models/saved_reel.dart';
 import '../models/voice_mode.dart';
 import '../models/relevo.dart';
 import '../models/fleet.dart';
@@ -2642,6 +2643,41 @@ class ApiClient {
     return ((payload['items'] as List<dynamic>?) ?? const <dynamic>[])
         .map((item) => VoiceResult.fromJson(item as Map<String, dynamic>))
         .toList();
+  }
+
+  /// Reels saved on Instagram, not looked at yet. Empty where nobody watches.
+  Future<ReelBoard> listReels() async {
+    final response = await _client.get(Uri.parse('$baseUrl/voice/reels'));
+    if (response.statusCode == 404) return const ReelBoard();
+    if (response.statusCode != 200) {
+      throw Exception('Failed to fetch reels: ${response.statusCode}');
+    }
+    return ReelBoard.fromJson(
+        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>);
+  }
+
+  Future<VoiceTurn> openReel(String code,
+      {String? output, bool rich = false}) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/voice/reels/${Uri.encodeComponent(code)}/analizar'),
+      headers: const <String, String>{'Content-Type': 'application/json'},
+      body: jsonEncode(<String, Object>{
+        if (output != null) 'output': output,
+        if (rich) 'rich': true,
+      }),
+    );
+    if (response.statusCode != 202) {
+      throw VoiceTurnException(response.statusCode, response.body);
+    }
+    return VoiceTurn.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<void> retryReel(String code) async {
+    final response = await _client.post(Uri.parse(
+        '$baseUrl/voice/reels/${Uri.encodeComponent(code)}/reintentar'));
+    if (response.statusCode ~/ 100 != 2) {
+      throw VoiceTurnException(response.statusCode, response.body);
+    }
   }
 
   /// What waits for Bruno on every machine. Empty on older Bridges.

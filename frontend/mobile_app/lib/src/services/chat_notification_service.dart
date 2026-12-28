@@ -98,7 +98,8 @@ class ChatNotificationTarget {
       this.messageId,
       this.delegated = false,
       this.roleId,
-      this.permissionId});
+      this.permissionId,
+      this.teamRole});
   final String server;
   final String sessionId;
   final String jobId;
@@ -111,6 +112,9 @@ class ChatNotificationTarget {
 
   /// An agent waits for Bruno: the tap opens that request in Pendientes.
   final String? permissionId;
+
+  /// A role of Equipo wrote on her own: the tap opens her chat there.
+  final String? teamRole;
   String get payload => jsonEncode({
         'type': 'chat_completion',
         'server': server,
@@ -121,6 +125,7 @@ class ChatNotificationTarget {
         if (delegated) 'delegated': true,
         if (delegated && roleId != null) 'role_id': roleId,
         if (permissionId != null) 'permission_id': permissionId,
+        if (teamRole != null) 'team_role': teamRole,
       });
   int get notificationId => stableNotificationId(
       permissionId == null ? '$server:$sessionId' : '$server:p:$permissionId');
@@ -149,7 +154,9 @@ class ChatNotificationTarget {
           roleId: value['role_id'] is String ? value['role_id'] as String : null,
           permissionId: value['permission_id'] is String
               ? value['permission_id'] as String
-              : null);
+              : null,
+          teamRole:
+              value['team_role'] is String ? value['team_role'] as String : null);
     } catch (_) {
       return null;
     }

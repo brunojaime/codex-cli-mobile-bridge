@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import '../models/pending_permission.dart';
 import '../models/run_overview.dart';
 import '../models/chat_message.dart';
+import '../models/saved_reel.dart';
 import '../models/voice_mode.dart';
 import 'reply_speech_player.dart' show sanitizeTextForSpeech;
 import 'voice_activity.dart';
@@ -304,6 +305,13 @@ abstract class VoiceBackend {
           {String? text, String? via, String? output}) =>
       Future<VoiceTurn>.error(UnsupportedError('voice results'));
   Future<void> markResultSeen(String resultId) async {}
+
+  /// Reels saved on Instagram, to look at with the Ingeniera. Empty on
+  /// Bridges that do not watch them.
+  Future<ReelBoard> reels() async => const ReelBoard();
+  Future<VoiceTurn> openReel(String code, {String? output}) =>
+      Future<VoiceTurn>.error(UnsupportedError('reels'));
+  Future<void> retryReel(String code) async {}
 }
 
 /// The Bridge heard only silence or noise: no turn was sent to the role.
@@ -644,9 +652,81 @@ class VoiceModeController extends ChangeNotifier {
   List<VoiceResult> toldFor(String? roleId) =>
       toldResults.where((r) => roleId == null || r.roleId == roleId).toList();
 
+  /// Who looks at the reels with Bruno.
+  static const String reelsRoleId = 'ingeniera';
+  ReelBoard reels = const ReelBoard();
+  String? reelsNote;
+  int _reelsAsk = 0;
+  int _reelsFrom = 0;
+
+  /// The reels that wait in the Pendientes of [roleId].
+  int reelsFor(String? roleId) =>
+      roleId == null || roleId == reelsRoleId ? reels.waiting.length : 0;
+
+  Future<void> refreshReels() async {
+    final asked = ++_reelsAsk;
+    try {
+      final fresh = await _backend.reels();
+      if (_disposed || asked < _reelsFrom) return;
+      _reelsFrom = asked;
+      final known = reels.told.map((r) => r.code).toSet();
+      final news = fresh.told.any((r) => !known.contains(r.code));
+      reels = fresh;
+      if (!fresh.isEmpty) resultsSupported = true;
+      _notify();
+      // She told it on her own: it is already written in her chat.
+      if (news && _reelsSeen) unawaited(refreshChat(reelsRoleId));
+      _reelsSeen = true;
+    } catch (_) {
+      // Keep what is on screen: not knowing is not «none left».
+    }
+  }
+
+  bool _reelsSeen = false;
+
+  /// Bruno picked one: the Ingeniera looks at it now, in her chat.
+  Future<void> openReel(SavedReel reel) async {
+    if (_disposed) return;
+    reelsNote = null;
+    _reelsFrom = ++_reelsAsk;
+    reels = reels.update(reel.code, (r) => r.copyWith(busy: true));
+    final from = selectedRoleId;
+    final line = VoiceLine(
+        speaker: 'Vos', text: 'Veamos: el reel de ${reel.heading}');
+    _addLine(line, reelsRoleId);
+    phase = VoicePhase.sending;
+    statusText = 'Mandando…';
+    _notify();
+    try {
+      final turn = await _backend.openReel(reel.code, output: _output);
+      _accept(turn, said: line, from: from);
+    } catch (_) {
+      _removeLine(line);
+      statusText = reelsNote = 'No pude abrir el reel, probá de nuevo';
+    }
+    unawaited(refreshReels());
+    await _listen();
+  }
+
+  Future<void> retryReel(SavedReel reel) async {
+    if (_disposed) return;
+    reelsNote = null;
+    _reelsFrom = ++_reelsAsk;
+    reels = reels.update(
+        reel.code, (r) => r.copyWith(state: SavedReel.preparing));
+    _notify();
+    try {
+      await _backend.retryReel(reel.code);
+    } catch (_) {
+      reelsNote = 'No pude reintentar, probá de nuevo';
+    }
+    await refreshReels();
+  }
+
   /// Pending results per role, every known role listed (zero included).
   Map<String, int> get pendingByRole {
     final counts = <String, int>{for (final r in roles) r.id: 0};
+    if (reels.waiting.isNotEmpty) counts[reelsRoleId] = reelsFor(reelsRoleId);
     for (final r in results) {
       counts[r.roleId] = (counts[r.roleId] ?? 0) + 1;
     }
@@ -1081,6 +1161,7 @@ class VoiceModeController extends ChangeNotifier {
   /// Reload the pending list now (also every few seconds while open).
   Future<void> refreshResults() async {
     unawaited(refreshPermissions());
+    unawaited(refreshReels());
     if (_checkingResults || _disposed) return;
     _checkingResults = true;
     _lastResultsCheck = DateTime.now();

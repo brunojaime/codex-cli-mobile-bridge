@@ -3,9 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 
+import '../models/saved_reel.dart';
 import '../models/voice_mode.dart';
 import '../services/voice_mode_controller.dart';
 import 'pending_permissions.dart';
+import 'pending_reels.dart';
 import 'rich_message_content.dart';
 
 const Color _sheetColor = Color(0xFF141A2A);
@@ -56,7 +58,9 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
     final c = widget.controller;
     _roleId = widget.initialRoleId ?? c.currentRoleId;
     // Nothing for this role but something for another: show that one.
-    if (c.resultsFor(_roleId).isEmpty && c.results.isNotEmpty) {
+    if (c.resultsFor(_roleId).isEmpty &&
+        c.reelsFor(_roleId) == 0 &&
+        c.results.isNotEmpty) {
       _roleId = c.results.first.roleId;
     }
   }
@@ -76,6 +80,11 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
     final text = _texts[result.id]?.text;
     Navigator.of(context).maybePop();
     await widget.controller.openResult(result, text: text);
+  }
+
+  Future<void> _analyse(SavedReel reel) async {
+    Navigator.of(context).maybePop();
+    await widget.controller.openReel(reel);
   }
 
   /// This card is about to shrink or leave while its beginning is above the
@@ -120,6 +129,8 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
         final items = c.resultsFor(_roleId);
         final told = c.toldFor(_roleId);
         final counts = c.pendingByRole;
+        final reels =
+            _roleId == VoiceModeController.reelsRoleId && !c.reels.isEmpty;
         final roleName =
             c.roles.where((r) => r.id == _roleId).firstOrNull?.name ?? '';
         return Padding(
@@ -178,7 +189,20 @@ class _PendingResultsSheetState extends State<PendingResultsSheet> {
                       SliverToBoxAdapter(
                           child: PendingPermissions(
                               controller: c, openId: widget.permissionId)),
-                      if (items.isEmpty && told.isEmpty)
+                      if (reels)
+                        SliverToBoxAdapter(
+                          child: PendingReels(
+                              controller: c,
+                              accent: c.roles
+                                      .where((r) => r.id == _roleId)
+                                      .firstOrNull
+                                      ?.color ??
+                                  const Color(0xFF4F8DFD),
+                              startOpen: items.isEmpty,
+                              onAnalyse: (reel) => unawaited(_analyse(reel)),
+                              onLinkTap: widget.onLinkTap),
+                        ),
+                      if (items.isEmpty && told.isEmpty && !reels)
                         SliverFillRemaining(
                           hasScrollBody: false,
                           child: Center(

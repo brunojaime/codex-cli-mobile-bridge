@@ -29,7 +29,7 @@ from backend.app.application.services.voice_delegation_service import (
     news_for_push,
     spoken_excerpt,
 )
-from backend.app.application.services.voice_mode_service import car_job_role
+from backend.app.application.services.voice_mode_service import car_job_role, solo_turn
 
 # Android Auto reads car messages aloud: a little longer than a phone preview.
 CAR_MESSAGE_LIMIT = 700
@@ -387,6 +387,14 @@ class PushNotificationService:
                     title = "Tengo novedades de lo que me pediste"
                     body = spoken_excerpt("; ".join(topics) + ".", 220)
                     extra["result_id"] = BRIEFING
+            elif (solo := solo_turn(getattr(self.settings, "voice_mode_state_path", None), row["job_id"])) is not None:
+                # El rol contó algo por su cuenta (reels): un solo aviso, y sólo si salió bien.
+                if solo["superseded"] or row["status"] != "completed" or not preview:
+                    raise PushError("El mensaje ya no está disponible.", 410)
+                label = ROLE_LABELS.get(solo["role_id"]) or solo["role_id"].capitalize()
+                title, status = f"{label} · {solo['about']}", "Respuesta"
+                body = spoken_excerpt(row["content"] or "", 220)
+                extra = {"team_role": solo["role_id"], "role_id": solo["role_id"], "role_label": label}
             else:
                 car_role = car_job_role(
                     getattr(self.settings, "voice_mode_state_path", None),

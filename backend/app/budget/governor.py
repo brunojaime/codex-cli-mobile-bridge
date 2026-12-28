@@ -386,8 +386,12 @@ class Governor:
         return chats | {e["chat"] for e in self._rule()["sesiones"] if isinstance(e, dict) and e.get("chat")}
 
     # -- decidir -------------------------------------------------------------------
-    def blocked(self) -> str:
-        """Por qué no se puede arrancar nada ahora. Vacío si se puede."""
+    def exhausted(self) -> bool:
+        """Queda tan poco de la semana que tampoco sale lo que mandó Bruno."""
+        return self._budget.free <= ORDER_FLOOR
+
+    def blocked(self, *, disk: bool = True) -> str:
+        """Por qué no se puede arrancar nada ahora. Vacío si se puede. ``disk=False``: algo que no clona nada (un turno en una charla)."""
         if not self.active:
             return "El regulador está apagado."
         if self.paused:
@@ -404,7 +408,7 @@ class Governor:
         if self._restarting() is not None:
             return "El Bridge está esperando para reiniciarse."
         # Cada trabajo clona repositorios (más de 1 GB): con el disco lleno se rompen los chats y hasta el reinicio del Bridge.
-        if (left := self._free_gb()) < self._rule()["disco_minimo_gb"]:
+        if disk and (left := self._free_gb()) < self._rule()["disco_minimo_gb"]:
             return f"Quedan {left:.1f} GB libres en esta máquina: no arranco nada automático hasta que haya {self._rule()['disco_minimo_gb']:g}.".replace(".", ",", 1)
         until = self._meta("espera")
         if until and self._now() < datetime.fromisoformat(until):

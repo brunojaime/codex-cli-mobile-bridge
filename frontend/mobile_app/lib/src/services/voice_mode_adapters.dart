@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/pending_permission.dart';
 import '../models/run_overview.dart';
+import '../models/saved_reel.dart';
 import '../models/voice_mode.dart';
 import 'android_audio_focus_controller.dart';
 import 'api_client.dart';
@@ -289,6 +290,16 @@ class ApiVoiceBackend implements VoiceBackend {
           {String? text, String? via, String? output}) =>
       _api.openVoiceResult(resultId,
           text: text, via: via, output: output, rich: rich);
+
+  @override
+  Future<ReelBoard> reels() => _api.listReels();
+
+  @override
+  Future<VoiceTurn> openReel(String code, {String? output}) =>
+      _api.openReel(code, output: output, rich: rich);
+
+  @override
+  Future<void> retryReel(String code) => _api.retryReel(code);
 
   @override
   Future<void> markResultSeen(String resultId) async {

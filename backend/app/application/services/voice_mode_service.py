@@ -38,8 +38,9 @@ from uuid import uuid4
 DEFAULT_ROLE_ID = "encargado"
 CONTINUITY_WINDOW = timedelta(minutes=15)
 IDLE_ROTATION = timedelta(hours=2)
+OPEN_QUESTION = timedelta(hours=2)  # Con una pregunta esperando su botón, el rol no se pone a contar otra cosa encima.
 # Lo que escribe el programa a nombre de Bruno cuando abre algo: no son palabras suyas.
-OPENED = re.compile(r"Ver: |Veamos: |Ver la pregunta que me hiciste en la |Ver el tema de |Ver novedades$|Ver resultado de ")
+OPENED = re.compile(r"Ver: |Veamos: |Ver la pregunta que me hiciste en la |Ver el tema de |Ver novedades$|Ver resultado de |Aviso automático")
 # Una continuación sólo une turnos recientes (un corte en una pausa).
 CONTINUATION_MAX_SECONDS = 90
 logger = logging.getLogger(__name__)
@@ -496,6 +497,19 @@ def car_job_role(state_path: str | None, job_id: str | None) -> str | None:
         if record.get("job_id") == job_id:
             return record.get("role_id")
     return None
+
+
+def solo_turn(state_path: str | None, job_id: str | None) -> dict | None:
+    """Lo que un rol contó por su cuenta (para el aviso al teléfono): su rol y de qué era."""
+    try:
+        state = json.loads(Path(state_path or "").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    turn = next((t for t in state.get("solo_turns") or [] if job_id and t.get("job_id") == job_id), None)
+    if turn is None:
+        return None
+    gone = (state.get("history_marks") or {}).get(job_id) == voice_chat_history.SUPERSEDED
+    return turn | {"superseded": gone}
 
 
 class VoiceModeService:
@@ -1314,6 +1328,7 @@ class VoiceModeService:
                 self._mails.discard(role.id)
             # El que sigue de una tanda de avisos con correo: lo pone el Bridge, no el rol.
             following = self._news is not None and self._mails is not None and prepared is None and normalize(transcript).strip(" .!¡") == normalize(NEXT_MAIL)
+            self._make_way(role, state)
             if steer and previous is None and prepared is None and not following and not address:
                 joined = self._steer(
                     state.get("sessions", {}).get(role.id), message, client_id
@@ -1411,6 +1426,7 @@ class VoiceModeService:
         state["last_role"] = role.id
         state["last_at"] = now
         state.setdefault("role_last_at", {})[role.id] = now
+        state.setdefault("bruno_at", {})[role.id] = now
 
     # -- correos: «Sí, envialo» -----------------------------------------------------
     def prepare_mail(self, role_id: str | None, **fields) -> dict:
@@ -1713,6 +1729,7 @@ class VoiceModeService:
         look = opens_only(transcript)
         with self._lock:
             state = self._load_state()
+            self._make_way(role, state)
             if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
                 self._rotate_role(role, state)
             session_id, carried = self._ensure_session(role, state)
@@ -1815,6 +1832,7 @@ class VoiceModeService:
             asking = "Ver novedades"
         with self._lock:
             state = self._load_state()
+            self._make_way(role, state)
             if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
                 self._rotate_role(role, state)
             session_id, carried = self._ensure_session(role, state)
@@ -1856,6 +1874,109 @@ class VoiceModeService:
             delegation_action="result_opened",
             delegation_id=result.get("delegation_id"),
         )
+
+    # -- reels (novelties/reels.py) ---------------------------------------------------
+    def _make_way(self, role: VoiceRole, state: dict) -> None:
+        """Bruno le habla mientras ella analiza algo sola: se corta y lo de él va primero. Con el candado tomado."""
+        job_id = (state.get("solo_jobs") or {}).pop(role.id, None)
+        job = self._message_service.get_job(job_id) if job_id else None
+        if job is None or _job_status(job) not in {"pending", "running"}:
+            return
+        voice_chat_history.mark_turn(state, job_id, voice_chat_history.SUPERSEDED)
+        self._save_state(state)  # Antes de cortarlo: que nadie lo lea como una falla.
+        try:
+            self._message_service.cancel_job(job_id)
+        except Exception:  # Terminó justo.
+            logger.info("could not cancel the automatic turn %s", job_id)
+
+    def _role_free(self, role_id: str, state: dict, quiet_for: timedelta) -> bool:
+        """Sin nada en curso en su charla, sin que Bruno esté hablando con ella y sin una pregunta reciente esperando su botón."""
+        now, session_id = self._now(), (state.get("sessions") or {}).get(role_id)
+        raw = (state.get("bruno_at") or {}).get(role_id) or (state.get("role_last_at") or {}).get(role_id)
+        since = now - datetime.fromisoformat(raw) if raw else None
+        if since is not None and since < quiet_for:
+            return False
+        if not session_id or self._message_service.get_session(session_id) is None:
+            return True
+        jobs = self._message_service.list_stored_jobs_for_session(session_id)
+        if session_id in self._steering or self._session_busy(session_id) or any(_job_status(j) in {"pending", "running"} for j in jobs):
+            return False
+        answered = max(filter(None, (getattr(j, "completed_at", None) for j in jobs)), default=None)
+        if answered is not None and now - answered < quiet_for:  # Le acaba de contestar: que lo lea tranquilo.
+            return False
+        if since is not None and since < OPEN_QUESTION:
+            last = self._message_service.list_recent_messages(session_id, limit=1)
+            if last and extract_options(str(getattr(last[-1], "content", "") or ""))[1]:
+                return False
+        return True
+
+    def tell_reels(self, role_id: str, said: str, about: str, block: Callable[[str], str], *, quiet_for: timedelta) -> str | None:
+        """Ella habla sola en su charla, sólo si está libre. ``None``: ahora no. No cuenta como una charla de Bruno."""
+        role = role_by_id(role_id)
+        with self._lock:
+            state = self._load_state()
+            if not self._role_free(role.id, state, quiet_for):
+                return None
+            if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
+                self._rotate_role(role, state)
+            session_id, carried = self._ensure_session(role, state)
+            prompt = self._turn_prompt(role, session_id, state, carried, "read", True)
+            job = self._message_service.submit_message(said, session_id=session_id, execution_message=f"{prompt}\n\n{block(self._bridge_url)}")
+            state.setdefault("role_last_at", {})[role.id] = self._now().isoformat()
+            state.setdefault("bruno_at", {}).setdefault(role.id, "2026-01-01T00:00:00+00:00")
+            state.setdefault("solo_jobs", {})[role.id] = job.id
+            state["solo_turns"] = [*(t for t in state.get("solo_turns") or [] if t["job_id"] != job.id), {"job_id": job.id, "role_id": role.id, "about": about}][-CAR_JOBS_KEPT:]
+            voice_chat_history.mark_turn(state, job.id, voice_chat_history.SILENT)
+            self._save_state(state)
+        return job.id
+
+    def open_reels(self, role_id: str, asking: str, block: Callable[[str], str], *, output: str | None = None, rich: bool = False, origin: str | None = None, text: str | None = None) -> VoiceTurn:
+        """Bruno tocó un reel: se analiza en la charla, como cualquier cosa que abre desde Pendientes."""
+        role, text = role_by_id(role_id), (text or "").strip()
+        with self._lock:
+            state = self._load_state()
+            self._make_way(role, state)
+            if state.get("sessions", {}).get(role.id) and self._role_idle(role.id, state):
+                self._rotate_role(role, state)
+            session_id, carried = self._ensure_session(role, state)
+            prompt = self._turn_prompt(role, session_id, state, carried, output, rich)
+            lead = "Bruno tocó este reel en Pendientes: analizalo ahora y contale."
+            job = self._message_service.submit_message(text or asking, session_id=session_id, execution_message=f"{prompt}\n\n{lead}\n\n{block(self._bridge_url)}" + (f"\n\nBruno dice: {text}" if text else ""))
+            self._touch(state, role)
+            if origin == CAR_ORIGIN:
+                remember_car_job(state, job.id, role.id)
+            self._save_state(state)
+        return VoiceTurn(role=role, role_source="result", transcript=text or asking, message=text or asking, session_id=session_id, job_id=job.id, delegation_action="result_opened")
+
+    def reel_running(self, role_id: str) -> str | None:
+        """La respuesta que ella está armando ahora."""
+        job = self._running_job((self._load_state().get("sessions") or {}).get(role_id))
+        return job.id if job is not None else None
+
+    def reel_job(self, job_id: str) -> tuple[str, str, datetime | None]:
+        """Cómo le fue: ``working``, ``completed``, ``failed``, ``cancelled`` (lo frenó Bruno) o ``superseded`` (él habló y le dejó el lugar)."""
+        if (self._load_state().get("history_marks") or {}).get(job_id) == voice_chat_history.SUPERSEDED:
+            return "superseded", "", None
+        job = self._message_service.get_job(job_id)
+        status = _job_status(job) if job is not None else "failed"
+        if status not in {"completed", "failed", "cancelled"}:
+            return "working", "", None
+        ended = getattr(job, "completed_at", None)
+        return status, strip_options(job.response or "") if status == "completed" else "", ended
+
+    def said_since(self, role_id: str, at: datetime) -> bool:
+        """Si Bruno le dijo algo de verdad después de [at]: ni un aviso del programa ni lo que se escribe solo al tocar un pendiente."""
+        session_id = (self._load_state().get("sessions") or {}).get(role_id)
+        for message in reversed(self._message_service.list_messages(session_id) if session_id else []):
+            if str(getattr(message.role, "value", message.role)) != "user":
+                continue
+            made = message.created_at if message.created_at.tzinfo else message.created_at.replace(tzinfo=timezone.utc)
+            if made <= at:
+                return False
+            said = voice_chat_history.bruno_words(message.content)
+            if said and not OPENED.match(said):
+                return True
+        return False
 
     # -- ejecuciones ------------------------------------------------------------------
     def _last_bruno_words(self, session_id: str) -> str:
