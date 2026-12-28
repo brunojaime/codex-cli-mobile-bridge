@@ -369,6 +369,7 @@ from backend.app.application.services.voice_delegation_service import is_quiet
 from backend.app.novelties.agenda import PendingCalendar
 from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, permission_push, permission_push_off, push_event
 from backend.app.novelties.inbox import BadNews
+from backend.app.novelties.reels import Reels
 from backend.app.novelties.radar import GUIDE as RADAR_GUIDE, BadCard, Radar
 from backend.app.api import claude_usage_routes
 from backend.app.infrastructure.execution.cloud_sessions import CloudDown, CloudSessions
@@ -8388,6 +8389,7 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
         desk.budget.away = None
         desk.budget.holds = lambda source: source in (CLOUD, JOIN) or held(source)
     desk.agenda = _start_agenda(container, desk)
+    desk.reels = _start_reels(container, desk, service)
     service.attach_news(desk)
 
     def loop() -> None:
@@ -8513,6 +8515,23 @@ def _start_cloud(container: AppContainer, desk: NoveltyDesk, delegation: Delegat
 
     Thread(target=loop, name="cloud-reviews", daemon=True).start()
     return cloud
+
+
+def _start_reels(container: AppContainer, desk: NoveltyDesk, service: VoiceModeService) -> Reels:
+    """Los reels para analizar con la Ingeniera. Sin «reels» en la configuración no hace nada (docs/reels.md)."""
+    reels = Reels(path=Path(container.settings.voice_mode_state_path).parent / "reels.sqlite3", config=desk._config, now=desk._now, governor=desk.budget, voice=service,
+                  notify=desk.inbox.receive, home=lambda: Path(container.settings.projects_root) / "nienfos-platform")
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(20)
+            try:
+                reels.tick()
+            except Exception:
+                logging.getLogger(__name__).exception("reels tick failed")
+
+    Thread(target=loop, name="team-reels", daemon=True).start()
+    return reels
 
 
 def _start_budget(container: AppContainer, desk: NoveltyDesk, delegation: DelegationService) -> Governor:
@@ -9476,6 +9495,83 @@ async def change_radar_source(payload: RadarSourceRequest, container: AppContain
             return {"fuente": radar.add_source(name=payload.nombre, kind=payload.tipo or "", url=payload.url or "", front=payload.frente or "otros", why="La pidió Bruno.", origin="nombrado")["name"]}
         return radar.silence(payload.nombre, payload.accion == "silenciar")
     return await run_in_threadpool(_memory_call, run)
+
+
+def _reels(container: AppContainer) -> Reels:
+    reels = _news_desk(container).reels
+    if reels is None or not reels.active:
+        raise HTTPException(status_code=404, detail="Los reels no están activados en esta máquina.")
+    return reels
+
+
+def _reels_call(run: Callable[[], Any]) -> Any:
+    try:
+        return run()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Ese reel no está en la lista.") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/voice/reels")
+async def list_reels(container: AppContainer = Depends(get_container)) -> dict:
+    """The reels Bruno saved that he and the Ingeniera have not analysed yet."""
+    return await run_in_threadpool(_reels(container).view)
+
+
+@router.post("/voice/reels")
+async def receive_reels(payload: dict, request: Request, container: AppContainer = Depends(get_container)) -> dict:
+    """What the collection watcher found. Only from this machine; the same reel twice is one."""
+    _only_this_machine(request)
+    reels = _reels(container)
+    return await run_in_threadpool(_reels_call, lambda: reels.receive(payload.get("items")))
+
+
+@router.post("/voice/reels/revisar")
+async def look_for_reels(request: Request, container: AppContainer = Depends(get_container)) -> dict:
+    """Look at the collection now, with a minimum between looks."""
+    _only_this_machine(request)
+    return await run_in_threadpool(_reels(container).look)
+
+
+@router.post("/voice/reels/esperar")
+async def hold_reels(payload: dict, request: Request, container: AppContainer = Depends(get_container)) -> dict:
+    """Bruno does not want them now: nothing is analysed on its own for a while."""
+    _only_this_machine(request)
+    reels = _reels(container)
+    return await run_in_threadpool(_reels_call, lambda: reels.hold(payload.get("horas")))
+
+
+@router.get("/voice/reels/{code}/material")
+async def get_reel_material(code: str, request: Request, container: AppContainer = Depends(get_container)) -> dict:
+    """Frames, transcript and caption of one reel; prepared now if it is missing."""
+    _only_this_machine(request)
+    reels = _reels(container)
+    return await run_in_threadpool(_reels_call, lambda: reels.material(code))
+
+
+@router.post("/voice/reels/{code}/analizar", response_model=VoiceTurnResponse, status_code=202, dependencies=[Depends(only_bruno)])
+async def open_reel(code: str, payload: VoiceResultOpenRequest | None = None, container: AppContainer = Depends(get_container)) -> VoiceTurnResponse:
+    """Bruno picked one in Pendientes: the Ingeniera analyses it now, in her chat."""
+    reels, ask = _reels(container), payload or VoiceResultOpenRequest()
+    return _voice_turn_response(await run_in_threadpool(
+        _reels_call, lambda: reels.open(code, output=ask.output, rich=ask.rich, origin=ask.origin, text=ask.text)))
+
+
+@router.post("/voice/reels/{code}/reintentar", dependencies=[Depends(only_bruno)])
+async def retry_reel(code: str, container: AppContainer = Depends(get_container)) -> dict:
+    reels = _reels(container)
+    return await run_in_threadpool(_reels_call, lambda: reels.retry(code))
+
+
+@router.post("/voice/reels/{code}/anotar")
+async def note_reel(code: str, payload: dict, request: Request, container: AppContainer = Depends(get_container)) -> dict:
+    """What the Ingeniera saw in it and, once he said it, what Bruno decided."""
+    _only_this_machine(request)
+    reels = _reels(container)
+    return await run_in_threadpool(_reels_call, lambda: reels.note(code, payload))
 
 
 def _hunt(container: AppContainer) -> Hunt:

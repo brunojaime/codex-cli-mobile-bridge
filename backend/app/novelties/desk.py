@@ -209,6 +209,7 @@ class NoveltyDesk:
         self.cloud = None  # Las revisiones del SDK en la nube (cloud.py), si está configurada.
         self.fixes = None  # Las fallas que se corrigen solas (fixes.py), si está configurado.
         self.agenda = None  # Los compromisos con fecha en Google Calendar (agenda.py), si está configurado.
+        self.reels = None  # Los reels para analizar con la Ingeniera (reels.py), si está configurado.
         self.budget = None  # El regulador (backend/app/budget), si está configurado.
         self._scout: tuple[datetime | None, dict] = (None, {})
 
@@ -268,7 +269,8 @@ class NoveltyDesk:
             "\n" + RADAR_RULES.format(url=url, role=role) if self.radar is not None and self.radar.active else "") + (
             "\n" + HUNT_RULES.format(url=url, role=role) if self.hunt is not None and self.hunt.active else "") + (
             "\n" + CLOUD_RULES.format(url=url, role=role) if self.cloud is not None and self.cloud.configured else "") + (
-            "\n" + self.fixes.rules(role) if self.fixes is not None and self.fixes.active else "")
+            "\n" + self.fixes.rules(role) if self.fixes is not None and self.fixes.active else "") + (
+            "\n" + self.reels.rules(url) if role == "ingeniera" and self.reels is not None and self.reels.active else "")
 
     def _cap(self) -> int:
         try:
