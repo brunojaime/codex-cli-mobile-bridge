@@ -81,7 +81,8 @@ def line(text: object, limit: int) -> str:
 
 class Reels:
     def __init__(self, *, path: Path, config: Callable[[], dict], now: Callable[[], datetime], governor, voice, notify: Callable[[dict], object], home: Callable[[], Path],
-                 free_gb: Callable[[], float] | None = None) -> None:
+                 free_gb: Callable[[], float] | None = None, push: Callable[[str], None] | None = None) -> None:
+        self._push = push or (lambda job: None)
         self._config, self._now, self._governor, self._voice, self._notify, self._home = config, now, governor, voice, notify, home
         self._folder = path.with_suffix("")
         self._free_gb = free_gb or (lambda: shutil.disk_usage(Path.home()).free / 1024**3)
@@ -381,12 +382,16 @@ class Reels:
                 shutil.rmtree(folder, ignore_errors=True)
 
     def _settle(self) -> None:
+        pushed = set()
         for r in self._rows("job IS NOT NULL"):
             status, text, ended = self._voice.reel_job(r["job"])
             if status == "working":
                 continue
             done = status == "completed" and bool(text.strip())
             if done:
+                if r["solo"] and r["job"] not in pushed:  # Salió solo: el aviso no espera a los agentes del proyecto.
+                    pushed.add(r["job"])
+                    self._push(r["job"])
                 self._set(r["code"], job=None, solo=0, told=utc(ended or self._now()), analysis=text[:20000], recorded=0)
             elif status == "superseded" or not r["solo"]:
                 self._set(r["code"], job=None, solo=0)

@@ -672,6 +672,15 @@ def permission_push(database: str, session_id: str | None) -> Callable[[dict], N
     return send
 
 
+def team_push(database: str) -> Callable[[str], None]:
+    """Lo que un rol contó por su cuenta sale enseguida: no espera a que terminen los agentes de ese proyecto."""
+    def send(job_id: str) -> None:
+        with sqlite3.connect(database, timeout=10) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bridge_push_events'").fetchone():
+                db.execute("UPDATE bridge_push_events SET kind='team' WHERE job_id=? AND kind='chat.completed' AND expanded_at IS NULL AND cancelled_at IS NULL", (job_id,))
+    return send
+
+
 def permission_push_off(database: str) -> Callable[[str], None]:
     """Contestado o vencido: el aviso que todavía no salió ya no sale."""
     def forget(key: str) -> None:

@@ -49,7 +49,9 @@ export function createEngine({db,environment,projectId,origin,credential,bridgeI
    LIMIT 1`,workspace,event.run_id??null,event.run_id??null,event.job_id??null));
  }
  async function expand() {
-  const events=sql.prepare('SELECT * FROM bridge_push_events WHERE expanded_at IS NULL AND cancelled_at IS NULL ORDER BY created_at LIMIT 30').all();
+  // Lo que no espera a nadie va primero. Los chats de un proyecto ocupado no llenan la tanda: si no, 30 esperando frenaban a todos los demás.
+  const events=sql.prepare("SELECT * FROM bridge_push_events WHERE expanded_at IS NULL AND cancelled_at IS NULL ORDER BY kind='chat.completed',created_at LIMIT 1000").all();
+  const quiet=new Map(),idle=path=>quiet.get(path)??quiet.set(path,!projectBusy(path)).get(path);
   for(const event of events){
    let title='Codex Mobile',body='Tenés una respuesta lista para leer.',readyAt=event.ready_at??event.created_at;
    if(event.kind==='device.test')body='Las notificaciones de este teléfono están funcionando.';
@@ -58,7 +60,8 @@ export function createEngine({db,environment,projectId,origin,credential,bridgeI
    else {
     const session=one('SELECT * FROM sessions WHERE id=?',event.session_id);
     if(!session||session.archived_at){sql.prepare('UPDATE bridge_push_events SET cancelled_at=? WHERE id=?').run(now(),event.id);continue;}
-    if(projectBusy(session.workspace_path,event))continue;
+    // `team`: un rol del Equipo contó algo por su cuenta. No espera a los agentes que trabajan en ese proyecto.
+    if(event.kind!=='team'&&(!idle(session.workspace_path)||projectBusy(session.workspace_path,event)))continue;
     const message=event.run_id?one(`SELECT * FROM messages WHERE session_id=? AND run_id=? AND role='assistant'
       AND status IN ('completed','failed','cancelled') ORDER BY created_at DESC,rowid DESC LIMIT 1`,event.session_id,event.run_id):one('SELECT * FROM messages WHERE id=?',event.message_id);
     if(!message||message.status==='cancelled'){sql.prepare('UPDATE bridge_push_events SET cancelled_at=? WHERE id=?').run(now(),event.id);continue;}
