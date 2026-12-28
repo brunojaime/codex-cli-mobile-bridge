@@ -298,6 +298,90 @@ def test_a_copy_cloned_from_another_folder_is_compared_with_its_github(world):
     assert original.exists() and sh(original, "for-each-ref") == refs
 
 
+def _behind(world, name: str = "work-atrasada") -> Path:
+    """Una copia ya subida que quedó atrás: GitHub siguió, y lo nuevo pesa."""
+    path = world.copy(name)
+    other = world.projects.parent / f"otra-{name}"
+    sh(world.home, "clone", "-q", str(world.remote), str(other))
+    (other / "pesado.bin").write_bytes(os.urandom(3_000_000))
+    sh(other, "add", "."), sh(other, "commit", "-qm", "sigue"), sh(other, "push", "-q", "origin", "HEAD")
+    sh(world.remote, "config", "uploadpack.allowFilter", "true")
+    return path
+
+
+def _git_files(path: Path) -> dict[str, int]:
+    return {str(f.relative_to(path)): f.stat().st_size for f in (path / ".git").rglob("*") if f.is_file()}
+
+
+def _weight(top: Path) -> int:
+    return sum(f.stat().st_size for f in top.rglob("*") if f.is_file())
+
+
+@pytest.fixture
+def asked(world, monkeypatch):
+    """Cada orden de red que da la limpieza y cuánto ocupó lo que bajó."""
+    calls, real = [], c.git
+
+    def spy(repo, *args, **kw):
+        out = real(repo, *args, **kw)
+        if word := next((w for w in args if w in {"fetch", "ls-remote"}), None):
+            calls.append((word, _weight(repo) if word == "fetch" else 0))
+        return out
+
+    monkeypatch.setattr(c, "git", spy)
+    return calls
+
+
+def test_checking_github_downloads_nothing_into_the_copy(world, asked):
+    path = _behind(world)
+    before = _git_files(path)
+    report = world.clean(dry=True)
+    assert names(report, "copies") == ["work-atrasada"]
+    assert _git_files(path) == before
+    assert [w for w, _ in asked] == ["ls-remote", "fetch"] and asked[1][1] < 500_000  # La lista de commits, sin los 3 MB de archivos.
+    assert not list(world.state.glob("consulta-*"))
+
+
+def test_nothing_is_downloaded_when_the_branch_tips_are_enough(world, asked):
+    world.copy("work-al-dia"), world.commit(world.copy("work-sin-subir"))
+    _changed(world, _behind(world, "work-a-medias"))
+    sh(world.projects / "work-sin-subir", "fetch", "-q"), age(world.projects / "work-sin-subir")
+    sh(world.projects / "work-al-dia", "pull", "-q"), age(world.projects / "work-al-dia")
+    report = world.clean(dry=True)
+    assert names(report, "copies") == ["work-al-dia"] and reason(report, "work-sin-subir").startswith("tiene commits sin subir")
+    assert [w for w, _ in asked] == ["ls-remote", "ls-remote"]  # Con cambios sin guardar ni se pregunta.
+
+
+def test_copies_of_one_repository_share_the_question(world, asked):
+    world.copy("work-uno"), world.copy("work-dos"), _behind(world, "work-tres")
+    ahead = world.copy("work-cuatro")
+    world.commit(ahead, "propio")
+    report = world.clean(dry=True)
+    assert sorted(names(report, "copies")) == ["work-dos", "work-tres", "work-uno"] and reason(report, "work-cuatro").startswith("tiene commits sin subir")
+    assert [w for w, _ in asked].count("fetch") == 1
+
+
+def test_an_interrupted_or_impossible_question_leaves_nothing_and_keeps_the_copy(world, monkeypatch):
+    path = _behind(world)
+    before, real = _git_files(path), c.run
+
+    def cut(args, cwd=None, timeout=60):
+        if "fetch" in args:
+            (cwd / "objects/pack").mkdir(parents=True, exist_ok=True)
+            (cwd / "objects/pack/tmp_pack_x").write_bytes(b"x" * 1000)
+            raise subprocess.TimeoutExpired(args, timeout)
+        return real(args, cwd, timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(c, "run", cut)
+        report = world.clean()
+        assert path.exists() and reason(report, "work-atrasada").startswith("no pude comprobar que esté todo subido")
+        assert _git_files(path) == before and not list(world.state.glob("consulta-*"))
+    monkeypatch.setattr(c, "ASK_FREE_GB", 10 ** 9)
+    world.clean()
+    assert path.exists() and _git_files(path) == before
+
+
 def test_several_repositories_and_loose_files_outside_them(world):
     for name in ("work-dos", "work-dos-notas"):
         folder = world.projects / name
