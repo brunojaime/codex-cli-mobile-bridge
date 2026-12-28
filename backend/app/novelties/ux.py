@@ -34,7 +34,7 @@ def study(raw: object, pages: dict[str, str], *, canned: bool, screenless_ok: bo
             seen.add(r["url"])
             rows.append(row)
     steps = raw.get("pasos") if isinstance(raw.get("pasos"), dict) else {}
-    kept = {"referencias": rows[:8], "recorrido": clean(str(raw.get("recorrido") or ""), 200), "pasos": {k: steps.get(k) for k in ("hoy", "propuesto")}}
+    kept = {"referencias": rows[:8], "recorrido": clean(str(raw.get("recorrido") or ""), 900), "pasos": {k: steps.get(k) for k in ("hoy", "propuesto")}}
     least = MANY if canned else FEW
     if len(rows) < least:
         return kept, f"faltan referencias de productos que ya funcionan: {len(rows)} completas y que abran, hacen falta {least}"
