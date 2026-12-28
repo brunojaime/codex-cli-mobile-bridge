@@ -880,7 +880,7 @@ class Briefing:
             b = data.get("briefing")
             if not b or not notice_id.startswith(b["id"]):
                 return False
-            if (step := re.search(r"-d(\d+)$", notice_id)):
+            if (step := re.fullmatch(r"-d(\d+)", notice_id[len(b["id"]):])):  # El id del resumen es al azar y puede terminar igual.
                 lead = b["segments"][int(step[1])]["lead"]
                 if b.get("offered") == lead:
                     return False
@@ -912,7 +912,7 @@ class Briefing:
     @staticmethod
     def segment_of(notice_id: str, b: dict) -> dict | None:
         """El tema que ofrece ese aviso: el de «queda otra decisión» o lo urgente si no hay nada más. ``None``: el resumen entero."""
-        if (step := re.search(r"-d(\d+)$", notice_id)) and notice_id.startswith(b["id"]) and int(step[1]) < len(b["segments"]):
+        if notice_id.startswith(b["id"]) and (step := re.fullmatch(r"-d(\d+)", notice_id[len(b["id"]):])) and int(step[1]) < len(b["segments"]):
             return b["segments"][int(step[1])]
         if not Briefing._left(b) and not b.get("opened_at"):
             return next((s for s in b["segments"] if s["kind"] == URGENT), None)

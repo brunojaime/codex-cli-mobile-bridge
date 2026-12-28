@@ -99,6 +99,14 @@ def day(tmp_path):
     return d
 
 
+def test_a_random_id_that_ends_like_a_step_is_still_the_whole_summary(day, monkeypatch):
+    monkeypatch.setattr(type(day.delegation.briefing), "_new_id", lambda self, mark: "resumen-d1234567")
+    notice = day.open()
+    day.shown(notice)
+    assert day.delegation.briefing.segment_of(notice["id"], day.delegation.briefing.current() or {"id": notice["id"], "segments": [], "opened_at": "x"}) is None
+    assert "Necesito una decisión tuya" in day.view(day.says("sí"))["spoken_text"]
+
+
 def test_one_notice_one_summary_in_order_and_without_repeating(day):
     notice = day.open()
     assert notice["speech"] == "Tengo novedades de Nienfos, y una decisión para tomar. ¿Te cuento?"
