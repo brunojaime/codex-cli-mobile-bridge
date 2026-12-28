@@ -132,6 +132,10 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
 
 
+# Lo que viaja a la nube de una idea: lo público que se averiguó. Nada de clientes, señales ni comparaciones entre proyectos.
+FOR_CLOUD = ("titulo", "donde", "para_quien", "problema", "por_que", "objecion", "respuesta", "esfuerzo", "primer_paso", "terminado", "competencia", "ux")
+
+
 class BadHunt(ValueError):
     """Una entrega que no cumple las reglas de la búsqueda."""
 
@@ -298,6 +302,7 @@ class Hunt:
         self._radar_queries, self._add_source, self._home = radar_queries, add_source, home
         self.owners = Owners()  # De quién es cada tema (docs/duenos.md).
         self.factory = None  # La fábrica de enlatados, si está conectada.
+        self.cloud: Callable[[str, str, dict], bool] = lambda _id, _kind, _card: False  # Si la programa la nube (cloud.py).
         self._db, self._lock, self._ticking = private_db(path, SCHEMA), threading.RLock(), threading.Lock()
         if "ground" not in {c["name"] for c in self._db.execute("PRAGMA table_info(searches)")}:
             self._db.execute("ALTER TABLE searches ADD COLUMN ground TEXT NOT NULL DEFAULT ''")
@@ -754,6 +759,8 @@ class Hunt:
                 if saved is None:
                     self._idea(row["id"], state=NO, reason=row["reason"] or "Ya estaba propuesta o descartada.")
                     continue
+                if not canned:  # Antes de entrar a la cola: el regulador puede lanzarla enseguida.
+                    self.cloud(saved["id"], "demo", {k: card.get(k) for k in FOR_CLOUD} | {"fuentes": card["fuentes"][:8]})
                 self._governor.add(id=saved["id"], title=card["titulo"], source=CANNED if canned else IDEA, size="grande" if canned else card["esfuerzo"], done=card["terminado"],
                                    why=f"{card['problema']} Para {card['para_quien']}. En contra: {card['objecion']} Respuesta: {card['respuesta']}",
                                    evidence=f"Idea {saved['id']} de la búsqueda, para construir en «{card['donde']}». {'. '.join(proof)}")

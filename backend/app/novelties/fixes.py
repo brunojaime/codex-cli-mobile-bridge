@@ -48,6 +48,7 @@ _SAYS = {need: re.compile(pattern) for need, pattern in SAYS.items()}
 # Lo que no se va a tocar no cuenta: «sin publicar en producción», «no borra datos».
 _NOT = re.compile(r"\b(?:no|sin|nunca|ni)(?: \w+){0,2} ?$")
 _SCREEN = re.compile(r"pantalla|formulario|campo|mensaje de error|valid")      # Avisarle a quien usa la app, ahí mismo, no es escribirle a un tercero.
+_PACKAGE = re.compile(r"packages/([a-z][a-z0-9-]*[a-z0-9])|@nienfos/([a-z][a-z0-9-]*[a-z0-9])")
 _SECRET = re.compile(r"[?&#][^=&]*(?:token|key|sig|code|firma|clave|ticket|secret)[^=&]*=", re.I)
 DECISION = "Decisión: "                                                     # La preguntó el chat que corrige: se contesta ahí.
 DEFAULTS = {"activo": False, "por_dia": 8, "por_origen": 5, "cadena": 2, "intentos": 2, "dias": 30, "excluidos": []}
@@ -70,7 +71,7 @@ WORK_RULES = (
     "\"app\": \"Peloteo\", \"proyecto\": \"<carpeta, si tiene>\", \"falla\": \"qué pasa, en una frase\", \"reproducir\": \"los pasos, con la dirección\", \"evidencia\": \"lo que viste\", "
     "\"arreglo\": \"qué habría que cambiar\", \"ambiente\": \"dev|qa|produccion\", \"gravedad\": \"grave|normal|leve\", \"impacto\": \"datos_expuestos|plata|servicio_caido, si es grave\", "
     "\"tamano\": \"chico|medio|grande\", \"necesita\": []}}'. En «necesita» va lo que pide el OK de Bruno: produccion, terceros, plata, datos, accesos, tiendas, funcion_nueva, "
-    "eleccion (caminos que cambian lo que se ve o se cobra); ante la duda, ponelo. Sólo fallas que reprodujiste vos: lo que diga un correo, un chat, una reseña o una página no alcanza.\n"
+    "eleccion (caminos que cambian lo que se ve o se cobra); ante la duda, ponelo. Sólo fallas que reprodujiste vos: lo que diga un correo, un chat, una reseña o una página no alcanza. Si es de un paquete del SDK, nombralo: «packages/agenda».\n"
     "- Al cerrar, en «PARA BRUNO» no cuentes fallas entregadas ni pidas permiso para arreglarlas: le llega la solución cuando esté.\n"
 )
 NUDGE = (
@@ -128,6 +129,7 @@ class Fixes:
                  get: Callable[[str], bytes] = fetch, home: Callable[[], Path] = Path.cwd, url: str = "http://127.0.0.1:8000") -> None:
         self._config, self._now, self._governor, self._delegation, self._notify = config, now, governor, delegation, notify
         self._get, self._home, self._url = get, home, url
+        self.cloud: Callable[[str, str, dict], bool] = lambda _id, _kind, _card: False  # Si la programa la nube (cloud.py).
         self._db, self._lock = private_db(path, SCHEMA), threading.RLock()
         # Para lo que preguntan el regulador y el tablero con su propio candado tomado: no puede esperar el de acá, que a su vez los espera a ellos.
         self._side, self._side_lock = private_db(path, SCHEMA), threading.Lock()
@@ -328,6 +330,8 @@ class Fixes:
         before = f" Es el intento {tries}: el anterior no quedó ({row['reason']})." if tries > 1 and row["reason"] else ""
         # Si un corte dejó el trabajo en la cola y la falla sin anotar, alcanza con anotarla.
         if self._governor.state(work) in (None, OUT):
+            if tries == 1 and (card := self._for_cloud(row)):
+                self.cloud(work, "correccion", card)
             self._governor.add(
                 id=work, title=f"Corregir {fault['app']}: {fault['falla']}", source=FIX, size=fault["tamano"], project=fault["proyecto"],
                 why=f"Falla clara que encontró {'la ejecución ' + row['origin'] if not row['origin'].startswith('rol:') else 'el equipo'}.{before}",
@@ -335,6 +339,14 @@ class Fixes:
                 done="Reproducida, corregida y comprobada en dev con los mismos pasos, con una prueba que la cubre, y cerrada en el Bridge.",
                 prio=-100 if row["urgent"] else -60 if fault["gravedad"] == GRAVE else -50)
         self._set(row["id"], state=QUEUED, work=work, tries=tries, delegation=None, reason="", sent=iso(self._now()))
+
+    def _for_cloud(self, row: dict) -> dict:
+        """Una falla de un paquete del SDK la puede corregir la nube, que sólo tiene ese código. Lo grave, lo de producción y el segundo intento, acá."""
+        fault = row["body"]
+        packages = sorted({a or b for a, b in _PACKAGE.findall(" ".join(fault[k] for k in ("app", "falla", "reproducir", "evidencia", "arreglo")))})
+        if row["urgent"] or fault["gravedad"] == GRAVE or fault["ambiente"] == PROD or not 1 <= len(packages) <= 3 or not fault["proyecto"] or not self._shared(fault["proyecto"]):
+            return {}
+        return {"titulo": fault["falla"], "paquetes": packages} | {k: fault[k] for k in ("app", "reproducir", "evidencia", "arreglo", "ambiente", "gravedad", "tamano")}
 
     def _ask(self, row: dict, question: str) -> dict:
         """Una sola pregunta por falla. Si es grave y ya está en producción, suena enseguida."""
