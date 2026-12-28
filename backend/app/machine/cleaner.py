@@ -22,12 +22,14 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, Iterable, Iterator
 
 GB = 1024 ** 3
@@ -312,29 +314,89 @@ def repositories(top: Path) -> list[Path]:
     return found
 
 
-def fetch(repo: Path, trusted: Callable[[str], bool]) -> list[str]:
-    """Pregunta a GitHub qué tiene. Devuelve los remotos que respondieron.
+class GitHub:
+    """Qué hay en GitHub, sin bajar nada a las copias que se revisan.
 
-    Una copia clonada de otra carpeta de este equipo se compara contra el GitHub de esa carpeta, sin tocarla."""
-    ready = []
-    for remote in git(repo, "remote").split():
-        url, name = git(repo, "config", "--get", f"remote.{remote}.url").strip(), remote
-        source = Path(url.removeprefix("file://"))
-        if not trusted(url) and source.is_absolute() and source.is_dir():
-            try:
-                url, name = git(source, "config", "--get", "remote.origin.url").strip(), "limpieza-github"
-            except Doubt:
-                continue
-        if trusted(url):
-            git(repo, "fetch", "-q", "--prune", "--no-tags", "--no-recurse-submodules", url, f"+refs/heads/*:refs/remotes/{name}/*", timeout=150)
-            ready.append(name)
-    if not ready:
-        raise Doubt("no está en GitHub")
-    return ready
+    Primero alcanza con preguntar las puntas de las ramas. Sólo si la copia quedó atrás se baja la lista de commits, sin archivos (unos MB, no
+    cientos), a una carpeta propia que se borra al terminar aunque la bajada se corte. Las copias de un mismo repositorio comparten esa lista."""
+
+    def __init__(self, state: Path, trusted: Callable[[str], bool]) -> None:
+        self.state, self.trusted = state, trusted
+        self._guard, self._turns = Lock(), dict[str, Lock]()
+        self._commits: dict[str, tuple[set[str], set[str]]] = {}  # {dirección: (puntas, commits que contienen)}
+
+    def addresses(self, repo: Path) -> list[str]:
+        """Una copia clonada de otra carpeta de este equipo se compara contra el GitHub de esa carpeta, sin tocarla."""
+        found = []
+        for remote in git(repo, "remote").split():
+            url = git(repo, "config", "--get", f"remote.{remote}.url").strip()
+            source = Path(url.removeprefix("file://"))
+            if not self.trusted(url) and source.is_absolute() and source.is_dir():
+                try:
+                    url = git(source, "config", "--get", "remote.origin.url").strip()
+                except Doubt:
+                    continue
+            if self.trusted(url) and url not in found:
+                found.append(url)
+        if not found:
+            raise Doubt("no está en GitHub")
+        return found
+
+    def published(self, repo: Path) -> set[str]:
+        """Commits de esta copia que hoy están en alguna rama de GitHub: lo que cuelga de ellos está subido."""
+        local, refs = local_commits(repo), commits_of_refs(repo)
+        proven: set[str] = set()
+        for url in self.addresses(repo):
+            tips = {line.split()[0] for line in git(repo, "ls-remote", "--heads", url).splitlines()}
+            proven |= tips & (refs | local)
+            if missing(repo, local, proven) and not tips <= refs | local:
+                proven |= local & self.commits(url, tips)
+        return proven
+
+    def commits(self, url: str, tips: set[str]) -> set[str]:
+        with self._guard:
+            turn = self._turns.setdefault(url, Lock())
+        with turn:
+            if url not in self._commits or self._commits[url][0] != tips:
+                self._commits[url] = (tips, self.download(url))
+            return self._commits[url][1]
+
+    def download(self, url: str) -> set[str]:
+        self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for old in self.state.glob(f"{ASKING}*"):  # De un proceso que murió en el medio.
+            with suppress(OSError):
+                if time.time() - old.stat().st_mtime > 3600:
+                    shutil.rmtree(old, ignore_errors=True)
+        if shutil.disk_usage(self.state).free < ASK_FREE_GB * GB:
+            raise Doubt("no hay espacio para consultar GitHub")
+        with tempfile.TemporaryDirectory(prefix=ASKING, dir=self.state, ignore_cleanup_errors=True) as folder:
+            box = Path(folder)
+            git(box, "init", "-q", "--bare")
+            git(box, "-c", f"remote.origin.url={url}", "fetch", "-q", "--no-tags", "--filter=tree:0", "origin", "+refs/heads/*:refs/heads/*", timeout=150)
+            return set(git(box, "rev-list", "--all").split())
 
 
-def all_uploaded(repo: Path, remotes: list[str]) -> str | None:
-    """Por qué no se puede borrar este repositorio, o None. No consulta la red."""
+ASKING = "consulta-"
+ASK_FREE_GB = .5
+
+
+def commits_of_refs(repo: Path, *skip: str) -> set[str]:
+    """El commit de cada rama y etiqueta (de una etiqueta anotada, el commit al que apunta)."""
+    rows = [r.split("\t") for r in git(repo, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(*objectname)").splitlines()]
+    return {peeled or sha for name, sha, peeled in rows if not name.startswith(skip)}
+
+
+def local_commits(repo: Path) -> set[str]:
+    """Lo que hay para perder: todo menos lo que se trajo de un remoto."""
+    return commits_of_refs(repo, "refs/remotes/") | {git(repo, "rev-parse", "HEAD").strip()}
+
+
+def missing(repo: Path, local: set[str], proven: set[str]) -> bool:
+    return bool(git(repo, "rev-list", "--max-count=1", *sorted(local), "--not", *sorted(proven)).strip())
+
+
+def unsaved(repo: Path) -> str | None:
+    """Lo que se sabe sin preguntarle a GitHub. Si ya no se puede borrar, no hace falta consultar."""
     if git(repo, "stash", "list").strip():
         return "tiene cambios guardados aparte (stash)"
     if git(repo, "status", "--porcelain", "--untracked-files=no").strip():
@@ -345,11 +407,12 @@ def all_uploaded(repo: Path, remotes: list[str]) -> str | None:
         return "tiene cambios ocultos para git"
     if git(repo, "worktree", "list", "--porcelain").count("worktree ") > 1:
         return "tiene otras copias enlazadas (worktree)"
-    refs = [r.split() for r in git(repo, "for-each-ref", "--format=%(objectname) %(refname)").splitlines()]
-    local = {sha for sha, name in refs if not name.startswith("refs/remotes/")} | {git(repo, "rev-parse", "HEAD").strip()}
-    if git(repo, "rev-list", "--max-count=1", *sorted(local), "--not", *(f"--remotes={r}" for r in remotes)).strip():
-        return "tiene commits sin subir"
     return None
+
+
+def all_uploaded(repo: Path, proven: set[str]) -> str | None:
+    """Por qué no se puede borrar este repositorio, o None. No consulta la red."""
+    return unsaved(repo) or ("tiene commits sin subir" if missing(repo, local_commits(repo), proven) else None)
 
 
 def loose(top: Path, repos: list[Path]) -> str | None:
@@ -394,7 +457,8 @@ class Cleaner:
     def __init__(self, where: Places | None = None, *, dry: bool = False, trusted: Callable[[str], bool] = lambda url: bool(GITHUB.match(url)),
                  look: Callable[[], str] = open_now, running: Callable[[], set[str]] = programs, now: Callable[[], float] = time.time,
                  ident: str | None = None, settle: float = 1.5) -> None:
-        self.where, self.dry, self.trusted, self.now, self.settle = where or places(), dry, trusted, now, settle
+        self.where, self.dry, self.now, self.settle = where or places(), dry, now, settle
+        self.github = GitHub(self.where.state, trusted)
         self._look, self._running = look, running
         self._seen: tuple[float, str, set[str]] | None = None
         self.quarantine = self.where.state / "cuarentena"
@@ -582,7 +646,7 @@ class Cleaner:
             return "cambió hace poco"
         return None
 
-    def copy_reason(self, copy: Path) -> tuple[str | None, list[tuple[Path, list[str]]]]:
+    def copy_reason(self, copy: Path) -> tuple[str | None, list[tuple[Path, set[str]]]]:
         """Por qué no se puede borrar entera, y los repositorios comprobados contra GitHub."""
         checked = []
         if self.now() - max(self.chats.get(copy.name, 0), newest(copy, DEPENDENCIES | {".git"})) < COPY_H * 3600:
@@ -591,10 +655,12 @@ class Cleaner:
         if not repos:
             return "no tiene repositorio", []
         for repo in repos:
-            remotes = fetch(repo, self.trusted)
-            if reason := all_uploaded(repo, remotes):
+            if reason := unsaved(repo):
                 return reason, []
-            checked.append((repo, remotes))
+            proven = self.github.published(repo)
+            if reason := all_uploaded(repo, proven):
+                return reason, []
+            checked.append((repo, proven))
         return ("tiene archivos sueltos que no están en GitHub" if loose(copy, repos) else None), checked
 
     def dependencies(self, copy: Path) -> list[Path]:
@@ -666,17 +732,17 @@ class Cleaner:
                 except (Doubt, OSError, subprocess.SubprocessError):
                     self.keep(copy.name, "no pude revisarla")
 
-    def _remove_copy(self, copy: Path, checked: list[tuple[Path, list[str]]]) -> None:
+    def _remove_copy(self, copy: Path, checked: list[tuple[Path, set[str]]]) -> None:
         recipe = [{"repo": str(r.relative_to(copy)), "branch": git(r, "branch", "--show-current").strip(), "commit": git(r, "rev-parse", "HEAD").strip(),
-                   "remote": re.sub(r"//[^/@]+@", "//", git(r, "config", "--get-regexp", r"^remote\..*\.url$").split()[1])} for r, remotes in checked]
+                   "remote": re.sub(r"//[^/@]+@", "//", git(r, "config", "--get-regexp", r"^remote\..*\.url$").split()[1])} for r, _ in checked]
 
         def again(moved: Path) -> str | None:
             """Ya apartada: lo mismo de antes, con lo que haya en este instante."""
             repos = [moved / r.relative_to(copy) for r, _ in checked]
             if sorted(repositories(moved)) != sorted(repos):
                 return "cambió mientras la revisaba"
-            for repo, (_, remotes) in zip(repos, checked):
-                if reason := all_uploaded(repo, remotes):
+            for repo, (_, proven) in zip(repos, checked):
+                if reason := all_uploaded(repo, proven):
                     return reason
             if loose(moved, repos):
                 return "tiene archivos sueltos que no están en GitHub"
