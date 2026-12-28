@@ -364,6 +364,8 @@ from backend.app.application.services.voice_speech_guard import (
     drop_log_path,
     log_drop,
 )
+from backend.app.application.services.execution_space import Placement, close_copies
+from backend.app.application.services.fleet_service import load_config as load_fleet_config, self_host
 from backend.app.application.services.permission_desk import PermissionDesk
 from backend.app.application.services.voice_delegation_service import is_quiet
 from backend.app.novelties.agenda import PendingCalendar
@@ -390,6 +392,7 @@ from backend.app.application.services.role_connectors import (
 )
 from backend.app.application.services.voice_team_home import (
     TeamSourceSync,
+    remote_team,
     team_declaration,
     team_sources,
 )
@@ -8297,7 +8300,8 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
                     logging.getLogger(__name__).warning("dueños: %s", ", ".join(f"{m['id']} {m['from']}→{m['to']}" for m in moved))
             if NEWS_CONFIG.expanduser().exists():
                 _start_news(container, service, delegation)
-            _start_permissions(container, service, delegation)
+            _attach_space(container, delegation)
+            _start_permissions(container, service, delegation, lambda: team_sync[0].asking() if team_sync else team_sources())
             _start_voice_delegation_loop(service, delegation)
             team_sync.append(_start_team_source_loop(service, delegation))
     return service
@@ -8346,6 +8350,10 @@ def _start_voice_delegation_loop(
                 delegation.refresh()
             except Exception:
                 logging.getLogger(__name__).exception("voice execution refresh failed")
+            try:
+                delegation.place_held()
+            except Exception:
+                logging.getLogger(__name__).exception("placing queued executions failed")
             try:
                 service.compact_pending_sessions()
             except Exception:
@@ -8546,7 +8554,29 @@ def _start_budget(container: AppContainer, desk: NoveltyDesk, delegation: Delega
     return budget
 
 
-def _start_permissions(container: AppContainer, service: VoiceModeService, delegation: DelegationService) -> None:
+def _attach_space(container: AppContainer, delegation: DelegationService) -> None:
+    """Falta lugar: lo nuevo va a otra máquina o espera. Terminó: se borran sus copias (docs/espacio.md)."""
+    messages = container.message_service
+
+    def finished(record: dict) -> None:
+        session = messages.get_session(record["session_id"])
+        close_copies(str(getattr(session, "provider_session_id", None) or "").rsplit(":", 1)[-1])
+
+    def fleet() -> tuple[dict, dict, str | None]:
+        hosts, rules = load_fleet_config()
+        return hosts, rules, self_host(hosts)
+
+    delegation.on_finished = finished
+    try:
+        alone = len(fleet()[0]) < 2
+    except (OSError, ValueError, KeyError):
+        return
+    if team_declaration()["home"] and not alone:
+        delegation.placement = Placement(
+            fleet=fleet, team=remote_team, config=lambda: read_news_config(NEWS_CONFIG.expanduser()).get("ejecuciones") or {})
+
+
+def _start_permissions(container: AppContainer, service: VoiceModeService, delegation: DelegationService, sources: Callable[[], list]) -> None:
     """Lo que un agente le pide a Bruno: avisa en el momento y se contesta desde Pendientes, también lo de las otras máquinas."""
     messages, settings = container.message_service, container.settings
 
@@ -8559,7 +8589,7 @@ def _start_permissions(container: AppContainer, service: VoiceModeService, deleg
     ring = {"notify": permission_push(settings.chat_store_path, service.any_role_session), "forget": permission_push_off(settings.chat_store_path)} if home else {}
     desk = PermissionDesk(
         path=Path(settings.voice_mode_state_path).parent / "permisos.sqlite3", waiting=messages.waiting_cards, respond=messages.respond_interaction,
-        about=about, sources=team_sources, quiet=is_quiet, **ring)
+        about=about, sources=sources, quiet=is_quiet, **ring)
     delegation.on_unanswered = desk.skipped
     service.permissions = desk
 
