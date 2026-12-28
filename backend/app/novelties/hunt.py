@@ -678,7 +678,8 @@ class Hunt:
     def _judge(self, raw: dict, cells: dict, pages: dict[str, str], signals: dict[str, dict], own: str = "") -> tuple[dict, str, str]:
         """Qué se hace con una idea y por qué: entra, se anota como diferencia o se descarta."""
         need = ("titulo", "tipo", "donde", "para_quien", "problema", "por_que", "ya_tenemos", "objecion", "respuesta", "esfuerzo", "primer_paso", "terminado")
-        card = {k: clean(str(raw.get(k) or ""), 400) for k in (*need, "prestacion", "competencia")}
+        # Con qué se sabe que está terminada va entera: quien la arma, acá o en la nube, sólo tiene esto.
+        card = {k: clean(str(raw.get(k) or ""), 1500 if k in ("terminado", "primer_paso") else 400) for k in (*need, "prestacion", "competencia")}
         card["titulo"] = clean(card["titulo"], 110) or "Sin título"
         card["puntaje"] = raw["puntaje"] if type(raw.get("puntaje")) is int else 0
         card["fuentes"] = [u for u in (raw.get("fuentes") if isinstance(raw.get("fuentes"), list) else []) if isinstance(u, str) and pages.get(u) in ("leida", "bloquea")]

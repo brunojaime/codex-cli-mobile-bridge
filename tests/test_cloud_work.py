@@ -17,7 +17,7 @@ from backend.app.novelties.cloud import BACK, DEMO, FIXING, GIVEN_UP, HELD, MERG
 from backend.app.novelties.hunt import FOR_CLOUD, IDEA
 from tests.test_cloud import CLOSE, Station, git
 from tests.test_fixes import Shop
-from tests.test_hunt import Night, delivery, idea
+from tests.test_hunt import Night, delivery, idea, ux
 
 CARD = {"titulo": "Turnero de mostrador", "problema": "Se junta gente", "terminado": "Se saca número desde el teléfono"}
 
@@ -264,9 +264,11 @@ def test_a_package_that_does_not_exist_is_fixed_here(tmp_path):
 def test_the_own_search_offers_its_ideas_without_client_data(tmp_path):
     d, taken = Night(tmp_path), {}
     d.hunt.cloud = lambda id, kind, card: taken.update({id: (kind, card)}) or True
-    d.hunt.deliver(delivery(d.search(), idea()))
+    whole = "La familia avisa con dos toques. " * 30 + "Y termina acá."
+    d.hunt.deliver(delivery(d.search(), idea(terminado=whole, ux=ux(recorrido=whole[-700:].strip()))))
     (id, (kind, card)), = taken.items()
     assert kind == DEMO and set(card) == {*FOR_CLOUD, "fuentes"} and d.governor.state(id) and not {"senales", "proyectos", "comparacion"} & set(card)
+    assert card["terminado"] == whole and card["ux"]["recorrido"].endswith("Y termina acá.")  # Sin cortar: del otro lado no hay más que esto.
 
 
 @pytest.mark.parametrize("change,goes", [({}, True), ({"arreglo": "Cambiar la guarda del alta de turnos"}, False), ({"ambiente": "qa", "gravedad": "grave"}, False), ({"proyecto": None, "app": "Peloteo"}, False)])
