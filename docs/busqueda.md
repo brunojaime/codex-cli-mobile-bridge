@@ -5,6 +5,8 @@ motor: buscar y armar son trabajos de la cola del [regulador](presupuesto.md); l
 [memoria](asistente.md) de siempre; la lectura diaria de fuentes es del [radar](radar.md), que con esto encendido ya no hace su pasada
 abierta semanal: explora uno solo.
 
+Las demos pueden [programarse en la nube](nube.md); la Mac las comprueba, las publica en dev y hace las dos revisiones de UX.
+
 **No hay temas fijos** (Bruno, 23/12/2026). Lo que él nombra son ejemplos. Se mide cuánto se amplía y cuánto se repite, nunca si cubrió una lista.
 
 ```

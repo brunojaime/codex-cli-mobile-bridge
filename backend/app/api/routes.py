@@ -8377,6 +8377,7 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
     except Exception:  # Sin la nube el resto tiene que andar igual, y lo suyo espera en la cola.
         logging.getLogger(__name__).exception("cloud reviews did not start")
         desk.budget.runners.pop(CLOUD, None)
+        desk.budget.away = None
         desk.budget.holds = lambda source: source in (CLOUD, JOIN) or held(source)
     desk.agenda = _start_agenda(container, desk)
     service.attach_news(desk)
@@ -8483,7 +8484,11 @@ def _start_cloud(container: AppContainer, desk: NoveltyDesk, delegation: Delegat
     settings, budget = container.settings, desk.budget
     cloud = Cloud(path=Path(settings.voice_mode_state_path).parent / "nube.sqlite3", config=desk._config, now=desk._now, governor=budget, delegation=delegation, notify=desk.inbox.receive,
                   sessions=CloudSessions(command=settings.claude_command, mode=settings.claude_permission_mode), mirror=Mirror(Path.home() / ".cache/nienfos-nube/sdk.git"))
-    budget.runners[CLOUD], budget.ordered = cloud, cloud.ordered
+    cloud.url = f"http://127.0.0.1:{settings.api_port}"
+    budget.runners[CLOUD], budget.ordered, budget.away = cloud, cloud.ordered, cloud
+    desk.hunt.cloud = desk.fixes.cloud = cloud.take  # Lo que arma la búsqueda y las fallas del SDK se programan allá, si está habilitado.
+    waits = budget.waits
+    budget.waits = lambda item: waits(item) or cloud.one_copy(item)
     budget.apps |= {CLOUD: lambda _i: "plataforma", JOIN: lambda _i: "plataforma"}
     budget.guides[JOIN] = JOIN_GUIDE.format(url=f"http://127.0.0.1:{settings.api_port}")
     budget.silent, budget.guarded = {*budget.silent, JOIN}, {*budget.guarded, JOIN}

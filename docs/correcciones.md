@@ -12,6 +12,8 @@ ejecución o rol ─→ POST /voice/fallas ─→ reglas del servidor ─┬→ 
 No es otra cola: cada corrección es un trabajo del [regulador](presupuesto.md), antes que las mejoras y con las mismas barreras (cupo, pausa,
 espacio en disco, consumo extra, reinicio pendiente). «Pausá lo automático» también las frena.
 
+Las de un paquete del SDK pueden [programarse en la nube](nube.md): conviene nombrarlo (`packages/<carpeta>`). Las comprueba y las une la Mac.
+
 ## Qué hace quien la encuentra
 
 - Si es de lo que está haciendo, la corrige ahí mismo. Si es de otra app o es grande, la entrega con app, qué pasa, pasos, evidencia, arreglo propuesto, ambiente y gravedad.
