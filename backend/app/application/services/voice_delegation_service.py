@@ -38,6 +38,7 @@ from uuid import uuid4
 
 from backend.app.novelties.dates import ART
 from backend.app.novelties.model import FACTS
+from backend.app.application.services.execution_space import Placement, Rejected, Unsure
 from backend.app.application.services.voice_briefing import Briefing, is_briefing
 from backend.app.domain.entities.codex_options import CodexRunOptions
 from backend.app.domain.topic_owner import MANAGER, Owners
@@ -136,6 +137,9 @@ EXECUTION_RULES = (
     "quedó hecho y qué falta>» y «" + DONE_MARKER + " TERMINADA». Si te frenás "
     "sin terminar (un error, algo que falta), no pongas esa última línea: "
     "explicá qué falta.\n"
+    "- Si terminaste y trabajaste en copias propias (~/Projects/work-…), no las dejes ocupando disco: subí su rama a GitHub, "
+    "sin cambios sueltos, y parado en tu carpeta personal corré «~/.local/bin/nienfos-respaldo terminar work-…» por cada una, si existe. "
+    "La borra sólo si está todo guardado y nadie más la usa. Si quedás esperando una decisión, dejala.\n"
     "- Si lo único que falta es que otro responda, terminá con «" + WAIT_MARKER + " "
     "<hecho> <de qué> | <paso que sigue>» y esta ejecución se retoma sola cuando se "
     "compruebe. Hechos: " + ", ".join(FACTS) + ". Por ejemplo «" + WAIT_MARKER + " "
@@ -157,6 +161,7 @@ UNANSWERED = (
     "permitido (por ejemplo, borrar con rutas literales en vez de una variable con comodín) o seguí con otra parte del trabajo. Si era "
     "producción, terceros, plata, permisos de personas o borrar datos, dejalo listo y pedilo al final con «" + DECISION_MARKER + "»."
 )
+HELD_EVERY = timedelta(seconds=30)               # Cada cuánto se mira de nuevo una en cola por falta de lugar.
 NEVER_STARTED = timedelta(minutes=2)             # Anotada y sin un solo mensaje en su chat: un corte no la dejó salir.
 ANSWER_WITHIN = timedelta(minutes=10)            # El rato que tiene Bruno para contestar desde el teléfono, con el aviso ya mandado.
 QUIET_FROM, QUIET_TO = 22, 8                     # Lo automático no avisa de noche; queda en pendientes.
@@ -715,6 +720,10 @@ class DelegationService:
         # corregir (vacío: nada) y qué ve cada rol. Se llaman con el candado tomado: no pueden pedir el de la otra parte.
         self.work_rules: Callable[[str], str] = lambda _id: ""
         self.unfixed: Callable[[dict, str], str] = lambda _d, _content: ""
+        # Dónde arranca una ejecución si acá falta disco, y qué se hace con sus copias cuando termina (execution_space.py, docs/espacio.md).
+        self.placement: Placement | None = None
+        self.on_finished: Callable[[dict], object] | None = None
+        self._tried: dict[str, datetime] = {}
 
     # -- estado durable ----------------------------------------------------------
     def _load(self) -> dict:
@@ -848,8 +857,9 @@ class DelegationService:
             "cancelled": bool(d.get("cancelled")) and d["status"] == FAILED,
             "session_id": d["session_id"],
             "status": d["status"],
-            "status_text": "Espera tu respuesta" if d.get("asked") and d["status"] == WORKING else STATUS_SPOKEN.get(d["status"], d["status"]),
+            "status_text": f"en cola: {d['held']['why']}" if d.get("held") else "Espera tu respuesta" if d.get("asked") and d["status"] == WORKING else STATUS_SPOKEN.get(d["status"], d["status"]),
             "needs_answer": bool(d.get("asked")) and d["status"] == WORKING,
+            "queued": bool(d.get("held")),
             "done": d["status"] == FINISHED,
             "summary": d.get("summary"),
             "question": d.get("question"),
@@ -948,7 +958,7 @@ class DelegationService:
             data = self._synced()
             record = next((d for d in data["delegations"] if key and d.get("key") == key), None)
             session = self._messages.get_session(record["session_id"]) if record else None
-            if record and (session is None or record.get("last_job_id") or self._job_ids(record)):
+            if record and (record.get("held") or record.get("origin_host") or session is None or record.get("last_job_id") or self._job_ids(record)):
                 return self._launched(record, asker)  # La misma orden otra vez: ya salió.
             execution_id = record["id"] if record else uuid4().hex[:12]
             rules = EXECUTION_RULES.format(extra=(PLATFORM_EXTRA if kind == "platform" else "") + ROLE_EXTRA.get(role, "") + self.work_rules(execution_id))
@@ -997,6 +1007,13 @@ class DelegationService:
                     "updated_at": now,
                 }
                 data["delegations"].append(record)
+            # Lo automático lo espacia el regulador, que ya mira el disco: acá sólo se reparte lo que pidió Bruno.
+            why = self.placement.short("\n".join([brief, *lines])) if self.placement is not None and not automatic else ""
+            if why:
+                record["held"] = {"why": why, "since": now, "brief": brief, "asked": "\n".join([brief, *lines]), "execution": execution, "host": None, "session": None, "tries": 0}
+                self._save(data)
+                self._refine_title_later(session.id, title, brief)
+                return self._launched(record, asker)
             # Primero se anota y después sale: un agente que nadie sigue es peor que una orden que hay que repetir.
             self._save(data)
             try:
@@ -1021,6 +1038,10 @@ class DelegationService:
     @staticmethod
     def _launched(record: dict, asker: str) -> LaunchResult:
         name, role = record["project_name"], record.get("role") or DEFAULT_ROLE
+        if held := record.get("held"):
+            return LaunchResult(
+                "launched", f"Anoté la ejecución de {name}. Todavía no arrancó: {held['why']}. Sale sola en otra computadora o cuando haya lugar; "
+                "si tiene que ser en ésta, decímelo.", record["session_id"], record["id"], role)
         return LaunchResult(
             "launched",
             f"Lancé la ejecución en {name}. Te aviso cuando termine." if role == asker else
@@ -1029,6 +1050,110 @@ class DelegationService:
             record["id"],
             role,
         )
+
+    # -- en cola por falta de lugar (docs/espacio.md) ---------------------------------
+    def place_held(self) -> None:
+        """Cada orden en cola sale acá si volvió a haber lugar, en otra máquina si alguna puede, o sigue esperando con su motivo."""
+        with self._lock:
+            waiting = [json.loads(json.dumps(d)) for d in self._load()["delegations"] if d.get("held")]
+        for record in waiting:
+            if (at := self._tried.get(record["id"])) and self._now() - at < HELD_EVERY:
+                continue
+            self._tried[record["id"]] = self._now()
+            try:
+                self._place(record)
+            except Exception:  # noqa: BLE001 - una que falla no frena a las otras; sigue anotada.
+                logging.getLogger(__name__).exception("no pude ubicar la ejecución %s", record["id"])
+        self._tried = {k: v for k, v in self._tried.items() if any(r["id"] == k for r in waiting)}
+
+    def _place(self, record: dict) -> None:
+        held, there = record["held"], self.placement
+        if not held["host"]:
+            why = there.short(held["asked"]) if there is not None else ""
+            if not why:
+                self._start_here(record["id"])
+                return
+            host, others = there.choose(record["workspace_path"], self._sent_running())
+            if host is None:
+                self._hold(record["id"], why=f"{why}; {others}")
+                return
+            if not self._hold(record["id"], host=host, why=f"está saliendo para la {there.label(host)}"):
+                return
+            held["host"] = host
+        if there is None:
+            raise RuntimeError("ya no hay a quién preguntarle por la otra máquina")
+        name = there.label(held["host"])
+        # La sesión de acá quedó vacía: sirve por el título, que ya es el corto.
+        session = self._messages.get_session(record["session_id"])
+        try:
+            chat, submission = there.send(
+                held["host"], key=f"{record['id']}-{held['tries']}", title=getattr(session, "title", None) or clean_request_title(record["request"]),
+                workspace=record["workspace_path"], text=held["execution"], session=held["session"], opened=lambda s: self._hold(record["id"], session=s))
+        except Rejected as exc:
+            logging.getLogger(__name__).warning("la %s no tomó la ejecución %s: %s", name, record["id"], exc)
+            self._hold(record["id"], host=None, session=None, tries=held["tries"] + 1, why=f"la {name} no la tomó; pruebo de nuevo")
+            return
+        except Unsure:
+            # Pudo haber entrado: elegir otra máquina ahora podría correrla dos veces.
+            self._hold(record["id"], why=f"la mandé a la {name} y todavía no confirmó")
+            return
+        with self._lock:
+            data = self._load()
+            current = self._record(data, record["id"])
+            current.pop("held")
+            current.update(origin_host=held["host"], origin_label=name, session_id=chat, remote_submission=submission, sent=True, updated_at=_iso(self._now()))
+            self._save(data)
+        if hasattr(self._messages, "set_session_archived"):
+            try:
+                self._messages.set_session_archived(session_id=record["session_id"], archived=True)
+            except Exception:  # noqa: BLE001 - queda un chat vacío en la lista, nada más.
+                logging.getLogger(__name__).exception("no pude guardar el chat vacío de %s", record["id"])
+
+    def _hold(self, delegation_id: str, **changes) -> bool:
+        """Anota cómo sigue una en cola. ``False`` si ya no estaba (la canceló)."""
+        with self._lock:
+            data = self._load()
+            record = self._record(data, delegation_id)
+            if record is None or not record.get("held"):
+                return False
+            if any(record["held"].get(k) != v for k, v in changes.items()):
+                record["held"].update(changes)
+                self._save(data)
+            return True
+
+    def _start_here(self, delegation_id: str) -> None:
+        with self._lock:
+            data = self._load()
+            record = self._record(data, delegation_id)
+            if record is None or not record.get("held"):
+                return
+            held = record.pop("held")
+            record["updated_at"] = _iso(self._now())
+            self._save(data)  # Como al lanzar: primero se anota. Si se corta acá, `_refresh` avisa que no llegó a arrancar.
+            try:
+                job = self._messages.submit_message(held["brief"], session_id=record["session_id"], execution_message=held["execution"], **self._guard(record.get("guarded")))
+                record["last_job_id"] = getattr(job, "id", None)
+            except Exception:
+                if self._job_ids(record):
+                    raise
+                record["held"] = held | {"why": "no pude arrancarla; pruebo de nuevo"}
+                self._save(data)
+                raise
+            self._save(data)
+
+    def sent_sessions(self) -> dict[str, set[str]]:
+        """Los chats abiertos desde acá en otra máquina, por máquina, mientras trabajan."""
+        out: dict[str, set[str]] = {}
+        with self._lock:
+            for d in self._load()["delegations"]:
+                if d.get("sent") and d.get("origin_host") and (d["status"] == WORKING or d.get("remote_submission")):
+                    out.setdefault(d["origin_host"], set()).add(d["session_id"])
+        return out
+
+    def _sent_running(self) -> dict[str, int]:
+        with self._lock:
+            hosts = [d["origin_host"] if d.get("sent") else (d.get("held") or {}).get("host") for d in self._load()["delegations"] if d["status"] == WORKING]
+        return {h: hosts.count(h) for h in hosts if h}
 
     @staticmethod
     def _guard(on: object) -> dict:
@@ -1084,6 +1209,16 @@ class DelegationService:
             )
             if key and key in (record.get("orders") or []):
                 return sent  # El mismo mensaje otra vez: ya le llegó.
+            if held := record.get("held"):  # Todavía no salió: va con el pedido.
+                if held["host"]:
+                    raise ValueError("Esa ejecución está saliendo para otra computadora: mandale esto en un minuto.")
+                held["execution"] += f"\n\nBruno agregó antes de que arrancara: {message}"
+                held["asked"] += f"\n{message}"
+                record["orders"] = [*(record.get("orders") or []), *([key] if key else [])][-20:]
+                self._tried.pop(record["id"], None)
+                self._save(data)
+                sent.speech = f"Lo sumé al pedido de {record['project_name']}, que sigue en cola."
+                return sent
             role = record.get("role") or DEFAULT_ROLE
             execution = FOLLOW_UP_BRIEF.format(
                 role_from=ROLE_FROM.get(role, ROLE_FROM[DEFAULT_ROLE]),
@@ -1757,8 +1892,8 @@ class DelegationService:
         finished: list[tuple[dict, object, str]] = []
         now = self._now()
         for record in data["delegations"]:
-            if record.get("origin_host"):
-                continue  # Corre en otro equipo: lo trae `import_remote`.
+            if record.get("origin_host") or record.get("held"):
+                continue  # Corre en otro equipo (lo trae `import_remote`), o todavía no arrancó.
             if record["status"] in SETTLED_STATES:
                 if record.get("paused"):
                     # Lo frenó el regulador. Si después Bruno escribió en ese chat, lo siguió él: vuelve a contar.
@@ -1899,6 +2034,8 @@ class DelegationService:
             "origin_label": record.get("origin_label"),
         }
         data["notices"].append(notice)
+        if kind == "finished" and self.on_finished is not None and not record.get("origin_host") and self._summary_requests is None:  # No en la pasada de prueba.
+            threading.Thread(target=self.on_finished, args=(dict(record),), name=f"execution-space-{record['id']}", daemon=True).start()
         return notice
 
     def _bruno_wrote(self, record: dict) -> bool:

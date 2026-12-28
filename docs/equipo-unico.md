@@ -45,6 +45,7 @@ marca como visto lo que Bruno ya vio acá.
   (409 si no la hay). La casa lo reenvía al chat original por
   `POST /message-outbox/{submission_id}`, que es idempotente, y sigue la entrega
   hasta el resultado. No hace falta actualizar la otra máquina.
+- **Mandadas desde la casa** a otra máquina por falta de disco: [espacio.md](espacio.md). Esa máquina no hace falta que esté en `team_sources`.
 - **Preguntas sueltas de una charla** (sin ejecución, de hasta 7 días): aparecen
   como «Te preguntó». Se responden en la casa; si hay orden, se lanza acá.
 - **Resumen de la charla:** cada rol recibe una vez por sesión lo hablado allá.

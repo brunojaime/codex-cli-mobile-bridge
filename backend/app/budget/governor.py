@@ -144,7 +144,7 @@ class Governor:
     # -- configuración -----------------------------------------------------------
     def _rule(self) -> dict:
         section = self._config().get("presupuesto")
-        return {"activo": False, "chats": 10, "simultaneas": 2, "disco_minimo_gb": 6, "equipos": [], "proyecto": "plataforma", "sesiones": [], "tipos": ["robustez", "capacidad"],
+        return {"activo": False, "chats": 10, "simultaneas": 2, "disco_minimo_gb": 15, "equipos": [], "proyecto": "plataforma", "sesiones": [], "tipos": ["robustez", "capacidad"],
                 **(section if isinstance(section, dict) else {})}
 
     @property

@@ -43,6 +43,7 @@ las reglas en el servidor; el 409 de abajo no cambia. Ver [correcciones.md](corr
   el prefijo se sigue reconociendo por compatibilidad. Cierra con `PARA BRUNO: …` y la bandera
   `EJECUCIÓN: TERMINADA` cuando terminó todo; `DECISIÓN: …` si necesita a
   Bruno. Sin bandera ni decisión queda «detenido».
+- Con poco disco en la Mac, puede ir a otra máquina o quedar en cola con el motivo: ver [espacio.md](espacio.md).
 - Para seguir la misma ejecución (responder su decisión, «pasalo a QA»,
   corregir): `POST /voice/executions/{id}/message`, con la misma barrera.
 - `POST /voice/delegations` y `/voice/delegations/{id}/message` quedan como

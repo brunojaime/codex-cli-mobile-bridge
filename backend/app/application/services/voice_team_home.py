@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from backend.app.application.services import fleet_service as fs
+from backend.app.application.services.voice_delegation_service import ANSWER_WITHIN, UNANSWERED
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,7 @@ CHAT_LINES = 40
 STALE_AFTER_SECONDS = 120.0
 SEND_WAIT_SECONDS = 12.0
 MESSAGE_LIMIT = 10000
+ANSWER_WITHIN_SECONDS = ANSWER_WITHIN.total_seconds()
 
 
 def team_declaration() -> dict[str, Any]:
@@ -66,6 +68,16 @@ def team_sources() -> list["RemoteTeam"]:
     return sources
 
 
+def remote_team(name: str) -> "RemoteTeam | None":
+    """Cualquier otra máquina de la flota, sea o no de las que traen pendientes."""
+    try:
+        hosts, _ = fs.load_config()
+        url = fs.remote_url(hosts.get(name) or {})
+        return RemoteTeam(name, fs.label(hosts, name), url) if url and name != fs.self_host(hosts) else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 class RemoteTeam:
     """La API de Equipo de otro Bridge."""
 
@@ -74,6 +86,13 @@ class RemoteTeam:
         self.label = label
         self._url = url.rstrip("/")
         self._timeout = timeout
+
+    def has_folder(self, path: str) -> bool:
+        found = fs.http_json("GET", f"{self._url}/fleet/path?path={urllib.parse.quote(path)}", timeout=self._timeout)
+        return bool((found or {}).get("exists"))
+
+    def open_chat(self, title: str, workspace_path: str) -> str:
+        return self._call("POST", "/sessions", payload={"title": title, "workspace_path": workspace_path})["id"]
 
     def _call(self, method: str, path: str, form: dict[str, str] | None = None, *, payload: dict | None = None) -> Any:
         data = urllib.parse.urlencode(form).encode() if form is not None else None
@@ -142,6 +161,19 @@ class RemoteTeam:
         return self._call("GET", f"/response/{urllib.parse.quote(job_id)}")
 
 
+class SentThere:
+    """Lo que piden las ejecuciones mandadas desde acá, en una máquina de la que no se trae nada más."""
+
+    def __init__(self, team: RemoteTeam, sessions: set[str]) -> None:
+        self.host, self.label, self._team, self._sessions = team.host, team.label, team, sessions
+
+    def waiting(self) -> list[dict]:
+        return [run for run in self._team.waiting() if run.get("session_id") in self._sessions]
+
+    def answer(self, job_id: str, request_id: str, decision: dict) -> bool:
+        return self._team.answer(job_id, request_id, decision)
+
+
 class TeamSourceSync:
     """Trae a la casa los pendientes y las charlas de los otros equipos."""
 
@@ -154,7 +186,10 @@ class TeamSourceSync:
         adoptions: Callable[[], list[dict]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        other: Callable[[str], RemoteTeam | None] = remote_team,
     ) -> None:
+        self._other = other
+        self._asked: dict[tuple[str, str, str], float] = {}
         self._delegation = delegation
         self._voice = voice
         self._sources = sources
@@ -168,15 +203,44 @@ class TeamSourceSync:
 
     def run(self) -> None:
         """Una pasada. Un equipo sin conexión no toca lo que ya se trajo."""
-        for team in self._sources():
+        sources = self._sources()
+        for team in [*sources, *self._elsewhere(sources)]:
             try:
-                self._sync(team)
+                if team in sources:
+                    self._sync(team)
+                else:
+                    self._follow_deliveries(team)
                 self._offline.discard(team.host)
                 self._read_at[team.host] = datetime.now(timezone.utc)
             except fs.FleetHttpError as exc:
                 if team.host not in self._offline:
                     self._offline.add(team.host)
                     logger.warning("equipo: %s no responde (%s)", team.label, exc)
+
+    def _elsewhere(self, sources: list[RemoteTeam]) -> list[RemoteTeam]:
+        """Máquinas que no son origen de pendientes pero corren algo mandado desde acá."""
+        names = set(self._delegation.sent_sessions()) - {t.host for t in sources}
+        return [team for name in sorted(names) if (team := self._other(name)) is not None]
+
+    def asking(self) -> list:
+        """De dónde junta permisos la mesa: los orígenes y, de las demás, sólo lo mandado desde acá."""
+        sources = self._sources()
+        sent = self._delegation.sent_sessions()
+        return [*sources, *(SentThere(t, sent[t.host]) for t in self._elsewhere(sources))]
+
+    def _answer_unattended(self, team: RemoteTeam) -> None:
+        """Un permiso que nadie contesta tampoco cuelga lo que se mandó a otra máquina: se rechaza, nunca se concede."""
+        sessions = self._delegation.sent_sessions().get(team.host)
+        found = {}
+        for run in team.waiting() if sessions else []:
+            for ask in run["pending"] if run.get("session_id") in sessions else []:
+                if ask.get("kind", "permission") == "permission":
+                    found[(team.host, run["job_id"], ask["request_id"])] = None
+        for key in found:
+            since = self._asked.setdefault(key, self._clock())
+            if self._clock() - since >= ANSWER_WITHIN_SECONDS:
+                team.answer(key[1], key[2], {"action": "deny", "message": UNANSWERED})
+        self._asked = {k: v for k, v in self._asked.items() if k[0] != team.host or k in found}
 
     def health(self) -> list[dict]:
         """De cada equipo, si contesta y de cuándo es lo último que se trajo."""
@@ -210,6 +274,10 @@ class TeamSourceSync:
             self._chats_at[team.host] = self._clock()
 
     def _follow_deliveries(self, team: RemoteTeam) -> None:
+        try:
+            self._answer_unattended(team)
+        except ValueError as exc:  # No la aceptó o no se sabe si llegó: se repite en la próxima.
+            logger.warning("equipo: permiso sin contestar en %s: %s", team.label, exc)
         for record in self._delegation.remote_deliveries(team.host):
             try:
                 receipt = team.delivery(record["remote_submission"])
@@ -236,7 +304,7 @@ class TeamSourceSync:
 
     def send(self, record: dict, text: str, key: str) -> None:
         """La respuesta de Bruno, al chat original en el otro equipo."""
-        team = next((t for t in self._sources() if t.host == record["origin_host"]), None)
+        team = next((t for t in self._sources() if t.host == record["origin_host"]), None) or self._other(record["origin_host"])
         label = record.get("origin_label") or record["origin_host"]
         if team is None:
             raise ValueError(f"La {label} ya no está configurada: no mandé nada.")

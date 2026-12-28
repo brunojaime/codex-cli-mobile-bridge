@@ -473,7 +473,10 @@ def test_nothing_automatic_starts_with_the_disk_almost_full(tmp_path):
     d.free_gb = 2.7
     d.tick()
     assert d.item(item["id"])["state"] == READY and "2,7 GB libres" in d.governor.blocked()
-    d.free_gb = 12
+    d.free_gb = 14
+    d.tick()
+    assert d.item(item["id"])["state"] == READY
+    d.free_gb = 16
     d.tick()
     assert d.item(item["id"])["state"] == RUNNING
 
