@@ -52,7 +52,7 @@ pregunta cómo va, lo frena y lo retoma por ssh (`~/.local/share/nienfos-fabrica
 chats, los que la prueban y los que la comparan. Va de a uno y sólo si entra en el cupo automático; si no, espera en la cola. Si la Lenovo
 no contesta, vale lo último que se supo: una red caída no es un trabajo terminado.
 
-La **revisión de paquetes del SDK**, las **demos de la búsqueda** y las **correcciones de paquetes** pueden programarse en la nube de Claude Code, con su propio tope e interruptor: [nube.md](nube.md).
+La **revisión de paquetes del SDK**, las **demos de la búsqueda**, las **correcciones de paquetes** y las **pruebas del SDK** pueden programarse en la nube de Claude Code, con su propio tope e interruptor: [nube.md](nube.md).
 
 ## Permisos que nadie contesta
 

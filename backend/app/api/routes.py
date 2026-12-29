@@ -8499,7 +8499,7 @@ def _start_cloud(container: AppContainer, desk: NoveltyDesk, delegation: Delegat
     settings, budget = container.settings, desk.budget
     cloud = Cloud(path=Path(settings.voice_mode_state_path).parent / "nube.sqlite3", config=desk._config, now=desk._now, governor=budget, delegation=delegation, notify=desk.inbox.receive,
                   sessions=CloudSessions(command=settings.claude_command, mode=settings.claude_permission_mode), mirror=Mirror(Path.home() / ".cache/nienfos-nube/sdk.git"))
-    cloud.url = f"http://127.0.0.1:{settings.api_port}"
+    cloud.url, cloud.names = f"http://127.0.0.1:{settings.api_port}", desk.owners.names
     budget.runners[CLOUD], budget.ordered, budget.away = cloud, cloud.ordered, cloud
     desk.hunt.cloud = desk.fixes.cloud = cloud.take  # Lo que arma la búsqueda y las fallas del SDK se programan allá, si está habilitado.
     waits = budget.waits
@@ -9718,7 +9718,7 @@ async def get_cloud_review(review_id: str, container: AppContainer = Depends(get
 
 @router.post("/voice/nube", status_code=201)
 async def ask_cloud(request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
-    """A review of SDK packages: asked by Bruno to a role, or by an execution he ordered."""
+    """A review of SDK packages, or new tests for them: asked by Bruno to a role, or by an execution he ordered."""
     _only_this_machine(request)
     cloud, folder, scope = _cloud(container), str(agents_folder(container.settings)), CALLER.get()
 

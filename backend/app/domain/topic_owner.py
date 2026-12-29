@@ -99,6 +99,12 @@ class Owners:
                 found.append((i, i + len(key)))
         return sorted(found)
 
+    def names(self, text: str) -> str:
+        """El primer cliente o enlatado que nombra un texto; vacío si no nombra a ninguno. Mira el texto entero: decide si puede salir de esta máquina."""
+        tokens = _tokens(text or "")
+        hits = self._hits(tokens, self._listed()[0], prose=True)
+        return " ".join(t[1] for t in tokens[slice(*hits[0])]) if hits else ""
+
     # -- decidir --------------------------------------------------------------------
     def of_name(self, name: str | None) -> str | None:
         """El dueño de una app o un cliente nombrado aparte («peluquerias-dev», «sureste.nienfos.com»)."""

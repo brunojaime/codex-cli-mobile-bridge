@@ -1,7 +1,7 @@
 """La nube de Claude Code: otra computadora de la cola del regulador, sólo para nienfos-platform (docs/nube.md).
 
     revisión de un paquete:  cola → sesión en la nube → rama con informe → chat en esta Mac que repite las pruebas → unida a main, o descartada con motivo
-    demo o corrección:       el mismo trabajo de la cola, en dos partes: la programa la nube y la termina un chat de esta Mac (comprueba, une y publica en dev)
+    demo, corrección, pruebas:  el mismo trabajo de la cola, en dos partes: lo programa la nube y lo termina un chat de esta Mac (comprueba, une y publica en dev)
 
 La nube no une ni publica nada. Que haya terminado no alcanza: vale lo que un chat de acá comprueba y el servidor confirma contra GitHub.
 Si no contesta, vale lo último que se supo y, vencido el plazo, el trabajo vuelve a la cola y, si insiste, avisa.
@@ -25,21 +25,22 @@ from pathlib import Path
 from typing import Callable
 
 from backend.app.application.services.voice_delegation_service import FAILED, FINISHED, STOPPED, WORKING
-from backend.app.budget.governor import DONE, OUT, PAUSED, READY, RUNNING, STUCK
+from backend.app.budget.governor import DONE, OUT, PAUSED, READY, RUNNING, SIZES, STUCK
 from backend.app.infrastructure.execution.cloud_sessions import CloudDown
 from backend.app.novelties.dates import ART
 from backend.app.novelties.model import NORMAL, clean, iso, uid
 
 log = logging.getLogger("nube")
-REVIEW, DEMO, FIXING = "revision", "demo", "correccion"   # Lo que puede hacer la nube. Las dos últimas son trabajos que ya estaban en la cola.
-SWITCH = {DEMO: "demos", FIXING: "correcciones"}
+REVIEW, DEMO, FIXING, TESTS = "revision", "demo", "correccion", "pruebas"   # Lo que puede hacer la nube. Salvo la revisión, son trabajos de la cola que siguen en la Mac.
+SWITCH = {DEMO: "demos", FIXING: "correcciones", TESTS: "pruebas"}
+VERB = {REVIEW: "Revisar", DEMO: "Armar:", FIXING: "Corregir:", TESTS: "Escribir pruebas:"}
 CLOUD, JOIN = "nube", "nube-union"             # La revisión allá y la comprobación acá: dos trabajos de la misma cola.
 REPO = "https://github.com/brunojaime/nienfos-platform.git"
 REPORTS = "docs/reports/nube-sdk"
 TRIES = 3                                      # Sesiones por revisión: cada una gasta.
 TOP = 4                                        # Bruno, 25/12/2026: 3 o 4 a la vez como máximo. La configuración puede bajarlo, no subirlo.
 DEFAULTS = {"activo": False, "tarea": "", "simultaneas": 3, "por_dia": 6, "plazo_min": 90, "automatica": True, "cambio_minimo": 400,
-            "tarea_trabajos": "", "demos": False, "correcciones": False, "trabajos_por_dia": 6, "plazo_demo_min": 180}
+            "tarea_trabajos": "", "demos": False, "correcciones": False, "pruebas": False, "trabajos_por_dia": 6, "plazo_demo_min": 180}
 LIMITS = {"trabajos_por_dia": (0, 50), "plazo_demo_min": (10, 600), "simultaneas": (0, TOP), "por_dia": (0, 50), "plazo_min": (10, 600), "cambio_minimo": (1, 10**9)}
 STILL = timedelta(minutes=10)                  # Quieta puede estar esperando un proceso suyo: recién acá se da por terminada sin informe.
 MAX_USD = 100                                  # Más que esto en una revisión es un archivo roto, no un gasto.
@@ -74,9 +75,16 @@ BACK_GUIDE = (
     "-d '{{\"resultado\": \"unida|descartada\", \"commit\": \"<commit en main>\", \"motivo\": \"<qué se unió y qué corregiste, o por qué no>\", \"pruebas\": \"<qué corriste acá y qué dio>\"}}'. El Bridge busca ese commit en GitHub.\n"
     "- Si no sirve, descartalo con el motivo en los dos lados. Es preferible a unir algo dudoso."
 )
+TESTS_GUIDE = (
+    "\n- Son PRUEBAS: valen sólo si fallan cuando se rompe lo que cuidan. Comprobalo con `TIPO=pruebas PAQUETES=\"{packages}\" scripts/nube/comprobar.sh {id}`: aplica cada rotura de {report}/{id}.rotura/ y exige que las pruebas nuevas "
+    "corran igual y fallen. Leé cada rotura: tiene que ser el error que cometería una persona, no cualquier cosa que haga caer la prueba. Sin esa carpeta en main el Bridge no acepta el cierre como unida.\n"
+    "- Si descubrió una falla real del SDK, el arreglo viene en la misma rama: tratalo como una corrección. Lo que falle en una app no se toca: se entrega por /voice/fallas."
+)
 RULES = (
     "La nube de Claude Code, sólo con el código del SDK, revisa paquetes, programa las demos de la búsqueda y corrige fallas de paquetes; todo se comprueba y se publica en la Mac: qué corre allá y qué volvió, curl -s {url}/voice/nube. «Apagá la nube»: POST {url}/voice/nube/apagar con {{\"role\": \"{role}\"}}. "
-    "Sólo si Bruno lo pide en esta charla: POST {url}/voice/nube/prender, y mandar una revisión, POST {url}/voice/nube con {{\"role\": \"{role}\", \"paquetes\": [\"<carpeta de packages/>\"], \"foco\": \"...\"}}."
+    "Sólo si Bruno lo pide en esta charla: POST {url}/voice/nube/prender, y mandar una revisión, POST {url}/voice/nube con {{\"role\": \"{role}\", \"paquetes\": [\"<carpeta de packages/>\"], \"foco\": \"...\"}}. "
+    "También escribe pruebas del SDK: el mismo POST con {{\"role\": \"{role}\", \"tipo\": \"pruebas\", \"paquetes\": [...], \"titulo\": \"...\", \"protege\": \"qué tiene que cuidar\", \"romper\": \"qué se rompe a propósito para ver que falla\", "
+    "\"terminado\": \"cómo se sabe que está\"}}, sin nombrar clientes; si ya está en la cola automática, sumá \"cola\": \"<su id>\" y no se duplica."
 )
 
 
@@ -205,6 +213,7 @@ class Cloud:
         self._hunted: dict[str, datetime] = {}    # Cuándo se buscó por última vez una que quizá salió.
         self._watched: datetime | None = None
         self._broken = ""
+        self.names: Callable[[str], str] = lambda _text: ""  # El cliente o enlatado que nombra un texto (domain/topic_owner.py).
         self.url = "http://127.0.0.1:8000"
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -238,7 +247,7 @@ class Cloud:
         for key, (low, high) in LIMITS.items():  # Un dato mal escrito vale lo de siempre: no frena la cola.
             value = rule[key]
             rule[key] = min(high, max(low, value)) if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value else DEFAULTS[key]
-        return rule | {"activo": rule["activo"] is True, "automatica": rule["automatica"] is True, "demos": rule["demos"] is True, "correcciones": rule["correcciones"] is True} | {k: rule[k] if isinstance(rule[k], str) else "" for k in ("tarea", "tarea_trabajos")}
+        return rule | {"activo": rule["activo"] is True, "automatica": rule["automatica"] is True, "demos": rule["demos"] is True, "correcciones": rule["correcciones"] is True, "pruebas": rule["pruebas"] is True} | {k: rule[k] if isinstance(rule[k], str) else "" for k in ("tarea", "tarea_trabajos")}
 
     @property
     def configured(self) -> bool:
@@ -304,6 +313,10 @@ class Cloud:
         """Una revisión nueva. Sólo elige paquetes y foco: las reglas viven en la tarea y en el SDK, y no se cambian desde acá."""
         if not self.active:
             raise BadReview("La nube está apagada.")
+        if (kind := body.get("tipo") or REVIEW) == TESTS:
+            return self._request_tests(body, ordered=ordered, origin=origin)
+        if kind != REVIEW:
+            raise BadReview("«tipo»: revision o pruebas. Las demos y las correcciones entran solas, desde la búsqueda y las fallas.")
         packages, focus = body.get("paquetes"), clean(str(body.get("foco") or FOCUS), 500)
         if not isinstance(packages, list) or not 1 <= len(packages) <= 4 or not all(isinstance(p, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,60}", p) for p in packages):
             raise BadReview("«paquetes»: de una a cuatro carpetas de packages/ de nienfos-platform.")
@@ -323,6 +336,48 @@ class Cloud:
         # Fuera del candado: el regulador tiene el suyo y también pregunta acá.
         self._governor.add(id=id, title=f"Nube: revisar {', '.join(packages)}", why="Revisión de paquetes del SDK en la nube de Claude Code. " + ("La mandó Bruno." if ordered else "Cambiaron mucho desde la última."),
                            evidence=f"Foco: {focus}", size="chico", done="Volvió una rama con informe y pruebas; después se comprueba en la Mac", source=CLOUD, first=ordered)
+        return self.detail(id)
+
+    def _request_tests(self, body: dict, *, ordered: bool, origin: str) -> dict:
+        """Pruebas nuevas para el SDK. Van por el camino de las correcciones: un trabajo de la cola que la nube programa y la Mac comprueba y une.
+        ``cola``: uno que ya estaba esperando ahí; es ese mismo, no se suma otro."""
+        rule = self.rule()
+        if not (rule[SWITCH[TESTS]] and rule["tarea_trabajos"]):
+            raise BadReview("Las pruebas en la nube están apagadas: se escriben en esta máquina.")
+        waiting, work = {i["id"]: i for i in self._governor.items(READY)}, str(body.get("cola") or "")
+        if work and (work not in waiting or waiting[work]["delegation"] or waiting[work]["source"] not in ("equipo", "motor") or waiting[work]["project"] not in (self._governor.home, "plataforma", "nienfos-platform")):
+            raise BadReview("«cola» es un trabajo de nienfos-platform que todavía espera en la cola automática. Si ya arrancó o terminó, no se repite.")
+        packages, card = body.get("paquetes"), {"titulo": clean(str(body.get("titulo") or (waiting[work]["title"] if work else "")), 160)} | {k: clean(str(body.get(k) or ""), 1500) for k in ("protege", "romper", "terminado")}
+        if not isinstance(packages, list) or not 1 <= len(packages) <= 3 or not all(isinstance(p, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,60}", p) for p in packages):
+            raise BadReview("«paquetes»: de una a tres carpetas de packages/ de nienfos-platform.")
+        if short := [k for k, text in card.items() if len(text) < 15]:
+            raise BadReview(f"Falta decir: {', '.join(short)}. Van «titulo», «protege» (qué cuida), «romper» (qué se rompe a propósito para ver que falla) y «terminado».")
+        text = " ".join(str(body.get(k) or "") for k in card) + " " + card["titulo"]  # Lo que se mandó, antes de limpiarlo.
+        if SECRET.search(text) or PERSONAL.search(text):
+            raise BadReview("La ficha parece traer una clave o un dato privado: a la nube no va.")
+        if name := self.names(text):
+            raise BadReview(f"La ficha nombra a «{name}»: a la nube va sólo el SDK. Contalo sin nombrar clientes ni apps.")
+        if not work and (same := next((i["id"] for i in self._governor.items(READY, PAUSED, RUNNING) if i["title"].casefold() == card["titulo"].casefold()), None)):
+            raise BadReview(f"Ese trabajo ya está en la cola: mandalo con «cola»: «{same}».")
+        card["paquetes"] = packages = sorted(set(packages))
+        self._git.fetch()
+        if missing := [p for p in packages if p not in self._git.packages()]:
+            raise BadReview(f"No está en el SDK: {', '.join(missing)}. La nube sólo trabaja sobre paquetes de nienfos-platform.")
+        size = body.get("tamano") or "chico"
+        if size not in SIZES:
+            raise BadReview("«tamano»: chico, medio o grande.")
+        id = work or "pru-" + "".join(chr(97 + int(c, 16)) for c in hashlib.sha256(f"{card}{iso(self._now())}".encode()).hexdigest()[:8])
+        if not self.take(id, TESTS, card):
+            raise BadReview("Ese trabajo ya pasó por la nube, o la ficha es demasiado larga.")
+        self._set(id, ordered=int(ordered), origin=origin)
+        if not work:
+            self._governor.add(id=id, title=card["titulo"], why=f"Pruebas del SDK. Cuidan: {card['protege']}", evidence=f"Paquetes: {', '.join(packages)}. Se rompe a propósito: {card['romper']}", size=size,
+                               done=f"Unidas a main, y cada una falla con la rotura a propósito. {card['terminado']}", first=ordered)
+        elif self._governor.where(id) not in (None, id):  # Arrancó acá justo mientras se pedía.
+            self._set(id, state=GIVEN_UP, closed=iso(self._now()), note="Salió en esta máquina.")
+            raise BadReview("Ese trabajo acaba de arrancar en esta máquina: no se repite en la nube.")
+        elif ordered:
+            self._governor.change(id, "primero")
         return self.detail(id)
 
     @or_else(False)
@@ -353,7 +408,8 @@ class Cloud:
         if row["state"] != BACK:
             return f"\n\nLa nube intentó programarlo y no salió ({row['note']}). Hacelo entero acá."
         outside = json.loads(row["outside"])
-        return BACK_GUIDE.format(id=id, branch=row["branch"], sha=row["sha"][:12], report=f"{REPORTS}/{id}.md", url=self.url) + (f"\n- OJO, tocó archivos fuera de lo pedido: {', '.join(outside)[:300]}." if outside else "")
+        tests = TESTS_GUIDE.format(id=id, packages=" ".join(json.loads(row["packages"])), report=REPORTS) if row["kind"] == TESTS else ""
+        return BACK_GUIDE.format(id=id, branch=row["branch"], sha=row["sha"][:12], report=f"{REPORTS}/{id}.md", url=self.url) + tests + (f"\n- OJO, tocó archivos fuera de lo pedido: {', '.join(outside)[:300]}." if outside else "")
 
     def one_copy(self, item: dict) -> str:
         """La copia fija donde se comprueba es una sola: van de a uno. Lo pregunta el regulador antes de lanzar."""
@@ -380,8 +436,6 @@ class Cloud:
     @or_else(False)
     def ordered(self, item: dict) -> bool:
         """Lo que mandó Bruno cuenta como sus chats: no espera el cupo automático, sí todo lo demás."""
-        if item["source"] not in (CLOUD, JOIN):
-            return False
         with self._lock:
             row = self._db.execute("SELECT ordered FROM reviews WHERE id=?", (self._of(item["id"]),)).fetchone()
         return bool(row and row["ordered"])
@@ -537,7 +591,7 @@ class Cloud:
             return self._out(r, session)
         if r["tries"] >= TRIES:
             return self._give_up(r, f"Ya fueron {TRIES} sesiones.")
-        if r["kind"] == FIXING and not r["tries"]:
+        if r["kind"] in (FIXING, TESTS) and not r["tries"]:
             self._git.fetch()
             if missing := set(json.loads(r["packages"])) - set(self._git.packages()):
                 return self._give_up(r, f"No está en el SDK: {', '.join(sorted(missing))}.")
@@ -751,6 +805,8 @@ class Cloud:
                 raise BadReview("Ese commit no está en main de nienfos-platform.")
             if self._git.older(commit, r["main_at"]) or not self._git.has(commit, f"{REPORTS}/{id}.md"):
                 raise BadReview(f"Ese commit no trae esta revisión: tiene que ser posterior y tener el informe {REPORTS}/{id}.md.")
+            if r["kind"] == TESTS and not self._git.has(commit, f"{REPORTS}/{id}.rotura/"):
+                raise BadReview(f"Falta {REPORTS}/{id}.rotura/: sin una rotura a propósito que las haga fallar, las pruebas no cuentan.")
         self._set(id, state=result, closed=iso(self._now()), note=why, result=json.dumps({"commit": commit, "motivo": why, "pruebas": tests}, ensure_ascii=False))
         self._seen(r, commit)
         for n in range(1, r["joins"] + 1):  # Si la comprobación todavía no salió, ya no hace falta.
@@ -844,7 +900,7 @@ class Cloud:
         return ", ".join(json.loads(r["packages"])) if r["kind"] == REVIEW else r["focus"]
 
     def _line(self, r: dict) -> dict:
-        return {"id": r["id"], "tipo": r["kind"], "titulo": f"{'Revisar' if r['kind'] == REVIEW else 'Armar' if r['kind'] == DEMO else 'Corregir'}{'' if r['kind'] == REVIEW else ':'} {self._name(r)}", "estado": r["state"], "texto": NAMES[r["state"]], "nota": r["note"], "mandada_por_bruno": bool(r["ordered"]),
+        return {"id": r["id"], "tipo": r["kind"], "titulo": f"{VERB.get(r['kind'], 'Trabajo:')} {self._name(r)}", "estado": r["state"], "texto": NAMES[r["state"]], "nota": r["note"], "mandada_por_bruno": bool(r["ordered"]),
                 "desde": r["since"] or r["created"], "rama": r["branch"], "enlace": f"https://claude.ai/code/session_{r['session'].partition('_')[2]}" if r["session"] else None}
 
     def _does(self, kind: str) -> bool:
@@ -853,7 +909,7 @@ class Cloud:
     def view(self) -> dict:
         with self._lock:
             past = [dict(r) for r in self._db.execute(f"SELECT * FROM reviews WHERE state IN ({','.join('?' * len(CLOSED))}) ORDER BY closed DESC LIMIT 15", CLOSED)]
-        return {"activa": self.active, "configurada": self.configured, "a_la_vez": self.top, "por_dia": int(self.rule()["por_dia"]), "demos": self._does(DEMO), "correcciones": self._does(FIXING), "trabajos_por_dia": int(self.rule()["trabajos_por_dia"]), "aviso": self._quiet if self._rows(LEAVING, OUT_THERE, STOPPING) else "",
+        return {"activa": self.active, "configurada": self.configured, "a_la_vez": self.top, "por_dia": int(self.rule()["por_dia"]), "demos": self._does(DEMO), "correcciones": self._does(FIXING), "pruebas": self._does(TESTS), "trabajos_por_dia": int(self.rule()["trabajos_por_dia"]), "aviso": self._quiet if self._rows(LEAVING, OUT_THERE, STOPPING) else "",
                 "corriendo": [self._line(r) for r in self._rows(LEAVING, OUT_THERE, STOPPING, HELD)], "en_cola": [self._line(r) for r in self._rows(ASKED, LOST)], "por_comprobar": [self._line(r) for r in self._rows(BACK)], "cerradas": [self._line(r) for r in past]}
 
     def detail(self, id: str) -> dict:
