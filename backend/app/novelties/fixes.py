@@ -130,6 +130,7 @@ class Fixes:
         self._config, self._now, self._governor, self._delegation, self._notify = config, now, governor, delegation, notify
         self._get, self._home, self._url = get, home, url
         self.cloud: Callable[[str, str, dict], bool] = lambda _id, _kind, _card: False  # Si la programa la nube (cloud.py).
+        self.cases = None  # Los pedidos de los grupos de clientes (cases.py): esperan el OK de Bruno aunque sean una falla clara.
         self._db, self._lock = private_db(path, SCHEMA), threading.RLock()
         # Para lo que preguntan el regulador y el tablero con su propio candado tomado: no puede esperar el de acá, que a su vez los espera a ellos.
         self._side, self._side_lock = private_db(path, SCHEMA), threading.Lock()
@@ -182,6 +183,8 @@ class Fixes:
     def report(self, body: dict) -> dict:
         """Una falla que reprodujo un agente. Contesta qué va a pasar con ella."""
         fault = self._read(body)
+        if self.cases is not None and (case := self.cases.covers(fault["app"], fault["proyecto"], fault["falla"])):
+            return {"id": None, "estado": "caso_de_cliente", "detalle": f"Es lo que pidió un cliente en su grupo (caso {case['id']}): lo decide Bruno, no se corrige solo."}
         with self._lock:
             for row in self._rows("SELECT * FROM faults WHERE state=?", QUEUED):
                 self._follow(row)  # Para saber ya si quien la entrega es una corrección.

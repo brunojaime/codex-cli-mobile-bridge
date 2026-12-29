@@ -370,7 +370,12 @@ from backend.app.application.services.permission_desk import PermissionDesk
 from backend.app.application.services.voice_delegation_service import is_quiet
 from backend.app.novelties.agenda import PendingCalendar
 from backend.app.novelties.desk import CONFIG as NEWS_CONFIG, NoveltyDesk, permission_push, permission_push_off, push_event, team_push
+from backend.app.novelties.case_minds import Minds
+from backend.app.novelties.cases import GroupCases
+from backend.app.novelties.group_source import GroupSource
 from backend.app.novelties.inbox import BadNews
+from backend.app.novelties.model import clean
+from backend.app.testers.whatsapp import ReplyDesk
 from backend.app.novelties.reels import Reels
 from backend.app.novelties.radar import GUIDE as RADAR_GUIDE, BadCard, Radar
 from backend.app.api import claude_usage_routes
@@ -8385,6 +8390,7 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
     desk.radar = _start_radar(container, desk)
     desk.hunt = _start_hunt(container, desk)
     desk.fixes = _start_fixes(container, desk, delegation)
+    desk.cases = _start_cases(container, desk, delegation, service)
     held = desk.budget.holds
     try:
         desk.cloud = _start_cloud(container, desk, delegation)
@@ -8492,6 +8498,46 @@ def _start_fixes(container: AppContainer, desk: NoveltyDesk, delegation: Delegat
 
     Thread(target=loop, name="own-fixes", daemon=True).start()
     return fixes
+
+
+def _start_cases(container: AppContainer, desk: NoveltyDesk, delegation: DelegationService, service: VoiceModeService) -> GroupCases:
+    """Lo que piden los clientes en sus grupos (docs/grupos-clientes.md). Sin «grupos» en la configuración no lee nada."""
+    settings, state = container.settings, Path(container.settings.voice_mode_state_path).parent
+    section = desk._config().get("grupos")
+    section = section if isinstance(section, dict) else {}
+
+    def published(worker: str) -> list[dict]:
+        connectors = service.connectors
+        return connectors.read("cloudflare", {"ver": "servicio", "servicio": worker})["datos"]["publicaciones"]
+
+    def around(client: dict) -> list[str]:
+        """Lo que el equipo ya hizo o está haciendo ahí, para no relevar como nuevo algo que ya está en marcha."""
+        names, since = {str(client.get("proyecto")).casefold(), str(client.get("app")).casefold()}, (desk._now() - timedelta(days=14)).isoformat()
+        works = [d for d in delegation.board() if (d.get("updated_at") or "") >= since and ((d.get("app") or "").casefold() in names or d["project"].casefold() in names and not d.get("app"))]
+        lines = [f"- {d['updated_at'][:16]} · {d['status']}: {clean(d.get('request'), 220)} → {clean(d.get('question') or d.get('summary'), 220)}" for d in works[:12]]
+        faults = [f for rows in ("en_curso", "preguntas", "corregidas") for f in desk.fixes.view()[rows] if f["app"].casefold() in names]
+        return lines + [f"- falla {f['estado'].replace('_', ' ')}: {f['falla']}" for f in faults[:8]]
+
+    minds = Minds(command=settings.claude_command, rule=lambda: cases.rule(), home=Path(section.get("copias") or "~/.cache/nienfos-grupos"),
+                  transcribe=lambda path: container.audio_transcriber.transcribe(path, filename=path.name, language=settings.voice_mode_language),
+                  video=getattr(container.audio_transcriber, "transcribe_video", None))
+    cases = GroupCases(path=state / "casos-grupos.sqlite3", config=desk._config, now=desk._now, source=GroupSource(section), minds=minds, delegation=delegation, notify=desk.inbox.receive,
+                       whatsapp=ReplyDesk(section), published=published, context=around, url=f"http://127.0.0.1:{settings.api_port}", near=lambda name: Path(settings.projects_root) / name)
+    cases.done = desk.settle
+    fixes, nudge = desk.fixes, delegation.unfixed
+    fixes.cases = cases
+    delegation.unfixed = lambda execution, content: cases.unfixed(execution, content) or nudge(execution, content)
+
+    def loop() -> None:
+        while True:
+            _voice_time.sleep(20)
+            try:
+                cases.tick()
+            except Exception:
+                logging.getLogger(__name__).exception("group cases tick failed")
+
+    Thread(target=loop, name="group-cases", daemon=True).start()
+    return cases
 
 
 def _start_cloud(container: AppContainer, desk: NoveltyDesk, delegation: DelegationService) -> Cloud:
@@ -8934,10 +8980,11 @@ async def finish_voice_stream(
         transcript = await run_in_threadpool(
             lambda: service.finish(stream_id, body, client_voiced_ms=voiced_ms)
         )
+        from_owner = await _owner_said(request, voice, transcript)
         turn = await run_in_threadpool(
             lambda: voice.submit_text(
                 transcript, forced_role_id=role_id, output=output, continues=continues,
-                own_chat=own_chat, rich=rich, client_id=client_id,
+                own_chat=own_chat, rich=rich, client_id=client_id, from_owner=from_owner,
             )
         )
     except KeyError as exc:
@@ -8988,6 +9035,13 @@ async def post_voice_job_heard(
     return Response(status_code=204)
 
 
+async def _owner_said(request: Request, service: VoiceModeService, text: str) -> bool:
+    """Si lo mandó el teléfono de Bruno. Sólo importa para un sí o un no debajo de un correo o de un caso; al resto no se le suma espera."""
+    if service.mails is None or len(text) >= 40:
+        return False
+    return await run_in_threadpool(from_owner_phone, request.scope, service.mails.phones) and not await request.is_disconnected()
+
+
 @router.post("/voice/turn/text", response_model=VoiceTurnResponse, status_code=202, dependencies=[Depends(only_bruno)])
 async def post_voice_turn_text(
     payload: VoiceTextTurnRequest,
@@ -8995,11 +9049,7 @@ async def post_voice_turn_text(
     container: AppContainer = Depends(get_container),
 ) -> VoiceTurnResponse:
     service = _voice_mode_service(container)
-    from_owner = False
-    if service.mails is not None and len(payload.text) < 40:
-        # Sólo importa para el «Sí, envialo»; al resto no se le suma espera.
-        from_owner = await run_in_threadpool(from_owner_phone, request.scope, service.mails.phones)
-        from_owner = from_owner and not await request.is_disconnected()
+    from_owner = await _owner_said(request, service, payload.text)
     try:
         turn = await run_in_threadpool(
             service.submit_text,
@@ -9683,6 +9733,78 @@ async def answer_fault(fault_id: str, payload: FaultAnswerRequest, container: Ap
     service, role = _voice_mode_service(container), payload.role if payload.role in VOICE_DELEGATION_ROLES else None
     return await run_in_threadpool(_fix_call, lambda: _fixes(container).answer(
         fault_id, payload.hacer, lambda project, brief, app: service.launch_execution(role_id=role, project=project, brief=brief, app=app)))
+
+
+def _cases(container: AppContainer) -> GroupCases:
+    cases = _news_desk(container).cases
+    if cases is None:
+        raise HTTPException(status_code=404, detail="Los casos de grupos no están en esta máquina.")
+    return cases
+
+
+def _case_call(run: Callable[[], dict]) -> dict:
+    try:
+        return run()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Ese caso no existe.") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/voice/casos")
+async def get_cases(omitidos: str | None = None, dias: int = Query(default=14, ge=1, le=60), container: AppContainer = Depends(get_container)) -> dict:
+    """What clients asked for in their WhatsApp groups, and how each case is going. [omitidos]: also the messages left out and why."""
+    return await run_in_threadpool(lambda: _cases(container).view(omitted=omitidos == "si", days=dias))
+
+
+@router.post("/voice/casos/grupos")
+async def associate_group(request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    """Which project a group belongs to, once Bruno said so to that role."""
+    _only_this_machine(request)
+    service = _voice_mode_service(container)
+
+    def run() -> dict:
+        names = [str(payload.get("app") or ""), str(payload.get("proyecto") or "")] if payload.get("interno") is not True else ["interno", "no es", "nuestro", "nadie"]
+        service.check_said(payload.get("role"), names)
+        return _cases(container).associate(payload)
+    return await run_in_threadpool(_case_call, run)
+
+
+@router.get("/voice/casos/{case_id}")
+async def get_case(case_id: str, container: AppContainer = Depends(get_container)) -> dict:
+    return await run_in_threadpool(_case_call, lambda: _cases(container).detail(case_id))
+
+
+@router.post("/voice/casos/{case_id}/cierre")
+async def close_case(case_id: str, request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    """How the execution that fixed it checked it where the client uses it. It does not approve anything."""
+    _only_this_machine(request)
+    return await run_in_threadpool(_case_call, lambda: _cases(container).close(case_id, payload))
+
+
+@router.post("/voice/casos/{case_id}/corregir")
+async def approve_case(case_id: str, request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    """Bruno gave the order to a role, with his own words. Same 409 as any other execution if he did not."""
+    _only_this_machine(request)
+    service = _voice_mode_service(container)
+
+    def run() -> dict:
+        service.check_order(payload.get("role"))
+        return _cases(container).approve(case_id, str(payload.get("indicacion") or ""))
+    return await run_in_threadpool(_case_call, run)
+
+
+@router.post("/voice/casos/{case_id}/dejar")
+async def leave_case(case_id: str, request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
+    _only_this_machine(request)
+    service = _voice_mode_service(container)
+
+    def run() -> dict:
+        service.check_said(payload.get("role"), ["dejal", "dejar", "descart", "no lo hag", "no hace falta", "olvid"])
+        return _cases(container).leave(case_id)
+    return await run_in_threadpool(_case_call, run)
 
 
 def _cloud(container: AppContainer) -> Cloud:

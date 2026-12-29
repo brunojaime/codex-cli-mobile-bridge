@@ -70,6 +70,7 @@ from backend.app.application.services.voice_briefing import (
     DECIDE_RULES,
     DEEPEN_RULES,
     asks_for_news,
+    is_bare_yes,
     is_briefing,
     opens_only,
 )
@@ -84,6 +85,7 @@ from backend.app.application.services.voice_delegation_service import (  # noqa:
     offer_answer,
 )
 from backend.app.application.services.role_mail import ADDRESS as MAIL_ADDRESS, NO as MAIL_NO, YES as MAIL_YES, MailRejected  # noqa: E402
+from backend.app.novelties.cases import AGAIN as CASE_AGAIN, NO as CASE_NO, YES as CASE_YES  # noqa: E402
 from backend.app.novelties.desk import asks_for, ABOUT_MEMORY, ABOUT_NOTICES, OPEN_BLOCK, OPEN_RULES  # noqa: E402
 
 NEXT_MAIL = "Mostrame el que sigue"
@@ -474,6 +476,8 @@ class VoiceTurn:
 
 # -- Android Auto: respuestas pedidas desde el auto -----------------------------------
 CAR_ORIGIN = "car"
+BARE_YES_WITHIN = timedelta(minutes=15)
+_SHOW_CASE = re.compile(r"(?:mostrame|abrime|abri|ver|veamos) (?:de nuevo )?(?:el |ese )?caso\b(.*)")
 LOCAL_JOB = "voz-local-"  # Turnos que contesta el Bridge sin pasar por un rol.
 CAR_JOBS_KEPT = 50
 
@@ -1295,6 +1299,9 @@ class VoiceModeService:
             mailed = self._mail_reply(transcript, forced_role_id, from_owner)
             if mailed is not None:
                 return mailed
+            decided = self._case_reply(transcript, forced_role_id, from_owner)
+            if decided is not None:
+                return decided
             offered = self._offer_reply(
                 transcript,
                 output=output,
@@ -1588,6 +1595,78 @@ class VoiceModeService:
         self._connectors.forget("gastos")
         return answer
 
+    # -- los pedidos de los grupos de clientes (novelties/cases.py) ------------------------
+    @property
+    def _cases(self):
+        cases = getattr(self._news, "cases", None)
+        return cases if cases is not None and cases.active else None
+
+    def _case_of(self, uids: list[str]) -> dict | None:
+        """El caso que cuentan esas novedades, si es uno solo: lo muestra el Bridge, no el rol."""
+        return self._cases.of_notice(uids[0]) if self._cases is not None and len(uids) == 1 else None
+
+    def _case_turn(self, role: VoiceRole, transcript: str, text: str, options: list[str], *, show: str | None = None, origin: str | None = None) -> VoiceTurn:
+        with self._lock:
+            state = self._load_state()
+            session_id, _ = self._ensure_session(role, state)
+            self._touch(state, role)
+            turn = self._local_turn(role, "result", transcript, session_id, text, action="case")
+            self._local_replies[turn.job_id]["options"] = options
+            voice_chat_history.remember_local_turn(state, role.id, job_id=turn.job_id, said=transcript, reply=text, at=self._now().isoformat())
+            state["history_local"][role.id][-1]["options"] = options  # También vacío: así los botones de antes no quedan.
+            if show is not None:  # Para que el rol sepa de qué se habla si Bruno sigue con palabras.
+                self._hand(state, "encargado", role.id, f"El Bridge le mostró a Bruno el caso {show} de un grupo de cliente, con sus botones: {short_text(text, 900)}")
+            if origin == CAR_ORIGIN:
+                remember_car_job(state, turn.job_id, role.id)
+            self._save_state(state)
+        if show is not None and options:
+            self._cases.seen(role.id, show, turn.job_id)
+        else:
+            self._cases.off_screen(role.id)
+        return turn
+
+    def _case_reply(self, transcript: str, role_id: str | None, from_owner: bool) -> VoiceTurn | None:
+        """Los botones debajo de un caso los atiende el Bridge. El OK vale sólo desde el teléfono de Bruno y para el caso que tiene adelante."""
+        cases = self._cases
+        if cases is None:
+            return None
+        role = role_by_id(role_id) or role_by_id(self._load_state().get("last_role")) or role_by_id(DEFAULT_ROLE_ID)
+        said = normalize(transcript).strip(" .!¡")
+        if (asked := _SHOW_CASE.match(said)) and (case := cases.find(asked[1])) is not None:
+            text, options = cases.show(case["id"])
+            return self._case_turn(role, transcript, text, options, show=case["id"])
+        shown = cases.on_screen(role.id)
+        if shown is None:
+            return None
+        button = next((b for b in (CASE_YES, CASE_NO, CASE_AGAIN) if said == normalize(b).strip(" .!¡")), None)
+        # Un «sí» suelto vale sólo si es lo último que se le mostró y no hay otra pregunta en el aire.
+        fresh = self._now() - datetime.fromisoformat(shown["at"]) < BARE_YES_WITHIN
+        if button is None and fresh and is_bare_yes(transcript) and self._delegation.pending_offer(OFFER_WINDOW) is None:
+            button = CASE_YES
+        if button is None:
+            cases.off_screen(role.id)  # Habla de otra cosa: ese botón ya no contesta nada.
+            return None
+        if not from_owner:
+            text = "No hice nada: el OK sólo vale si lo tocás en tu teléfono, conectado a la red privada."
+            return self._case_turn(role, transcript, text, cases.show(shown["caso"])[1], show=shown["caso"])
+        try:
+            text = cases.decide(shown, button)
+        except Exception:  # noqa: BLE001 - si el OK quedó anotado, sale solo en la próxima vuelta.
+            logger.exception("caso %s", shown["caso"])
+            text = "Hubo un error. Abrí el caso de nuevo desde Pendientes para ver cómo quedó."
+        return self._case_turn(role, transcript, text, [])
+
+    def check_order(self, role_id: str | None) -> None:
+        """``PermissionError`` si Bruno no dio la orden en la charla de ese rol."""
+        self._check_order(self._role_session_for(role_id)[1], force=False)
+
+    def check_said(self, role_id: str | None, names: list[str]) -> None:
+        """``PermissionError`` si lo último que le dijo Bruno a ese rol no nombra ninguna de esas cosas."""
+        session_id = self._role_session_for(role_id)[1]
+        said = normalize(self._last_bruno_words(session_id) if session_id else "")
+        if not any(len(normalize(name).strip()) > 1 and normalize(name).strip() in said for name in names):
+            raise PermissionError("Bruno no lo dijo en la charla de ese rol: preguntáselo y volvé a intentar con su respuesta.")
+
     # -- el resumen único de todo el equipo (voice_briefing.py) -------------------------
     def _offer_reply(
         self, transcript: str, *, output: str | None, only_role: str | None = None,
@@ -1712,6 +1791,10 @@ class VoiceModeService:
         """Un tema del resumen, con el rol dueño. El «sí» que lo abre no es un sí a lo que se decide ahí: no queda como lo último que dijo Bruno."""
         role = role_by_id(segment["role"]) or role_by_id(DEFAULT_ROLE_ID)
         blocks, uids, lead = [], [], segment["lead"]
+        if (case := self._case_of([r[2:] for r in segment["refs"] if r[:2] == "n:"])) is not None:
+            text, options = self._cases.show(case["id"])
+            self._delegation.briefing.opened(segment)
+            return self._case_turn(role, transcript or f"Veamos: {segment['name']}", text, options, show=case["id"], origin=origin)
         for ref in segment["refs"]:
             kind, key = ref[:2], ref[2:]
             if kind == "n:":
@@ -1830,6 +1913,10 @@ class VoiceModeService:
             asking = f"Ver el tema de {project} que tenía {sender}"
         if news:
             asking = "Ver novedades"
+            if (case := self._case_of(self._delegation.news_items(result_id))) is not None:
+                shown, options = self._cases.show(case["id"])
+                self._delegation.briefing.opened(None, notice_id=result_id)
+                return self._case_turn(role, transcript or "Ver el pedido de un cliente", shown, options, show=case["id"], origin=origin)
         with self._lock:
             state = self._load_state()
             self._make_way(role, state)

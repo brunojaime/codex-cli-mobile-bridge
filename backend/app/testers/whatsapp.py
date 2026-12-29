@@ -71,3 +71,24 @@ class WhatsApp:
     def send(self, row: dict) -> dict:
         return self._call("/api/testers/enviar", {"id": row["id"], "phone": row["phone"], "app": {"package": row["package"], "name": row["app"]},
                                                   "hint": hint(row["email"]), "retry": bool(row["retry"])})
+
+
+class ReplyDesk(WhatsApp):
+    """Los textos para un grupo de cliente: se dejan, se retiran y se pregunta qué pasó. Aprobarlos sólo lo hace Bruno, en su chat (docs/grupos-clientes.md)."""
+
+    def __init__(self, config: dict) -> None:
+        super().__init__(config)
+        self._lab = os.environ.get("CASOS_LAB_WHATSAPP")
+
+    def offer(self, reply: dict) -> None:
+        if self._call("/api/respuestas", reply).get("status") not in ("recibida", "ya_estaba"):
+            raise ConnectorError("respuesta", "La cuenta de WhatsApp no aceptó el texto para el grupo.")
+
+    def withdraw(self, id: str) -> None:
+        self._call("/api/respuestas/retirar", {"id": id})
+
+    def status(self) -> list[dict]:  # type: ignore[override]
+        rows = self._call("/api/respuestas").get("replies")
+        if not isinstance(rows, list):
+            raise ConnectorError("respuesta", "La cuenta de WhatsApp todavía no sabe ofrecer respuestas para un grupo.")
+        return rows

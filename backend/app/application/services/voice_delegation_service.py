@@ -1449,6 +1449,17 @@ class DelegationService:
             self._save(data)
             return waits["step"]
 
+    def news_settled(self, uid: str) -> None:
+        """Esa novedad ya se resolvió: el aviso que la contaba sola sale de Pendientes."""
+        with self._lock:
+            data = self._load()
+            for n in data["notices"]:
+                if n.get("kind") == NEWS and not n.get("seen_at") and n.get("items") == [uid]:
+                    self._close_notice(n)
+                    data["_dirty"] = True
+            if data.pop("_dirty", False):
+                self._save(data)
+
     def news_lines(self, result_id: str) -> str:
         with self._lock:
             notice = next((n for n in self._load()["notices"] if n["id"] == result_id), None) or {}
@@ -1471,12 +1482,13 @@ class DelegationService:
             if any(notice["id"] == n["id"] or notice["id"] in (n.get("joined") or [])
                    for n in data["notices"]):
                 return None
-            title = "Resumen del día" if notice.get("digest") else "Novedades"
+            own = bool(notice.get("own"))  # No se junta con otras: lo que pidió un cliente en su grupo.
+            title = "Resumen del día" if notice.get("digest") else "Pedido de un cliente" if own else "Novedades"
             count, summary = notice["count"], notice["summary"]
             content, joined = notice["content"], []
             items, drafts = list(notice.get("items") or []), int(notice.get("drafts") or 0)
             urgent, told, pushes = notice.get("level") == "urgente", {}, {}
-            before = None if notice.get("digest") else next(
+            before = None if notice.get("digest") or own else next(
                 (n for n in data["notices"] if n.get("kind") == NEWS and not n.get("seen_at")
                  and self._role_of(n) == role and n.get("project_name") == title), None)
             if before is not None:
@@ -1494,7 +1506,7 @@ class DelegationService:
                 "id": notice["id"], "delegation_id": None, "session_id": None, "items": items, "drafts": drafts,
                 "project_name": title, "role_id": role, "kind": NEWS, "done": True,
                 "speech": (f"Buen día. {summary}." if notice.get("digest")
-                           else f"Hay {many}: {summary}.") + ready,
+                           else f"Pedido de un cliente. {summary}" if own else f"Hay {many}: {summary}.") + ready,
                 "summary": summary, "request": "", "content": _NEWS_ID.sub("", content[:RESULT_CONTENT_CHARS]),
                 # Con los identificadores que usa el rol para confirmar o deshacer: Bruno no los ve.
                 "marked": content[:RESULT_CONTENT_CHARS], "count": count, "joined": joined, "urgent": urgent, "told_items": told,

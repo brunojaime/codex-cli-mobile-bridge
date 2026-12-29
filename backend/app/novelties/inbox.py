@@ -24,6 +24,7 @@ NEVER, ALWAYS, USUAL = "nunca", "siempre", "normal"
 GATHER = timedelta(minutes=10)
 WAKE, SLEEP = 8, 22
 DAILY_CAP = 12
+OWN = "casos"  # Cada una es un aviso aparte: lo que pidió un cliente en su grupo (cases.py).
 ASKS = "cierres:preguntas"  # Tema de lo que parece hecho y espera que Bruno diga.
 
 SCHEMA = """
@@ -52,13 +53,15 @@ class Inbox:
     def __init__(self, path: Path, notify: Callable[[dict], None], *, now: Callable[[], datetime] = utcnow,
                  act: Callable[[dict], dict | None] = lambda _item: None,
                  learn: Callable[[str, dict], dict | None] = lambda _source, _row: None, cap: Callable[[], int] = lambda: DAILY_CAP,
-                 offer: Callable[[dict], bool] = lambda _proposal: True, settled: Callable[[], set[tuple[str, str]]] = set,
+                 offer: Callable[[dict], bool] = lambda _proposal: True, settled: Callable[[], set[tuple[str, str]]] = set, skip: Callable[[str, str], bool] = lambda _source, _title: False,
                  owner: Callable[..., str] = lambda role, **_: role, lock: threading.RLock | None = None) -> None:
         # ``owner``: de quién es el tema (docs/duenos.md). Quien entrega propone un rol según la fuente; manda la app o el cliente.
         self._owner = owner
         # ``offer``: si esta máquina puede ofrecer esa propuesta (un correo, sólo donde se pueden preparar correos).
         # ``settled``: pendientes (clave, título) que ya se comprobó que están: no se listan. Si el pendiente cambia, vuelve solo.
         self._settled = settled
+        # ``skip``: pendientes de una fuente que se siguen en otro lado.
+        self._skip = skip
         # ``cap``: cuántas veces por día suena lo de «avisame siempre». Pasado el tope queda para el resumen, sin sonar.
         self._cap, self._offer = cap, offer
         self._db = private_db(path, SCHEMA)
@@ -148,7 +151,7 @@ class Inbox:
 
     def _replace_open(self, source: str, rows: list[dict]) -> None:
         now, keys = iso(self._now()), []
-        for o in rows:
+        for o in [o for o in rows if not self._skip(source, str(o.get("title") or ""))]:
             if o.get("role") not in ROLES or o.get("kind") not in (MISSING, COMING):
                 raise BadNews("Pendiente incompleto.")
             keys.append(str(o["key"])[:64])
@@ -190,7 +193,11 @@ class Inbox:
         with self._lock:
             now = self._now()
             here = now.astimezone(ART)
-            out = [self._try(failed, role, self._untold(role, URGENT), URGENT, now) for role in ROLES]
+            out = []
+            for role in ROLES:
+                urgent = self._untold(role, URGENT)
+                out += [self._try(failed, role, [r], URGENT, now) for r in urgent if r["source"] == OWN]
+                out.append(self._try(failed, role, [r for r in urgent if r["source"] != OWN], URGENT, now))
             for role in ROLES:
                 rows = self._untold(role, NORMAL)
                 rings = any(r["always"] for r in rows) and WAKE <= here.hour < SLEEP and self._count(here) < self._cap()
@@ -217,7 +224,7 @@ class Inbox:
         news, asks = [self._line(r) for r in rows if r["topic"] != ASKS], self._asks(rows)
         notice = {"id": _notice_id([r["uid"] for r in rows]), "role": role, "level": level, "rings": rings, "count": len(rows),
                   "summary": _join([r["title"] for r in rows]), "content": "\n\n".join(b for b in (_list(news, 20), asks) if b),
-                  "items": [r["uid"] for r in rows], "drafts": _drafts(rows)}
+                  "items": [r["uid"] for r in rows], "drafts": _drafts(rows), "own": level == URGENT and rows[0]["source"] == OWN}
         self._send(notice, now)
         if level == NORMAL and rings:
             here = now.astimezone(ART)

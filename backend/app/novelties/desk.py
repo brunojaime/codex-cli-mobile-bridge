@@ -26,6 +26,7 @@ from backend.app.application.services.role_connectors import ConnectorError, par
 from backend.app.application.services.voice_delegation_service import WORKING
 from backend.app.budget.governor import RULES as BUDGET_RULES
 from backend.app.novelties.agenda import RULES as AGENDA_RULES
+from backend.app.novelties.cases import SOURCE as CASES
 from backend.app.novelties.cloud import RULES as CLOUD_RULES
 from backend.app.novelties.hunt import RULES as HUNT_RULES
 from backend.app.novelties.radar import RULES as RADAR_RULES
@@ -193,11 +194,12 @@ class NoveltyDesk:
         self.owners = delegation.owners  # De quién es cada tema (docs/duenos.md).
         self._calendar = calendar or CalendarWriter()
         self._config = config or (lambda: read_config(CONFIG.expanduser()))
+        self.cases = None  # Los pedidos de los grupos de clientes (cases.py), si está configurado.
         self.memory = Memory(path.with_name("memoria.sqlite3"), now=now)
         # Si acá se pueden preparar correos (``role_mail``). Lo prende el servicio de voz.
         self.can_mail = False
         self._given: dict[str, list[str]] = {}  # Direcciones que dio Bruno para un aviso y todavía no aprobó.
-        self.inbox = Inbox(path, self._notify, now=now, act=self._act, learn=self._learn, cap=self._cap, offer=self._offers, settled=self._settled, owner=self.owners.of_news,
+        self.inbox = Inbox(path, self._notify, now=now, act=self._act, learn=self._learn, cap=self._cap, offer=self._offers, settled=self._settled, skip=self._in_cases, owner=self.owners.of_news,
                            lock=delegation._lock)
         self.inbox.reassign()
         delegation.already_done = self._already_done
@@ -232,7 +234,8 @@ class NoveltyDesk:
         for r in self.inbox.rows(uids):
             p, asks = r["proposal"] or {}, r["topic"] == ASKS
             open_ = not r["answer"] and not r["suspicious"]
-            decide = open_ and (asks or p.get("type") in ("evento", "retomar") or p.get("type") == MAIL and self.mail_plan(r["uid"]) is not None)
+            case = self.cases is not None and r["source"] == CASES and self.cases.of_notice(r["uid"]) is not None
+            decide = open_ and (asks or case and self.cases.waits(r["uid"]) or p.get("type") in ("evento", "retomar") or p.get("type") == MAIL and self.mail_plan(r["uid"]) is not None)
             detail = r["detail"] + (" Hay un correo ya escrito, listo para que lo apruebe." if decide and p.get("type") == MAIL else
                                     f" Se puede agendar {_when(p['start'])}." if decide and p.get("start") else " Ya está hecho." if r["answer"] else "")
             out.append({"uid": r["uid"], "source": r["source"], "topic": r["topic"], "title": friendly(r["title"], self._now()), "detail": friendly(detail.strip(), self._now()),
@@ -270,6 +273,7 @@ class NoveltyDesk:
             "\n" + HUNT_RULES.format(url=url, role=role) if self.hunt is not None and self.hunt.active else "") + (
             "\n" + CLOUD_RULES.format(url=url, role=role) if self.cloud is not None and self.cloud.configured else "") + (
             "\n" + self.fixes.rules(role) if self.fixes is not None and self.fixes.active else "") + (
+            "\n" + self.cases.rules(role) if self.cases is not None and self.cases.active else "") + (
             "\n" + self.reels.rules(url) if role == "ingeniera" and self.reels is not None and self.reels.active else "")
 
     def _cap(self) -> int:
@@ -313,10 +317,14 @@ class NoveltyDesk:
         self.inbox.receive({"source": "compromisos", "open": [o | {"key": uid("compromisos", o["key"], "")} for o in due["open"]],
                             "items": [i | {"uid": uid("compromisos", i["key"], "1"), "about": uid("compromisos", i["about"], "")} for i in due["items"]]})
 
+    def _in_cases(self, source: str, text: str) -> bool:
+        return source == "grupos" and self.cases is not None and self.cases.manages(text)
+
     def _learn(self, source: str, row: dict) -> dict | None:
         """Lo que deja cada novedad nueva: contacto con alguien, compromisos que aparecen o se cumplen, y la previa de una reunión."""
         if not self._config().get("compromisos", True) or not self._safe:
             return None
+        in_cases = self._in_cases(source, f"{row.get('topic')} {row.get('title')}")
         channel, ref = CHANNELS.get(source, source), str(row.get("uid") or "")[:64]
         person = row.get("person") if isinstance(row.get("person"), str) else ""
         if person and source != "relevamientos":
@@ -326,6 +334,8 @@ class NoveltyDesk:
         if source == "relevamientos" and person:
             origin = f"{origin} ({person})"  # El proyecto de la reunión, para encontrarla después por el cliente.
         for c in row.get("commitments") if isinstance(row.get("commitments"), list) else []:
+            if in_cases and isinstance(c, dict) and c.get("kind") == "pedido":
+                continue  # Lo que pide el cliente ya es un caso: no se sigue dos veces.
             try:
                 saved = self.memory.commit(who=c["who"], to=c.get("to") or "", what=c["what"], due=c.get("due"), kind=c.get("kind") or "promesa",
                                            source=source, ref=ref, origin=origin, role=row["role"])
@@ -352,6 +362,8 @@ class NoveltyDesk:
             if topic == "calendario:preparacion":
                 return {"detail": brief, "level": NORMAL} if brief else {"level": LOG}  # Sin nada anotado, silencio.
             return {"detail": brief} if brief else None
+        if in_cases:  # Lo importante de ese grupo ya se avisa como caso: acá queda el registro, sin contarlo otra vez.
+            return {"detail": _some(notes, 4) if notes else "", **({} if row.get("proposal") else {"level": LOG})}
         if notes and row.get("quiet") is True:
             return {"detail": _some(notes, 12)}  # Carga inicial: queda en el registro y se cuenta todo junto, una vez.
         if notes:
@@ -608,6 +620,12 @@ class NoveltyDesk:
         self._calendar.remove(uid)
         self.inbox.answer(uid, "deshecho", detail="Lo borré del calendario.")
         return {"ok": True, "detalle": "Lo borré del calendario."}
+
+    def settle(self, uid: str, answer: str) -> None:
+        """Se resolvió por su lado (un caso de un grupo): no se cuenta más ni queda en Pendientes."""
+        if self.inbox.item(uid) is not None:
+            self.inbox.answer(uid, answer)
+            self._delegation.news_settled(uid)
 
     def discard(self, uid: str) -> dict:
         self._item(uid)

@@ -63,13 +63,14 @@ refresh().catch(console.error); setInterval(() => refresh().catch(console.error)
 </body>
 </html>`
 
-export function createAdminServer({ state, host, port, logger, outbound = null, teamGroups = null, clientMinutes = null, testerNotices = null, groupAudience = null, getSocket = null }) {
+export function createAdminServer({ state, host, port, logger, outbound = null, teamGroups = null, clientMinutes = null, testerNotices = null, groupReplies = null, groupAudience = null, getSocket = null }) {
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url || '/', 'http://localhost')
     const pathname = stripPublicPrefix(url.pathname)
     if (pathname.startsWith('/api/outbound')) return handleOutbound(request, response, pathname, outbound, logger)
     if (pathname.startsWith('/api/minutas')) return handleMinutes(request, response, pathname, { outbound, clientMinutes, groupAudience, state, logger })
     if (pathname.startsWith('/api/testers')) return handleTesters(request, response, pathname, url, { outbound, testerNotices, logger })
+    if (pathname.startsWith('/api/respuestas')) return handleReplies(request, response, pathname, { outbound, groupReplies, logger })
     // Delete a group created for the team (same local key as outbound sends).
     if (pathname === '/api/team-groups/delete' && request.method === 'POST') {
       if (!outbound?.authorized(request.headers['x-outbound-key'])) return sendJson(response, 401, { error: 'unauthorized' })
@@ -178,6 +179,26 @@ export async function handleTesters(request, response, pathname, url, { outbound
     return sendJson(response, result.error && !result.status ? 422 : 200, result)
   } catch (error) {
     logger?.warn({ err: { message: error?.message } }, 'Tester notices request failed')
+    return sendJson(response, 500, { error: 'failed' })
+  }
+}
+
+// Respuestas para el grupo de un cliente. Acá se entregan y se consultan; aprobarlas sólo se puede desde el chat de Bruno.
+export async function handleReplies(request, response, pathname, { outbound, groupReplies, logger }) {
+  if (!groupReplies || !outbound?.enabled) return sendJson(response, 503, { error: 'replies_disabled' })
+  if (!outbound.authorized(request.headers['x-outbound-key'])) return sendJson(response, 401, { error: 'unauthorized' })
+  const actions = { '/api/respuestas': 'offer', '/api/respuestas/retirar': 'withdraw' }
+  try {
+    if (request.method === 'GET' && pathname === '/api/respuestas') return sendJson(response, 200, await groupReplies.status())
+    if (request.method !== 'POST' || !Object.hasOwn(actions, pathname)) return sendJson(response, 404, { error: 'not_found' })
+    const body = await readBody(request, 32 * 1024)
+    if (body === null) return sendJson(response, 413, { error: 'body_too_large' })
+    let parsed
+    try { parsed = JSON.parse(body) } catch { return sendJson(response, 400, { error: 'invalid_json' }) }
+    const result = await groupReplies[actions[pathname]](parsed || {})
+    return sendJson(response, result.error && !result.state ? 422 : 200, result)
+  } catch (error) {
+    logger?.warn({ err: { message: error?.message } }, 'Group reply request failed')
     return sendJson(response, 500, { error: 'failed' })
   }
 }
