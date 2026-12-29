@@ -267,12 +267,34 @@ def test_if_bruno_already_answered_the_survey_knows_it(world):
     assert "ya le contestaron: «Es por el tope" in world.open()["response"]
 
 
-def test_if_it_was_solved_in_the_group_nobody_is_told(world):
+def solved_by_the_small_one(world):
     world.verdict = lambda new, clients, cases: {"va": {n: "A" for n in clients}, "A": "problema", "resueltos": [{"caso": "A", "por": "Bruno dijo que ya quedó"}]}
     world.write_message("No puedo entrar")
     world.write_message("Listo, ya quedó", "Bruno", team="bruno")
+
+
+def test_if_it_was_solved_in_the_group_nobody_is_told(world):
+    world.report = FIX | {"accion": "nada", "por_que_nada": "Bruno lo arregló"}
+    solved_by_the_small_one(world)
     world.pass_time()
-    assert [c["state"] for c in world.all()] == [SOLVED] and world.pushed == [] and world.surveys == []
+    assert [c["state"] for c in world.all()] == [SOLVED] and world.pushed == []
+    assert len(world.surveys) == 1 and "pareció quedar resuelto: Bruno dijo que ya quedó" in world.surveys[0]
+
+
+def test_the_small_model_alone_never_closes_a_request(world):
+    """Ensayo del 29/12/2026: dio por resuelta una dirección web que nadie había contestado."""
+    solved_by_the_small_one(world)
+    world.pass_time()
+    assert [c["state"] for c in world.all()] == [ASK] and len(world.pushed) == 1
+
+
+def test_solved_after_the_notice_is_checked_again_without_a_second_notice(world):
+    case = asked(world)
+    world.report = FIX | {"accion": "nada", "por_que_nada": "Lo encontró sola"}
+    world.verdict = lambda new, clients, cases: {"va": {n: cases[0]["id"] for n in clients}, "resueltos": [{"caso": cases[0]["id"], "por": "dice que ya lo encontró"}]}
+    world.write_message("Ya lo encontré")
+    world.pass_time()
+    assert [c["state"] for c in world.all()] == [SOLVED] and len(world.pushed) == 1 and len(world.surveys) == 2, case
 
 
 def test_a_survey_that_finds_nothing_to_do_is_only_quiet_if_the_team_had_answered(world):

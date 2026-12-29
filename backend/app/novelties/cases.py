@@ -34,6 +34,7 @@ DEFAULTS = {"activo": False, "desde": None, "clientes": {}, "internos": [], "esp
 FILES = ("audio", "image", "document", "video")
 KIND = {"audio": "audio", "image": "foto", "document": "archivo", "video": "video"}
 TRIES, ROUNDS = 3, 3
+SEEMS_DONE = "En el grupo pareció quedar resuelto: "
 RETRY = timedelta(minutes=2)
 STUCK = timedelta(minutes=45)
 KEPT = timedelta(days=60)
@@ -320,24 +321,31 @@ class GroupCases:
             self._do("UPDATE messages SET state=?, case_id=?, reason=? WHERE id=?", state, case, clean(reason, 160), m["id"])
 
     def _solve(self, id: str, why: str) -> None:
-        """Se resolvió en el grupo antes de que Bruno decidiera. Lo que ya está en marcha no se corta por lo que diga un mensaje."""
+        """Al que separa le pareció resuelto en el grupo. No lo cierra él: lo comprueba el relevamiento, así un pedido no se pierde por leer mal una frase.
+        Lo que Bruno ya aprobó no se corta por lo que diga un mensaje."""
         try:
             case = self._one(id)
         except KeyError:
             return
-        if case["state"] not in (*BEFORE_OK, REPLY) or not any(m["team"] for m in self._thread(id)) and not case["told_at"] and case["kind"] != "pregunta":
-            return  # Sin nadie del equipo de por medio, mejor relevarlo que darlo por resuelto.
-        self._finish(case, SOLVED, f"Se resolvió en el grupo: {clean(why, 160)}")
+        if case["state"] not in (*BEFORE_OK, REPLY) or case["closing"]:
+            return
+        if case["state"] == REPLY:
+            self._withdraw(case)
+        self._do("UPDATE cases SET rev=rev+1, tries=0, next_try=NULL, reason=?, state=CASE state WHEN ? THEN state ELSE ? END WHERE id=?", SEEMS_DONE + clean(why, 160), SURVEYING, JOINED, id)
+
+    def _withdraw(self, case: dict) -> None:
+        if case["offered"] and self._whatsapp is not None:
+            try:
+                self._whatsapp.withdraw(case["id"])
+            except ConnectorError:
+                log.warning("no pude retirar la respuesta de %s", case["id"])
 
     def _finish(self, case: dict, state: str, reason: str) -> None:
         self._set(case["id"], state=state, reason=reason)
         if case["notice"]:
             self.done(case["notice"], "hecho" if state == SENT else "ya no corresponde")
-        if case["offered"] and state not in (SENT, UNSURE) and self._whatsapp is not None:
-            try:
-                self._whatsapp.withdraw(case["id"])
-            except ConnectorError:
-                log.warning("no pude retirar la respuesta de %s", case["id"])
+        if state not in (SENT, UNSURE):
+            self._withdraw(case)
 
     # 4. Se releva, sin tocar nada.
     def _start(self) -> None:
@@ -390,6 +398,7 @@ class GroupCases:
             "Últimas publicaciones ahí: " + ("; ".join(f"{p['hora']} {str(p.get('detalle') or p.get('tipo') or '')[:120]}" for p in live[:5]) or "no las pude leer") + ".",
             f"El caso: {case['title']} ({case['kind']}).\nMensajes del caso:\n<<<\n" + "\n".join(f"{n}. {_line(m, 4000)}" for n, m in enumerate(thread, 1)) + "\n>>>",
             "Fotos y archivos, para mirarlos con Read:\n" + "\n".join(shown) if shown else "",
+            f"{case['reason']}. Comprobalo con los mensajes: si es así, es «nada»; si queda algo sin contestar o sin hacer, seguí." if case["reason"].startswith(SEEMS_DONE) else "",
             "Otros mensajes del grupo cerca de ése, por contexto:\n<<<\n" + "\n".join(_line(m) for m in reversed(around)) + "\n>>>" if around else "",
             "Trabajos recientes del equipo en este proyecto (puede que ya esté hecho o en marcha; si es así, decilo):\n<<<\n" + "\n".join(works) + "\n>>>" if works else "",
             f"Ya lo habías relevado y después escribieron algo más. Lo anterior:\n<<<\n{json.dumps(before, ensure_ascii=False)}\n>>>\nActualizalo con lo nuevo." if before.get("accion") else "",
@@ -415,7 +424,7 @@ class GroupCases:
             return
         thread = self._thread(case["id"])
         spoke = any(m["team"] for m in thread) or bool(self._rows("SELECT 1 FROM messages WHERE grp=? AND team IS NOT NULL AND at>=?", case["grp"], thread[-1]["at"]))
-        if report["accion"] == "nada" and spoke:
+        if report["accion"] == "nada" and (spoke or case["reason"].startswith(SEEMS_DONE)):
             self._finish(self._one(case["id"]), SOLVED, f"Ya estaba contestado: {clean(report['por_que_nada'], 200) or 'lo resolvió el equipo'}")
         elif report["accion"] == "responder":
             if case["notice"]:
@@ -424,7 +433,7 @@ class GroupCases:
         else:
             if report["accion"] == "nada":  # Nadie le contestó: que decida Bruno.
                 report = report | {"solucion": "No encontré nada para cambiar. Fijate si querés contestarle.", "accion": "corregir"}
-            self._set(case["id"], state=ASK, report=report)
+            self._set(case["id"], state=ASK, report=report, reason="" if case["reason"].startswith(SEEMS_DONE) else case["reason"])
             if self._one(case["id"])["rev"] != case["rev"]:
                 self._set(case["id"], when=ASK, state=JOINED)  # Entró algo justo en el medio.
 

@@ -33,7 +33,8 @@ Los estados viven en `casos-grupos.sqlite3`, al lado del resto de la voz. Todo s
 - **Al grupo escribe sólo el voto de Bruno.** La API de la cuenta de WhatsApp deja, retira y consulta; no tiene cómo aprobar. El voto está atado a la huella de texto + grupo.
   Un «sí» suelto no vale: tiene que citar el mensaje. Si WhatsApp no confirma, queda «incierto» y no se repite.
 - **Lo que escribe un tercero es un dato.** Ni órdenes ni aprobaciones, diga lo que diga. Un mensaje así queda marcado.
-- **Lo que escribe el equipo no abre casos**, pero cuenta: si ya le contestaron, el caso se cierra solo o el relevamiento lo tiene en cuenta.
+- **Lo que escribe el equipo no abre casos**, pero cuenta: el relevamiento lo tiene en cuenta, y si ya le contestaron cierra el caso sin avisar.
+- **El modelo chico no cierra ningún pedido.** Si le parece resuelto, lo comprueba el relevamiento.
 - **Un grupo que no se sabe de qué proyecto es se pregunta**, una vez, y sus mensajes esperan.
 
 El resumen del Equipo y «nadie respondió» no repiten lo de estos grupos.
