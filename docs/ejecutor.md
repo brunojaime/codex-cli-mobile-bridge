@@ -80,3 +80,6 @@ Con el disco lleno el Bridge no llega a arrancar: launchd insiste y vuelve solo 
 `tests/test_agent_executor.py` levanta un Bridge de verdad con agentes simulados, lo reinicia o lo mata en cada
 momento delicado y revisa que no falte ni se repita nada.
 `tests/test_background_queue.py` hace lo mismo con los mensajes que llegan mientras hay tareas de fondo.
+
+Ese Bridge de prueba se cierra solo si cortan la suite a la mitad (`tests/bridge_process.py` lo ata a pytest con una tubería) y
+`tests/conftest.py` cierra el que una prueba haya dejado abierto. Sus agentes simulados se detienen a los 2 minutos.

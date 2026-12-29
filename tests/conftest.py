@@ -7,8 +7,11 @@ la base real de ese Bridge y le aplican migraciones.
 import os
 from pathlib import Path
 
+import pytest
+
 from backend.app.application.services.script_environment import script_environment
 from backend.app.infrastructure.config.settings import Settings
+from tests.bridge_process import BridgeProcess
 
 _FIELDS = {name.upper() for name in Settings.model_fields}
 for _name in list(os.environ):
@@ -43,3 +46,9 @@ os.environ["NOVEDADES_CONFIG"] = "/nonexistent/novedades-de-pruebas.json"
 # El Bridge arranca sus apps MCP con ``uv run --project``: con un ``.venv`` enlazado al de producción
 # reinstaló ahí el paquete apuntando a un clon de prueba (24/12/2026). Las pruebas usan lo que ya está.
 os.environ["UV_NO_SYNC"] = "1"
+
+
+@pytest.fixture(autouse=True)
+def _no_bridge_left_open():
+    yield
+    BridgeProcess.close_all()

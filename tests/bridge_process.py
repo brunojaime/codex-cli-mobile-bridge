@@ -14,6 +14,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Corre en su propia sesión: si a pytest lo cortan (tope de tiempo, ``kill``), no hay limpieza que valga y quedaba
+# abierto para siempre. Por eso mira una tubería cuya otra punta sólo tiene pytest: al cerrarse, se cierra solo.
+RUN = """import os, signal, sys, threading
+def watch(pytest=int(sys.argv[1])):
+    os.read(pytest, 1)
+    os.killpg(0, signal.SIGKILL)
+threading.Thread(target=watch, daemon=True).start()
+from backend.app.main import run; run()"""
+
 
 def free_port() -> int:
     with socket.socket() as s:
@@ -22,6 +31,14 @@ def free_port() -> int:
 
 
 class BridgeProcess:
+    opened: list[BridgeProcess] = []
+
+    @classmethod
+    def close_all(cls) -> None:
+        """Lo que una prueba dejó abierto, también si falló antes de cerrarlo (lo llama ``conftest.py``)."""
+        while cls.opened:
+            cls.opened.pop().stop()
+
     def __init__(self, folder: Path, **env: str) -> None:
         self.folder, self.port = folder, free_port()
         self.workspace = folder / "proyectos" / "demo"
@@ -33,18 +50,27 @@ class BridgeProcess:
             "API_HOST": "127.0.0.1", "API_PORT": str(self.port), "CHAT_STORE_PATH": str(self.data / "chat.sqlite3"),
             "PROJECTS_ROOT": str(folder / "proyectos"), "CODEX_WORKDIR": str(self.workspace), "AI_PROVIDER": "claude",
             "AGENT_EXECUTOR": "true", "AUDIO_TRANSCRIPTION_BACKEND": "disabled", "PUSH_NOTIFICATIONS_ENABLED": "false",
-            "CLAUDE_COMMAND": f"{sys.executable} {ROOT / 'tests/fixtures/scripted_claude.py'}", "CLAUDE_CHROME": "false", **env,
+            "CLAUDE_COMMAND": f"{sys.executable} {ROOT / 'tests/fixtures/scripted_claude.py'}", "CLAUDE_CHROME": "false",
+            "AGENT_EXECUTOR_ORPHAN_MINUTES": "2",  # Sus agentes tampoco esperan la hora de siempre a un Bridge que no vuelve.
+            **env,
         }
         self.data.mkdir(exist_ok=True)
         (folder / "home").mkdir(exist_ok=True)
         self.process: subprocess.Popen | None = None
+        self.lifeline: int | None = None
 
     def start(self) -> float:
         """Arranca y devuelve cuánto tardó en atender."""
         began = time.monotonic()
-        with open(self.folder / "bridge.log", "ab") as out:
-            self.process = subprocess.Popen([sys.executable, "-c", "from backend.app.main import run; run()"], cwd=self.data,
-                                            env=self.env, stdout=out, stderr=out, start_new_session=True)
+        self._hang_up()
+        watched, self.lifeline = os.pipe()
+        try:
+            with open(self.folder / "bridge.log", "ab") as out:
+                self.process = subprocess.Popen([sys.executable, "-c", RUN, str(watched)], cwd=self.data, env=self.env,
+                                                stdout=out, stderr=out, pass_fds=(watched,), start_new_session=True)
+        finally:
+            os.close(watched)
+        self.opened.append(self)
         while time.monotonic() - began < 60:
             try:
                 self.get("/health")
@@ -59,6 +85,12 @@ class BridgeProcess:
         if self.process and self.process.poll() is None:
             os.killpg(self.process.pid, signal.SIGKILL if hard else signal.SIGTERM)
             self.process.wait(20)
+        self._hang_up()
+
+    def _hang_up(self) -> None:
+        if self.lifeline is not None:
+            os.close(self.lifeline)
+            self.lifeline = None
 
     def request(self, method: str, path: str, body: dict | None = None):
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method=method, headers={"content-type": "application/json"},
