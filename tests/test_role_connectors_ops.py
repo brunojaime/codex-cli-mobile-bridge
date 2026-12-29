@@ -149,6 +149,18 @@ def test_github_a_failure_of_main_is_not_buried_by_other_branches(tmp_path) -> N
     assert [f["enlace"] for f in data["repos"][0]["fallas"] if f["rama"] == "main"] == ["https://g/a", "https://g/b"]
 
 
+def test_github_names_the_broken_step_and_tells_a_run_that_never_started(tmp_path) -> None:
+    runs = [{"name": n, "head_branch": "main", "status": "completed", "conclusion": "failure", "created_at": iso(hours=h), "html_url": f"https://github.com/b/uno/actions/runs/{h}"}
+            for h, n in enumerate(("Sin máquina", "Rota", "Sin detalle"), 1)]
+    jobs = {"/runs/1/jobs": (200, {"jobs": [{"conclusion": "failure", "runner_id": 0, "steps": []}]}),
+            "/runs/2/jobs": (200, {"jobs": [{"conclusion": "success", "runner_id": 5, "steps": [{"name": "Build", "conclusion": "success"}]},
+                                            {"conclusion": "failure", "runner_id": 6, "steps": [{"name": "npm ci", "conclusion": "success"}, {"name": "npm test", "conclusion": "failure"}]}]}),
+            "/runs/3/jobs": (500, None)}
+    http = Routes({**jobs, **github(**{"/uno/actions/runs": (200, {"workflow_runs": runs})}).routes})
+    fails = hub(tmp_path, ops.GitHubConnector({}, http, now, lambda: "gh")).read("github", {})["datos"]["repos"][0]["fallas"]
+    assert [(f.get("no_arranco"), f.get("paso")) for f in fails] == [(True, None), (None, "npm test"), (None, None)]
+
+
 def test_github_recent_changes_pulls_and_failures(tmp_path) -> None:
     http = github()
     h = hub(tmp_path, ops.GitHubConnector({}, http, now, lambda: "gh"))

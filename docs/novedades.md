@@ -46,6 +46,8 @@ Un conector sin permiso se programa igual, con respuestas simuladas. Cuando se c
 - **Máquina apagada:** al volver lee desde la última lectura buena (correo, grupos, Mercado Pago, WhatsApp, GitHub).
 - **WhatsApp automático:** un número sin nombre que sólo mandó mensajes ilegibles (`[unsupported]`, como los de una telefónica) queda en el
   registro: no se avisa, no queda abierto ni va al resumen. Con nombre, con una foto o audio, o si alguna vez escribió algo legible, se avisa.
+- **Comprobaciones de GitHub:** una falla de la rama principal dice qué paso la rompió. Si GitHub nunca le dio una máquina (facturación), queda como
+  `no_arranco` en la lectura y no se avisa ni figura pendiente: no se probó nada.
 - **Sin contenido guardado:** el detector guarda huellas; la bandeja guarda una línea limpia (sin correos, teléfonos, enlaces
   ni números largos), borra el detalle a los 7 días y la fila a los 60. Archivos 0600.
 - **Modelo:** Haiku, sin herramientas ni claves, sesión vacía y con tope por día (120 llamadas o 400.000 tokens). Sin novedades de
