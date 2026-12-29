@@ -42,6 +42,10 @@ IN_QUEUE = ("lista", "corriendo", "en_pausa")                              # Est
 BLOCKED = re.compile(r"verify (?:that )?you are|are you a (?:human|robot)|just a moment|attention required|access denied|captcha|enable javascript|security check|"
                      r"under maintenance|be right back|temporarily unavailable|mantenimiento|volvemos (?:pronto|enseguida)", re.I)
 FAILS_TO_TELL = 3
+READER = "2"                                                              # Sube cuando cambia cómo se arma el título de una página: ver Radar._known.
+ANCHOR = re.compile(r"\{#[\w:.-]{1,200}\}\s*$")                             # «## December 22, 2026 {#12-22-2026}»
+POINT, NOT_MORE = re.compile(r" *[-*] +(\S.*)"), re.compile(r"\s*(?:$|#|>|\||```|~~~|[-*+] |\d{1,3}[.)] |[-=*_]{3,}\s*$)")
+THREAD = re.compile(r"(?:Thread|Tema|Hilo) (['\"‘“])(.+)['\"’”]", re.I)    # Así nombran los foros a un tema en «lo más visto».
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 AGENT = "Mozilla/5.0 (compatible; lector-de-novedades/1.0)"
 
@@ -149,31 +153,60 @@ def _text(value: str | None) -> str:
 
 
 class _Outline(HTMLParser):
-    """Títulos y puntos de lista, en una sola recorrida."""
+    """Títulos y puntos de lista, en una sola recorrida. Lo dibujado con letras (la inicial de un avatar) es una imagen, no texto."""
 
     def __init__(self) -> None:
         super().__init__()
         self.titles: list[str] = []
         self.points: list[str] = []
-        self._into, self._words = None, []
+        self.before: dict[str, str] = {}  # Texto → cómo se leía contando las imágenes.
+        self._into, self._words, self._all, self._image, self._deep = None, [], [], "", 0
 
     def _cut(self) -> None:
         if self._into is not None:
-            self._into.append(" ".join(" ".join(self._words).split()))
-        self._into, self._words = None, []
+            text, whole = (" ".join(" ".join(words).split()) for words in (self._words, self._all))
+            self._into.append(text)
+            if whole != text:
+                self.before[text] = whole
+        self._into, self._words, self._all, self._image, self._deep = None, [], [], "", 0
 
     def handle_starttag(self, tag, attrs) -> None:
         if tag in ("h1", "h2", "h3", "h4", "li"):
             self._cut()
             self._into = self.points if tag == "li" else self.titles
+        elif self._image:
+            self._deep += tag == self._image
+        elif tag != "img" and dict(attrs).get("role") == "img":
+            self._image, self._deep = tag, 1
 
     def handle_endtag(self, tag) -> None:
         if tag in ("h1", "h2", "h3", "h4", "li"):
             self._cut()
+        elif tag == self._image:
+            self._deep -= 1
+            if not self._deep:
+                self._image = ""
 
     def handle_data(self, data) -> None:
         if self._into is not None:
-            self._words.append(data)
+            self._all.append(data)
+            if not self._image:
+                self._words.append(data)
+
+
+def _points(page: str) -> list[tuple[str, str]]:
+    """Los puntos de un Markdown, enteros aunque ocupen varios renglones, y su primer renglón."""
+    found: list[list[str]] = []
+    more = False
+    for line in page.split("\n"):
+        point = POINT.match(line)
+        if point:
+            found.append([point[1]])
+        elif more and not NOT_MORE.match(line):
+            found[-1].append(line)
+            continue
+        more = bool(point)
+    return [(" ".join(lines), lines[0]) for lines in found]
 
 
 def parse(kind: str, name: str, body: bytes) -> list[dict]:
@@ -189,16 +222,35 @@ def parse(kind: str, name: str, body: bytes) -> list[dict]:
             raise ValueError("demasiado grande")
         outline = _Outline()
         outline.feed(page)
-        titles, points = outline.titles, outline.points
+        titles, points, before = outline.titles, outline.points, outline.before
         if not titles:
             page = re.sub(r"\]\([^)(\n]{0,1500}\)", "]", html.unescape(page.partition("<pre")[2].partition(">")[2] or page))
-            points = [_text(t) for t in re.findall(r"^ *[-*] +(\S.*)$", page, re.M)]
+            points = []
+            for whole, first in _points(page):
+                points.append(_text(whole))
+                if whole != first:
+                    first = _text(first)
+                    before[points[-1]] = first if len(first) >= 40 else ""  # Tan corto, no se guardaba.
             # El título suele ser sólo una fecha: va con lo primero que dice abajo.
-            titles = [" ".join(_text(f"{head}: {body}" if body.strip() else head).split())[:200] for head, body in re.findall(r"^#{1,4} +(\S.*)\n((?:(?!#|\s*[-*] ).*\n?){0,6})", page, re.M)]
+            titles = []
+            for head, body in re.findall(r"^#{1,4} +(\S.*)\n((?:(?!#|\s*[-*] ).*\n?){0,6})", page, re.M):
+                old, text = (" ".join(_text(f"{h}: {body}" if body.strip() else h).split())[:200] for h in (head, ANCHOR.sub("", head)))
+                titles.append(text)
+                if old != text:
+                    before[text] = old
         lines = [t for t in titles if len(t) > 8] + [t for t in points if len(t) >= 40]
         if len(lines) < 12 and any(BLOCKED.search(t) for t in titles[:3] + lines[:3]):
             raise ValueError("devolvió una página de bloqueo o mantenimiento")
-        found = [{"key": plain(t)[:300], "title": t, "url": "", "at": None, "detail": ""} for t in dict.fromkeys(lines)]
+        items: dict[str, dict] = {}
+        for line in lines:
+            thread = THREAD.fullmatch(line)
+            text = thread[2] if thread else line
+            # Lo que no entra en el título va al detalle: ahí puede estar cuándo vence.
+            item = {"key": plain(text)[:300], "title": text, "url": "", "at": None, "detail": text[190:].partition(" ")[2][:600] if len(text) > 200 else ""}
+            if text != line or line in before:
+                item["before"] = plain(before.get(line, line))[:300]
+            items.setdefault(item["key"], item)
+        found = list(items.values())
     else:
         if b"<!ENTITY" in body.replace(b"\0", b""):
             raise ValueError("XML con entidades")
@@ -333,6 +385,7 @@ class Radar:
                         self._db.execute("UPDATE sources SET last_try=?, fails=fails+1, error=? WHERE id=?", (iso(now), error, source["id"]))
                         continue
                     first = not source["last_ok"]
+                    moved = not first and self._meta(f"lector:{source['id']}") != READER
                     for item in items[:1000]:
                         key = mark(source["id"], item["key"])
                         title = clean(item["title"], 200)
@@ -340,10 +393,12 @@ class Radar:
                             continue
                         # La primera vez, lo viejo es punto de partida y no novedad. Lo que intenta dar órdenes no pasa.
                         old = (first and not (item["at"] and now - item["at"] <= LATE)) or (item["at"] and now - item["at"] > timedelta(days=30))
+                        old = old or moved and self._known(source["id"], item)
                         state = SEEN if old or is_suspicious(f"{title} {item['detail']}") else NEW
                         self._db.execute("INSERT INTO items VALUES(?,?,?,?,?,?,?,?)", (key, source["id"], title, item["url"], iso(item["at"]) if item["at"] else None, clean(item["detail"], 400), iso(now), state))
                         if state == NEW:
                             fresh.append(title)
+                    self._meta(f"lector:{source['id']}", READER)
                     self._db.execute("UPDATE sources SET last_try=?, last_ok=?, fails=0, error=NULL WHERE id=?", (iso(now), iso(now), source["id"]))
                 self._wake(now)
                 out = {"leidas": len(due) - len(failed), "no_leidas": failed, "nuevas": len(fresh), "ejemplos": fresh[:8]}
@@ -351,10 +406,20 @@ class Radar:
             self._tell_broken()
             return out
 
+    def _known(self, source: str, item: dict) -> bool:
+        """La primera lectura después de cambiar el lector: lo que ya estaba, o no se podía leer bien, es punto de partida y no novedad."""
+        if "before" not in item:
+            return False
+        old = item["before"]
+        return not old or old.endswith(item["key"]) or THREAD.fullmatch(old) is not None or self._has(source, old)
+
+    def _has(self, source: str, key: str) -> bool:
+        return self._db.execute("SELECT 1 FROM items WHERE id=?", (mark(source, key),)).fetchone() is not None
+
     def _stranger(self, source: str, items: list[dict]) -> bool:
         """Una página que no conserva nada de lo leído antes es otra página: un bloqueo, un error o un rediseño. Volver a sumarla la acepta."""
         before = self._db.execute("SELECT COUNT(*) FROM items WHERE source=?", (source,)).fetchone()[0]
-        return before >= 3 and not any(self._db.execute("SELECT 1 FROM items WHERE id=?", (mark(source, i["key"]),)).fetchone() for i in items)
+        return before >= 3 and not any(self._has(source, k) for i in items for k in (i["key"], i.get("before")) if k)
 
     def _wake(self, now: datetime) -> None:
         """Lo que se observa vuelve cuando llega su fecha."""

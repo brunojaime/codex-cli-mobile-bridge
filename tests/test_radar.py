@@ -333,3 +333,76 @@ def test_adding_a_healthy_source_again_hides_nothing(tmp_path):
     d.web["https://a.dev/n"] = page("Novedad número dos", "Novedad número uno")
     d.clock[0] += timedelta(days=1)
     assert d.radar.read()["ejemplos"] == ["Novedad número dos"]
+
+
+LONG = """# Notes
+
+## December 22, 2026 {#12-22-2026}
+
+*   **Agent templates, stateful managed agents, and `base_environment`
+    deprecation (effective January 15, 2027)**: Released versioned
+    [Agent templates](/docs/custom-agents#agent-templates).
+
+    Another paragraph.
+*   A second point that is long enough to be kept as news
+## December 18, 2026 {#12-18-2026}
+"""
+
+
+def test_a_point_of_several_lines_arrives_whole_with_its_deadline_and_the_date_of_its_title(tmp_path):
+    d = radar(tmp_path)
+    d.radar.add_source(name="Web", kind="html", url="https://a.dev/n")
+    d.web["https://a.dev/n"] = b"## December 1, 2026 {#12-01-2026}\n\n* A second point that is long enough to be kept as news\n"
+    d.radar.read()
+    d.clock[0] += timedelta(days=1)
+    d.web["https://a.dev/n"] = LONG.encode()
+    d.radar.read()
+    assert {i["title"] for i in d.radar.pending()} == {
+        "December 22, 2026", "December 18, 2026",
+        "Agent templates, stateful managed agents, and base environment deprecation (effective January 15, 2027) : Released versioned Agent templates ."}
+
+
+def test_what_does_not_fit_in_the_title_goes_to_the_detail():
+    item = parse("html", "x", f"## Cambios de hoy\n\n- {'palabra ' * 30}\n  se retira el 15 de enero de 2027\n".encode())[1]
+    assert item["detail"].endswith("se retira el 15 de enero de 2027") and len(item["title"]) > 200
+
+
+def row(who, title):
+    return f"<li><a class='avatar'><span role='img' aria-label='{who}'>{who[0]}</span></a> <a>{title}</a><ul><li>Latest: {who}</li></ul></li>"
+
+
+TRAILER, DAMPERS = "Designed this trailer before AI could design anything. Could AI do it today?", "Are these real Roland OEM dampers or a copy?"
+
+
+def test_a_forum_topic_is_the_same_whoever_answers_last(tmp_path):
+    d = radar(tmp_path)
+    d.radar.add_source(name="Foro", kind="html", url="https://f.dev/")
+    head = "<h3>Latest posts</h3>"
+    d.web["https://f.dev/"] = (head + row("Pat", TRAILER)).encode()
+    d.radar.read()
+    d.clock[0] += timedelta(days=1)
+    d.web["https://f.dev/"] = (head + row("Sam", TRAILER) + row("Eve", DAMPERS) + f"<li><img role='img' src='x'> <a>Thread '{TRAILER}'</a></li>").encode()
+    assert d.radar.read()["ejemplos"] == [DAMPERS]
+
+
+def test_changing_the_reader_does_not_bring_back_what_was_already_published(tmp_path):
+    d = radar(tmp_path)
+    path = tmp_path / "radar.sqlite3"
+
+    def before(name, url, *titles):  # Como lo guardaba el lector anterior.
+        source = d.radar.add_source(name=name, kind="html", url=url)["id"]
+        with sqlite3.connect(path) as db:
+            for t in titles:
+                db.execute("INSERT INTO items VALUES(?,?,?,'',NULL,'',?,'vista')", (tech.mark(source, tech.plain(t)[:300]), source, t, NOW.isoformat()))
+            db.execute("UPDATE sources SET last_ok=? WHERE id=?", ((NOW - timedelta(days=1)).isoformat(), source))
+
+    before("Cambios", "https://a.dev/n", "December 22, 2026 {#12-22-2026}", "**Agent templates, stateful managed agents, and `base_environment`", "Otra cosa vieja que ya no figura en la página")
+    before("Foro", "https://f.dev/", "Latest posts", f"P {TRAILER}", "Otra cosa vieja que ya no figura")
+    d.web["https://a.dev/n"] = LONG.replace("*   A second", "*   A brand new second").encode()
+    d.web["https://f.dev/"] = ("<h3>Latest posts</h3>" + row("Sam", TRAILER)).encode()
+    out = d.radar.read()
+    assert out["no_leidas"] == [] and sorted(out["ejemplos"]) == ["A brand new second point that is long enough to be kept as news", "December 18, 2026"]
+    # Pasada esa primera vez, lo que entra es novedad como siempre.
+    d.web["https://f.dev/"] = ("<h3>Latest posts</h3>" + row("Sam", TRAILER) + row("Eve", DAMPERS)).encode()
+    d.clock[0] += timedelta(days=1)
+    assert d.radar.read()["ejemplos"] == [DAMPERS]

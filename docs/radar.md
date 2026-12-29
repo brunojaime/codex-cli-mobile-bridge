@@ -11,6 +11,9 @@ fichas para probar ─ de a tres ───────────────�
 
 - **Diaria:** a partir de las 6. RSS, Atom, publicaciones de GitHub, npm, PyPI o títulos de una página. La primera lectura de una
   fuente es punto de partida: sólo cuenta como nuevo lo de los últimos 7 días. Sin novedades, no hay trabajo ni gasto.
+- **Páginas (`html`):** un punto de Markdown entra entero aunque ocupe varios renglones, y lo que no cabe en el título va al detalle. La inicial
+  de un avatar no es texto: el tema de un foro es el mismo responda quien responda. Si cambia cómo se arma un título, subir `READER` en
+  `radar.py`: en la primera lectura de cada fuente, lo ya publicado es punto de partida y no novedad.
 - **Fuente caída:** figura en `fuentes_no_leidas` con el motivo y se reintenta al otro día. A la tercera, avisa. Una respuesta sin
   ítems también es «no leída».
 - **Semanal abierta:** sólo si la [búsqueda propia](busqueda.md) está apagada: encendida, explora ella y le suma fuentes al radar. Parte de necesidades. El Bridge rechaza la entrega si menos de un tercio de las búsquedas es exploración libre, si
