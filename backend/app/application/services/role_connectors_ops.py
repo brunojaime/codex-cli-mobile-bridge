@@ -366,7 +366,7 @@ class GitHubConnector(Keyed):
     MAX_REPOS, RUNS = 20, 50
     # Sólo GET, y sólo estas formas.
     _PATHS = re.compile(
-        r"/(user/repos|search/issues|repos/[\w.-]+/[\w.-]+(/(activity|pulls|commits|branches|actions/runs))?)(\?.*)?")
+        r"/(user/repos|search/issues|repos/[\w.-]+/[\w.-]+(/(activity|pulls|commits|branches|actions/runs(/\d+/jobs)?))?)(\?.*)?")
     _KINDS = {"push": "cambios subidos", "force_push": "historia reescrita", "branch_creation": "rama nueva",
               "branch_deletion": "rama borrada", "pr_merge": "PR unido", "merge_queue_merge": "PR unido"}
 
@@ -424,7 +424,23 @@ class GitHubConnector(Keyed):
                 worked.add(key)
             elif r.get("conclusion") in {"failure", "timed_out", "startup_failure"}:
                 failed.append(self._run(r) | {"despues_anduvo": key in worked})
-        return failed[:10] + [f for f in failed[10:] if f["rama"] == main and not f["despues_anduvo"]][:2]
+        shown = failed[:10] + [f for f in failed[10:] if f["rama"] == main and not f["despues_anduvo"]][:2]
+        return [f | self._why(token, path, f) if f["rama"] == main and not f["despues_anduvo"] else f for f in shown]
+
+    def _why(self, token: str, path: str, failure: dict) -> dict:
+        """Qué paso la rompió. «no_arranco»: GitHub nunca le dio una máquina (por ejemplo, por la facturación) y no se probó nada."""
+        run = re.search(r"/runs/(\d+)$", str(failure.get("enlace") or ""))
+        if not run:
+            return {}
+        try:
+            jobs = self._get(token, f"{path}/{run[1]}/jobs", per_page=100)["jobs"]
+            broken = [j for j in jobs if j.get("conclusion") in {"failure", "timed_out"}]
+            if broken and not any(j.get("steps") or j.get("runner_id") for j in broken):
+                return {"no_arranco": True}
+            step = next((s["name"] for j in broken for s in j.get("steps") or [] if s.get("conclusion") in {"failure", "timed_out"}), None)
+        except (ConnectorError, BadQuery, KeyError, TypeError):
+            return {}  # Sin el detalle, la falla se avisa igual.
+        return {"paso": step} if step else {}
 
     def _changes(self, token: str, repo: str, since: datetime, warnings: list[str]) -> list[dict]:
         rows = self._get(token, f"/repos/{self._owner}/{repo}/activity", per_page=100,
