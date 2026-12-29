@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -24,12 +25,12 @@ _OUTSIDE = ("/usr/bin/open", "/usr/bin/osascript", "/usr/bin/security", "/bin/la
 def profile(roots: list[str], tmp: str, *, web: bool = False) -> str:
     """La caja (``sandbox-exec``). ``web``: con red y sin nada más; la usa sólo ``ver-web``."""
     where = lambda paths: " ".join(f"(subpath {json.dumps(p)})" for p in paths)  # noqa: E731
-    home = os.path.realpath(os.path.expanduser("~"))
+    homes = sorted({os.path.realpath(os.path.expanduser("~")), os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)})
     return "\n".join([
         "(version 1)", "(allow default)", "" if web else "(deny network*)", "(deny appleevent-send)",
         "(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\") (global-name \"com.apple.coreservices.launchservicesd\"))",
         "(deny file-write*)", f"(allow file-write* {where([tmp])} (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (subpath \"/dev/fd\"))",
-        f"(deny file-read* {where([home, '/Volumes', '/private/tmp', '/private/var/folders'])})", f"(allow file-read* {where([*roots, tmp])})", f"(allow file-read-metadata {where([home])})",
+        f"(deny file-read* {where([*homes, '/Volumes', '/private/tmp', '/private/var/folders'])})", f"(allow file-read* {where([*roots, tmp])})", f"(allow file-read-metadata {where(homes)})",
         f"(deny process-exec {' '.join(f'(literal {json.dumps(p)})' for p in _OUTSIDE)})"])
 
 
