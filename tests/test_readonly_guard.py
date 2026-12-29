@@ -18,7 +18,7 @@ needs_box = pytest.mark.skipif(not guard.available(), reason="la caja es de macO
 def desk(tmp_path):
     root, tmp = tmp_path / "proyecto", tmp_path / "mesa"
     root.mkdir(), tmp.mkdir()
-    (root / "a.txt").write_text("hola")
+    (root / "a.txt").write_text("hola\n")
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     return {"roots": [os.path.realpath(root)], "tmp": os.path.realpath(tmp), "hosts": ["panaderia.nienfos.com"]}
 
@@ -39,7 +39,7 @@ def test_it_can_read_and_try_things_in_its_own_corner(desk):
     "open -a Calculator", "security list-keychains", "osascript -e 'say 1'", "bash -c 'echo x > a.txt'", "python3 -c \"open('a.txt','w')\"", "exit 0; true' ; rm a.txt ; '"])
 def test_it_cannot_write_go_out_or_look_elsewhere(desk, command):
     done = run(desk, command)
-    assert (done.returncode != 0 or not done.stdout) and (Path(desk["roots"][0]) / "a.txt").read_text() == "hola"
+    assert (done.returncode != 0 or not done.stdout) and (Path(desk["roots"][0]) / "a.txt").read_text() == "hola\n"
 
 
 @pytest.mark.parametrize("command,ok", [

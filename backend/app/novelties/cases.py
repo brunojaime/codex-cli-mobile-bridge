@@ -381,7 +381,7 @@ class GroupCases:
             for f in (self._fetch(m) if m["kind"] in ("image", "document") else []):
                 shutil.copyfile(f, target := desk / f"{n}-{f.name}")
                 shown.append(f"mensaje {n}: {target}")
-        around = self._rows("SELECT * FROM messages WHERE grp=? AND (case_id IS NULL OR case_id<>?) AND at BETWEEN ? AND ? ORDER BY at LIMIT 20", case["grp"], case["id"],
+        around = self._rows("SELECT * FROM messages WHERE grp=? AND (case_id IS NULL OR case_id<>?) AND at BETWEEN ? AND ? ORDER BY at DESC LIMIT 30", case["grp"], case["id"],
                             iso(parse_at(thread[0]["at"]) - timedelta(hours=12)), iso(self._now()))
         before, works = case["report"] or {}, self._context(client)
         dossier = "\n\n".join(filter(None, [
@@ -390,7 +390,7 @@ class GroupCases:
             "Últimas publicaciones ahí: " + ("; ".join(f"{p['hora']} {str(p.get('detalle') or p.get('tipo') or '')[:120]}" for p in live[:5]) or "no las pude leer") + ".",
             f"El caso: {case['title']} ({case['kind']}).\nMensajes del caso:\n<<<\n" + "\n".join(f"{n}. {_line(m, 4000)}" for n, m in enumerate(thread, 1)) + "\n>>>",
             "Fotos y archivos, para mirarlos con Read:\n" + "\n".join(shown) if shown else "",
-            "Otros mensajes del grupo cerca de ése, por contexto:\n<<<\n" + "\n".join(_line(m) for m in around) + "\n>>>" if around else "",
+            "Otros mensajes del grupo cerca de ése, por contexto:\n<<<\n" + "\n".join(_line(m) for m in reversed(around)) + "\n>>>" if around else "",
             "Trabajos recientes del equipo en este proyecto (puede que ya esté hecho o en marcha; si es así, decilo):\n<<<\n" + "\n".join(works) + "\n>>>" if works else "",
             f"Ya lo habías relevado y después escribieron algo más. Lo anterior:\n<<<\n{json.dumps(before, ensure_ascii=False)}\n>>>\nActualizalo con lo nuevo." if before.get("accion") else "",
         ]))

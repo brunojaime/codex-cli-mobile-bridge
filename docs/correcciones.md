@@ -52,6 +52,8 @@ El sí de Bruno pasa por la misma barrera 409 de siempre. El no queda guardado: 
 mover plata, publicar en tiendas y dar órdenes por la API en nombre de Bruno. Vale aunque el chat no pida permisos. Mira el comando escrito, no lo que hace por dentro un programa: es
 un freno más, no el único. Un mensaje de Bruno en ese chat no lo lleva. Sólo existe con Claude, no con Codex.
 
+Si la falla toca un [caso de un grupo de cliente](grupos-clientes.md) abierto, no se corrige sola: espera el OK de Bruno en ese caso.
+
 ## Topes
 
 | Qué | Valor | Clave |

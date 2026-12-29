@@ -10,6 +10,15 @@ This integration uses the unofficial WhatsApp Web protocol through Baileys. It
 must not be used for bulk messaging, unsolicited contact, or automated replies.
 WhatsApp may invalidate the session or change the protocol at any time.
 
+## Approved replies to a client group
+
+The only text that reaches a client group is one Bruno approved with a vote in his direct chat (`src/group-replies.mjs`,
+`docs/grupos-clientes.md`). `POST /api/respuestas` leaves a text to show him, `POST /api/respuestas/retirar` withdraws it and
+`GET /api/respuestas` says what happened. All three need the outbound key, and none of them can approve.
+
+`deploy/sumar-respuestas.py <index.mjs>` adds the wiring to a deployed `index.mjs` that differs from this repository. It stops
+without writing when it does not recognise the file.
+
 ## Runtime
 
 - Node.js 20 or newer (Batata uses the NVM-managed Node 22 runtime).
