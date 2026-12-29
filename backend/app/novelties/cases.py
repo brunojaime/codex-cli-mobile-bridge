@@ -435,12 +435,17 @@ class GroupCases:
             # Repetir la entrega después de un corte no avisa dos veces: la novedad es la misma.
             self._notify({"source": SOURCE, "open": None, "items": [{
                 "uid": notice, "role": "encargado", "level": URGENT, "topic": f"casos:{case['id']}", "app": client["app"], "at": case["created"],
-                "title": f"{self._who(case)}, en {client['nombre']}: {report['pide']}", "detail": " ".join(filter(None, [report["encontre"], report["solucion"]]))}]})
+                "title": f"{self._opening(case)}: {report['pide']}", "detail": " ".join(filter(None, [report["encontre"], report["solucion"]]))}]})
             self._set(case["id"], told_at=iso(self._now()), notice=notice)
 
     def _who(self, case: dict) -> str:
         names = list(dict.fromkeys(m["who"] for m in self._thread(case["id"]) if not m["team"]))
         return " y ".join(names[:2]) or "El cliente"
+
+    def _opening(self, case: dict) -> str:
+        """Quién y en qué grupo, sin repetir el nombre si el pedido ya arranca con él."""
+        who, group = self._who(case), self._client(case["grp"])["nombre"]
+        return group if (case["report"] or {}).get("pide", "").casefold().startswith(who.casefold()) else f"{who}, en {group}"
 
     def of_notice(self, notice: str) -> dict | None:
         found = self._peek("SELECT * FROM cases WHERE notice=?", notice)

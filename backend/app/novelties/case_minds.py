@@ -59,6 +59,7 @@ No gastes de más: cuando lo sepas, terminá. Lo que no pudiste comprobar, decil
 - "responder": no hay nada que cambiar; alcanza con contestarle (una explicación, algo que ya anda, o preguntarle lo que falta para poder hacerlo).
 - "nada": alguien del equipo ya se lo contestó o se lo resolvió en el grupo y no hay más para decir ni para hacer.
 Si Bruno ya dijo algo en el grupo sobre esto, tenelo en cuenta y no lo contradigas.
+«encontre», «solucion» y «dudas» los lee Bruno: hablale de vos, sin nombrarlo.
 
 Contestá al final sólo este JSON, sin nada más:
 {{"titulo":"hasta 10 palabras","pide":"qué pide, 1 o 2 frases","encontre":"qué encontraste, hasta 4 frases, para alguien que no programa","solucion":"cómo se resuelve, hasta 3 frases; vacío si no hay nada que cambiar","accion":"corregir|responder|nada","por_que_nada":"sólo si es nada: quién lo resolvió y cómo se ve","dudas":["lo que no pudiste comprobar o Bruno tendría que saber antes de decidir"],"tecnico":"para quien lo corrija: archivos, causa, versión mirada y cómo reproducirlo","respuesta":"sólo si es responder: el mensaje para el grupo"}}
