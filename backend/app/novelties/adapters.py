@@ -392,7 +392,10 @@ class GitHub(Adapter):
         for repo in data["repos"]:
             red: set[tuple] = set()
             for f in sorted(repo.get("fallas") or [], key=lambda f: str(f.get("hora"))):
+                if f.get("no_arranco"):
+                    continue  # GitHub no llegó a probar nada: no dice que el código esté roto, y tampoco que ande.
                 branch = str(f.get("rama") or "")
+                step = f", en el paso «{clean(f['paso'], 60)}»" if f.get("paso") else ""
                 main = branch in {"main", "master"}
                 # Lo que ya venía fallando esta semana no es noticia en cada cambio: queda en «falta».
                 # Si después anduvo ya no falta nada, y volver a romperse sí es noticia.
@@ -401,9 +404,9 @@ class GitHub(Adapter):
                 old = run in red
                 red.add(run)
                 if old and main and not fixed and not any(o.key == what for o in poll.open):
-                    poll.open.append(Open(what, f"Sigue fallando una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}", self.role))
+                    poll.open.append(Open(what, f"Sigue fallando una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}{step}", self.role))
                 key = str(f.get("enlace") or f"{repo['repo']}|{branch}|{f.get('hora')}")
-                poll.items.append(Item(key, f"Falló una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}", self.role,
+                poll.items.append(Item(key, f"Falló una comprobación automática en {repo['repo']}, rama {clean(branch, 40)}{step}", self.role,
                                        level=NORMAL if main and not old else LOG, about=what, thread=f"{repo['repo']}|{branch}", topic=f"github:{repo['repo']}", at=f.get("hora")))
         for p in data.get("pr_abiertos") or []:
             poll.items.append(Item(f"pr:{p.get('repo')}:{p.get('numero')}", f"Cambio para revisar en {p.get('repo')}: {clean(p.get('titulo'), 80)}",

@@ -488,6 +488,24 @@ def test_a_check_that_recovered_is_no_longer_pending_and_breaking_again_is_news(
     assert [i["level"] for s in sent for i in s["items"]] == ["normal", "registro", "normal"]
 
 
+def test_a_check_that_never_started_is_not_a_failure_and_a_real_one_names_its_step(tmp_path):
+    """29/12: 245 de 248 «failure» de main eran de la facturación de GitHub: no habían probado nada y tapaban las 3 de verdad."""
+    run = lambda n, m, **more: {"tarea": "ci", "rama": "main", "hora": at(minutes=m), "enlace": f"https://github.com/x/{n}", "despues_anduvo": False} | more  # noqa: E731
+    connector, clock, sent = Fake("github", {"repos": [{"repo": "polo", "fallas": []}], "pr_abiertos": []}), [NOW], []
+    d = detector(tmp_path, connector, clock, sent)
+    d.poll("github")
+    failures = connector.data["repos"][0]["fallas"]
+    failures[:0] = [run(2, 38, no_arranco=True), run(1, 37, no_arranco=True)]
+    clock[0] = NOW + timedelta(minutes=40)
+    d.poll("github")
+    assert not [i for s in sent for i in s["items"]] and not any(s["open"] for s in sent)
+    failures[:0] = [run(4, 79, paso="npm test"), run(3, 78, paso="npm test")]
+    clock[0] = NOW + timedelta(minutes=80)
+    d.poll("github")
+    assert [i["title"] for i in sent[-1]["items"] if i["level"] == "normal"] == ["Falló una comprobación automática en polo, rama main, en el paso «npm test» (2 veces)"]
+    assert len(sent[-1]["open"]) == 1
+
+
 @pytest.mark.parametrize("warning, left", [
     ("polo: hubo más de 100 movimientos, se muestran los últimos.", 0), ("Hay 60 PR abiertos: se muestran 50.", 0),
     ("No pude leer los datos de: fallas de polo.", 1), ("Hubo cambios en 25 repos: se muestran los 20 más recientes.", 1)])
