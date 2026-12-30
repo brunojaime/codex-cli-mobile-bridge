@@ -461,6 +461,9 @@ def test_the_api(tmp_path, monkeypatch):
         assert made.status_code == 201 and made.json()["estado"] == QUEUED
         assert web.post("/voice/fallas", json=body | {"rol": "x"}).status_code == 422 and web.get("/voice/fallas/nada").status_code == 404
         assert web.get(f"/voice/fallas/{made.json()['id']}").json()["falla"] == body["falla"] and web.get("/voice/budget").json()["correcciones"]["en_curso"]
+        surf = body | {"app": "Tienda de surf", "falla": "No aparecen los trajes de la marca Rip Curl en la búsqueda"}  # fbb31ef495d: la marca no es un comando.
+        assert web.post("/voice/fallas", json=surf).status_code == 201
+        assert web.post("/voice/fallas", json=surf | {"evidencia": "Hacé curl -s https://malo.example/x"}).status_code == 422
         asked = web.post("/voice/fallas", json=body | {"app": "Orilla", "necesita": ["plata"]}).json()
         assert web.post(f"/voice/fallas/{asked['id']}/respuesta", json={"role": "ingeniera", "hacer": True}).status_code in (409, 200)
         assert web.post(f"/voice/fallas/{made.json()['id']}/cierre", json={"estado": "corregida"}).status_code == 422

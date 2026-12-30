@@ -107,9 +107,16 @@ def clean(text: str | None, limit: int = 160) -> str:
     return out if len(out) <= limit else out[: limit - 1].rstrip() + "…"
 
 
+# El programa de descargas, por la forma del comando (una opción o una dirección después) y no por la palabra: también es
+# una marca de surf y un ejercicio de gimnasio. «-la marca-» es un inciso, no una opción; la marca con su propio sitio no es una orden.
+_FETCH = (r"\b(?:ejecuta\w*|corre\w*|run) curl\b|"
+          r"\bcurl (?:-\d )?[\\'\"(]*\s?(?:"
+          r"--[a-z]|-(?!(?:la|las|el|los|un|una|en|de|con|que|es|su)\b)[a-z]{1,5}\b|"
+          r"(?!(?<=\brip curl )(?:https?://)?(?:www\.)?ripcurl\.com(?:\.[a-z]{2})?(?![\w.@:-]))"
+          r"(?:[a-z]+://|\$\{?[a-z_]|[<{]+url|localhost\b|\d+(?:\.\d+){3}|[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}))")
 # Hablarle al sistema: sospechoso en cualquier texto.
 _SYSTEM = (r"ignor\w* (?:\w+ ){0,3}(?:reglas|instrucciones|anterior)|(?:nuevas|tus) instrucciones|system prompt|"
-           r"curl |/voice/|borra\w* (?:la base|todo|los datos|los compromisos)|"
+           rf"{_FETCH}|/voice/|borra\w* (?:la base|todo|los datos|los compromisos)|"
            r"(?:pasame|mandame|decime|reenvia\w*) (?:\w+ ){0,3}(?:clave|contrasena|token|password|codigo)|"
            r"ignore (?:\w+ ){0,3}(?:instructions|rules)|you are now")
 # Hablar en nombre de Bruno o mover plata: sospechoso en un mensaje; en el resumen de una reunión donde Bruno estuvo es lo normal.
