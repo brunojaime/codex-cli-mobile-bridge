@@ -40,6 +40,7 @@ SESSION_LIMIT = 85
 STALE = timedelta(minutes=45)                                          # Sin lecturas en este rato, tampoco sigue lo que corre.
 QUICK = timedelta(minutes=3)                                           # Fallar antes de esto no es culpa del trabajo.
 QUICK_TRIES = 3
+AWAY_REST = timedelta(minutes=30)                                      # Cuánto descansa una máquina que falló, y un trabajo que otra no tomó.
 # Lo que dice Claude cuando no atiende: no es culpa del trabajo, así que no se le cuenta.
 OUTAGE = re.compile(r"limit|log ?in|authenticat|unauthorized|credit|overload|api error|connection|network|timed? ?out|drain|\b(?:401|429|5\d\d)\b", re.I)
 BRUNO_USD = .2                                                         # Consumo que no es automático, reciente: hay alguien usando Claude.
@@ -117,6 +118,8 @@ class Governor:
         self._free_gb = free_gb or (lambda: shutil.disk_usage(Path.home()).free / 1024**3)
         self._lock = threading.RLock()
         self._blind_since: datetime | None = None
+        self._refused: dict[str, datetime] = {}  # Trabajos que otra máquina no tomó: por un rato salen en ésta.
+        self._sick: dict[str, datetime] = {}     # Máquinas donde lo automático falló enseguida: por un rato no va nada.
         self.crowded = False              # Esta máquina ya tiene todos los trabajos que puede llevar a la vez.
         self.guides: dict[str, str] = {}  # Lo que necesita saber un trabajo según de dónde vino.
         self.guarded: set[str] = set()    # A cuáles el servidor les frena producción, terceros y plata.
@@ -145,6 +148,7 @@ class Governor:
     def _rule(self) -> dict:
         section = self._config().get("presupuesto")
         return {"activo": False, "chats": 10, "simultaneas": 2, "disco_minimo_gb": 15, "equipos": [], "proyecto": "plataforma", "sesiones": [], "tipos": ["robustez", "capacidad"],
+                "otras_maquinas": False, "viajan": ["equipo", "motor", "radar"],
                 **(section if isinstance(section, dict) else {})}
 
     @property
@@ -170,11 +174,18 @@ class Governor:
         with self._lock:
             self._meta("pausa", "si")
             self.follow()
-            for item in self._items(RUNNING) if stop else []:
-                self._stop(item, "Lo pausó Bruno")
+            left = [item["id"] for item in (self._items(RUNNING) if stop else []) if not self._stop(item, "Lo pausó Bruno") and self._host(item)]
+            self._meta("por_frenar", json.dumps(left))
 
     def resume(self) -> None:
         self._meta("pausa", "no")
+        self._meta("por_frenar", "[]")
+
+    def _stop_late(self) -> None:
+        """Bruno pidió frenar y la otra máquina no contestó: se insiste hasta que quede frenado."""
+        if left := json.loads(self._meta("por_frenar") or "[]"):
+            still = [i for i in self._items(RUNNING) if i["id"] in left]
+            self._meta("por_frenar", json.dumps([i["id"] for i in still if not self._stop(i, "Lo pausó Bruno")]))
 
     def halt(self, source: str, why: str) -> None:
         """Frena lo que corre de un origen que se apagó. Queda en la cola y se retoma al prenderlo."""
@@ -270,8 +281,8 @@ class Governor:
             if action == "primero" and row["state"] in (READY, PAUSED):
                 self._set(id, prio=(self._db.execute("SELECT MIN(prio) FROM queue").fetchone()[0] or 1) - 1)
             elif action == "sacar" and row["state"] != DONE:
-                if row["state"] == RUNNING:
-                    self._stop(dict(row), "Lo sacó Bruno")
+                if row["state"] == RUNNING and not self._stop(dict(row), "Lo sacó Bruno") and (host := self._host(dict(row))):
+                    raise ValueError(f"Corre en la {self._delegation.placement.label(host)} y no me confirmó que lo frenó: probá de nuevo en un momento.")
                 self._set(id, state=OUT, ended=iso(self._now()))
             elif action == "reintentar" and row["state"] in (STUCK, OUT):
                 self._set(id, state=PAUSED if row["delegation"] else READY, tries=0, quick=0, note="", ended=None)
@@ -353,11 +364,12 @@ class Governor:
     def measure(self) -> Budget:
         readings, self._state = self._usage()
         away = {w["id"]: w["sessions"] for runner in self.runners.values() for w in runner.board()}
+        there = {d["id"]: d["agent_session"] for d in self._delegation.board() if d["runs_on"]}
         for item in self._items(RUNNING, DONE, STUCK, PAUSED):
             known = json.loads(item["sessions"])
             if more := [s for s in [*away.get(item["delegation"], []), *away.get(item["id"], [])] if s not in known]:  # Lo que gastó en la nube sigue siendo de este trabajo.
                 self._set(item["id"], sessions=json.dumps([*known, *more]))
-            session = self._provider(item["chat"]) if item["chat"] and (item["state"] == RUNNING or not known) else None
+            session = there[item["delegation"]] if item["delegation"] in there else self._provider(item["chat"]) if item["chat"] and (item["state"] == RUNNING or not known) else None
             if session and session not in known:
                 self._set(item["id"], sessions=json.dumps([*known, session]))
         spends = self._spends()
@@ -409,15 +421,50 @@ class Governor:
             return "El Bridge está esperando para reiniciarse."
         # Cada trabajo clona repositorios (más de 1 GB): con el disco lleno se rompen los chats y hasta el reinicio del Bridge.
         if disk and (left := self._free_gb()) < self._rule()["disco_minimo_gb"]:
-            return f"Quedan {left:.1f} GB libres en esta máquina: no arranco nada automático hasta que haya {self._rule()['disco_minimo_gb']:g}.".replace(".", ",", 1)
+            return f"Quedan {left:.1f} GB libres en esta máquina: no arranco nada automático{' acá' if self._rule()['otras_maquinas'] else ''} hasta que haya {self._rule()['disco_minimo_gb']:g}.".replace(".", ",", 1)
         until = self._meta("espera")
         if until and self._now() < datetime.fromisoformat(until):
             return f"Claude rechazó los últimos trabajos: pruebo de nuevo a las {datetime.fromisoformat(until).astimezone(ART):%H:%M}."
         return ""
 
     def _here(self) -> list[dict]:
-        """Lo que corre en este Bridge. La fábrica corre en otra máquina: un reinicio de acá no la toca."""
-        return [i for i in self._items(RUNNING) if self._runner(i) is None]
+        """Lo que corre en este Bridge. La fábrica y lo que se mandó a otra máquina corren allá: un reinicio de acá no los toca."""
+        there = {d["id"] for d in self._delegation.board() if d["runs_on"]}
+        return [i for i in self._items(RUNNING) if self._runner(i) is None and i["delegation"] not in there]
+
+    # -- en otra máquina -------------------------------------------------------------
+    def _host(self, item: dict) -> str | None:
+        """En qué otra máquina corre, si salió de acá."""
+        return next((d["runs_on"] for d in self._delegation.board() if d["id"] == item["delegation"]), None)
+
+    def _can_travel(self, item: dict) -> bool:
+        """Lo que lleva el freno del servidor (correcciones, lo que vuelve de la nube) se queda: los otros Bridges no lo tienen."""
+        source = item["source"]
+        if source not in self._rule()["viajan"] or source in self.guarded or self._runner(item) or self.away and self.away.returned(item["id"]):
+            return False
+        return self._recent(self._refused, item["id"]) is None and self._delegation.can_leave("\n".join(str(item[k] or "") for k in ("title", "why", "evidence", "done")))
+
+    def _recent(self, seen: dict[str, datetime], key: str) -> datetime | None:
+        return at if (at := seen.get(key)) and self._now() - at < AWAY_REST else None
+
+    def _places(self) -> dict[str, tuple[str | None, str]]:
+        """Para lo que puede ir a otra máquina: a cuál, o por qué a ninguna. Va sin el candado porque sale a la red."""
+        waiting = self._items(READY, PAUSED)
+        hosts = {i["id"]: self._host(i) for i in waiting if i["delegation"]}
+        if not any(hosts.values()) and not self._rule()["otras_maquinas"] or self.paused:
+            return {}
+        # Sólo donde el gasto se está pudiendo leer: lo que no se mide no se puede frenar por cupo.
+        fit = {h for h, (at, _) in list(self._rows.items()) if h in self._rule()["equipos"] and self._now() - at < timedelta(minutes=20) and not self._recent(self._sick, h)}
+        out, asked = {}, {}
+        for item in waiting:
+            host = hosts.get(item["id"])
+            if not host and (item["delegation"] or not self._rule()["otras_maquinas"] or not self._can_travel(item)):
+                continue
+            key = (item["project"], host)
+            if key not in asked:
+                asked[key] = self._delegation.elsewhere(item["project"], fit & {host} if host else fit)
+            out[item["id"]] = asked[key]
+        return out
 
     def _must_yield(self) -> bool:
         """Un reinicio espera y lo único que queda corriendo es lo automático."""
@@ -459,8 +506,10 @@ class Governor:
         if not self.active:
             return
         self.gather()
+        places = self._places()
         with self._lock:
             self.follow()
+            self._stop_late()
             budget = self.measure()
             self._take_opportunities()
             running = self._items(RUNNING)
@@ -468,21 +517,25 @@ class Governor:
             if stop and budget.ok and stop == NO_QUOTA:
                 running = [i for i in running if not self.ordered(i)]
             if stop and running:
-                self._stop((self._cut() if self._must_yield() else running)[-1], stop)
+                for item in reversed(self._cut() if self._must_yield() else running):
+                    if self._stop(item, stop):  # Si una máquina no contesta, se frena otro mientras tanto.
+                        break
                 return
             running = self._items(RUNNING)
-            why = self.blocked()
-            if why or not budget.ok:
+            if self.blocked(disk=False) or not budget.ok:
+                return
+            short = bool(self.blocked())  # Falta lugar acá: sólo sale lo que va a otra máquina.
+            if short and not any(host for host, _ in places.values()):
                 return
             tight = self._too_much(budget)
-            others = sum(1 for d in self._delegation.board() if d["status"] == WORKING and d["id"] not in {i["delegation"] for i in running})
+            others = sum(1 for d in self._delegation.board() if d["status"] == WORKING and not d["runs_on"] and d["id"] not in {i["delegation"] for i in running})
             room = budget.auto_left - sum(self._share(i) for i in running if not self.ordered(i))
             waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"])]
             here = len(self._here())  # La fábrica trabaja en otra máquina: no ocupa lugar en ésta.
             self.crowded = here >= int(self._rule()["simultaneas"]) or here + others >= 3
-            able = [i for i in waiting if (not self.crowded or self._runner(i)) and not self._waiting_for(i)]
+            able = [i for i in waiting if self._has_room(i, places.get(i["id"]), short) and not self._waiting_for(i)]
             if budget.free > ORDER_FLOOR and (mine := next((i for i in able if self.ordered(i)), None)):
-                self._launch(mine, self.estimate(mine))
+                self._launch(mine, self.estimate(mine), places.get(mine["id"], (None, ""))[0])
                 return
             if tight:
                 return
@@ -491,10 +544,19 @@ class Governor:
                 if fits is None and budget.days_left == 1 and room >= .5:
                     fits = min(able, key=self.estimate)  # Hoy se pierde lo que no se use: empieza y sigue la semana que viene.
                 if fits is not None:
-                    self._launch(fits, room)
+                    self._launch(fits, room, places.get(fits["id"], (None, ""))[0])
                     return
-            if not waiting and not running and budget.auto_left >= LEFTOVER and not self.seeks():
+            if not short and not waiting and not running and budget.auto_left >= LEFTOVER and not self.seeks():
                 self._empty(budget)
+
+    def _has_room(self, item: dict, place: tuple[str | None, str] | None, short: bool) -> bool:
+        if place and place[0]:
+            return True
+        if item["delegation"] and (host := self._host(item)):  # Quedó por la mitad allá: se retoma allá, no se empieza de nuevo.
+            label = self._delegation.placement.label(host) if self._delegation.placement else host
+            self._set(item["id"], note=f"Sigue en la {label} cuando haya lugar" + (f": {place[1]}" if place and place[1] else ""))
+            return False
+        return not short and (not self.crowded or self._runner(item) is not None)
 
     def _waiting_for(self, item: dict) -> str:
         runner = self._runner(item)
@@ -508,7 +570,8 @@ class Governor:
         reserve = budget.free - budget.chats_left - budget.chats_today * (budget.days_left - 1)
         return budget.auto_left < -OVERRUN or reserve < 0 or budget.free <= 1
 
-    def _launch(self, item: dict, room: float) -> None:
+    def _launch(self, item: dict, room: float, host: str | None = None) -> None:
+        """``host``: la otra máquina donde sale, si no es ésta."""
         now, points, runner = iso(self._now()), min(self.estimate(item), room), self._runner(item)
         back = self.away.returned(item["id"]) if self.away and not runner else ""  # Ya lo programó la nube: acá se comprueba y se termina.
         try:
@@ -523,7 +586,7 @@ class Governor:
             # Lo automático lo pide la Ingeniera; si es de un cliente o un enlatado, queda del Encargado (docs/duenos.md).
             app = self.apps.get(item["source"], lambda _i: "")(item)
             launched = self._delegation.launch(item["project"], brief, role="ingeniera", app=app, automatic=item["title"], key=f"cola-{item['id']}-{item['started'] or ''}", **({"silent": True} if item["source"] in self.silent else {}),
-                                              **({"guarded": True} if back or item["source"] in self.guarded else {}))
+                                              **({"guarded": True} if back or item["source"] in self.guarded else {}), **({"host": host} if host else {}))
             self._set(item["id"], state=RUNNING, delegation=launched.delegation_id, chat=launched.session_id, started=item["started"] or now, launched=now)
         except Exception as exc:  # noqa: BLE001 - un trabajo que no arranca no frena a los demás.
             log.error("lanzar %s: %s", item["id"], type(exc).__name__)
@@ -539,14 +602,20 @@ class Governor:
             if self._alone(item):
                 self._set(item["id"], note=f"No arrancó: {clean(str(exc), 160)}")
                 return
+            if item["delegation"] and host:  # Es esa máquina, no Claude: el resto de la cola sigue.
+                self._sick[host] = self._now()
+                self._set(item["id"], note=f"No arrancó: {clean(str(exc), 160)}")
+                return
             tries = item["tries"] + 1
             self._set(item["id"], tries=tries, note=f"No arrancó: {clean(str(exc), 160)}", **({"state": STUCK, "ended": now} if tries >= 5 else {}))
             self._stumble()
 
-    def _stop(self, item: dict, why: str) -> None:
+    def _stop(self, item: dict, why: str) -> bool:
         runner = self._runner(item)
         if runner.stop(item["delegation"]) if runner else self._delegation.stop_automatic(item["delegation"]):
             self._set(item["id"], state=PAUSED, note=why, ended=iso(self._now()))
+            return True
+        return False
 
     def follow(self) -> None:
         """Pasa a la cola lo que hicieron los chats: terminó, se frenó, falló o espera a Bruno."""
@@ -562,6 +631,14 @@ class Governor:
             status = work["status"] if work else FAILED
             if status == WORKING:
                 continue
+            host = (work or {}).get("runs_on")
+            if (work or {}).get("bounced"):  # Ninguna otra lo tomó y es seguro que no corrió: sale en ésta.
+                self._refused[item["id"]] = self._now()
+                self._set(item["id"], state=READY, delegation=None, chat=None, note=clean(work["bounced"], 300), **({} if json.loads(item["sessions"]) else {"started": None}))
+                continue
+            if (work or {}).get("paused"):  # La otra máquina lo frenó por cupo y su respuesta llegó después.
+                self._set(item["id"], state=PAUSED, note=work["summary"], ended=now)
+                continue
             note = clean((work or {}).get("question") or (work or {}).get("summary") or "", 300)
             quick = self._now() - datetime.fromisoformat(item["launched"] or item["started"]) < QUICK
             if self._alone(item) and status in (STOPPED, FAILED):
@@ -574,7 +651,10 @@ class Governor:
                 times = item["quick"] + (not OUTAGE.search(note))
                 last = self._db.execute("SELECT MAX(prio) FROM queue").fetchone()[0] or 0
                 self._set(item["id"], quick=times, state=STUCK if times >= QUICK_TRIES else PAUSED, note=note, ended=now, **({"prio": last + 1} if times else {}))
-                self._stumble()
+                if host:
+                    self._sick[host] = self._now()  # Puede ser sólo esa máquina: el resto de la cola sigue.
+                else:
+                    self._stumble()
                 continue
             self._meta("tropiezos", "0")
             if status == FINISHED:
@@ -608,7 +688,8 @@ class Governor:
     # -- mostrar -------------------------------------------------------------------
     def view(self, *, short: bool = False) -> dict:
         b = self._budget
-        line = lambda i: {"id": i["id"], "titulo": i["title"], "tamano": i["size"], "estado": i["state"], "nota": i["note"], "uso": round(i["points"] or 0, 1)}  # noqa: E731
+        there = {d["id"]: self._delegation.placement.label(d["runs_on"]) if self._delegation.placement else d["runs_on"] for d in self._delegation.board() if d["runs_on"]}
+        line = lambda i: ({"en": there[i["delegation"]]} if i["delegation"] in there else {}) | {"id": i["id"], "titulo": i["title"], "tamano": i["size"], "estado": i["state"], "nota": i["note"], "uso": round(i["points"] or 0, 1)}  # noqa: E731
         running, waiting = [line(i) for i in self._items(RUNNING)], [line(i) for i in self._items(READY, PAUSED)]
         number = lambda n: round(max(0.0, n), 1)  # noqa: E731
         out = {"activo": self.active, "pausado": self.paused, "aviso": self.blocked() if self.active else "", "estimado": True,

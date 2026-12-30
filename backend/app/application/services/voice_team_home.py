@@ -157,6 +157,10 @@ class RemoteTeam:
             raise ValueError(f"La {self.label} no aceptó la respuesta.") from None
         return True
 
+    def cancel(self, job_id: str) -> str:
+        """Lo frena y dice cómo quedó."""
+        return self._call("POST", f"/jobs/{urllib.parse.quote(job_id, safe='')}/cancel", {})["status"]
+
     def job(self, job_id: str) -> dict:
         return self._call("GET", f"/response/{urllib.parse.quote(job_id)}")
 
@@ -297,6 +301,7 @@ class TeamSourceSync:
             if receipt["state"] != "accepted" or not receipt.get("job"):
                 continue
             job = team.job(receipt["job"]["job_id"])
+            self._delegation.note_agent(record["id"], job.get("provider_session_id"))
             if job["status"] in {"completed", "failed", "cancelled"}:
                 self._delegation.settle_remote(
                     record["id"], record["remote_submission"], status=job["status"],

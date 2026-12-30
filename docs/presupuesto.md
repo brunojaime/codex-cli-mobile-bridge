@@ -43,7 +43,7 @@ es exacto (la pantalla); **el reparto es una estimación**: cada chat pesa segú
 Cada trabajo lleva motivo, evidencia, tamaño y cuándo está terminado; sin eso no entra. Lo chico que propone el motor de
 oportunidades entra solo. Con poco en la cola y cupo de sobra sale la
 [búsqueda propia](busqueda.md); si está apagada y la cola queda vacía con 2 puntos o más, avisa una vez por día y no inventa nada. El tamaño se estima con el
-promedio de los últimos trabajos iguales. Hasta dos a la vez, tres contando lo que mandó Bruno; la fábrica no cuenta, trabaja en otra máquina. Una falla se reintenta una vez.
+promedio de los últimos trabajos iguales. Hasta dos a la vez, tres contando lo que mandó Bruno; la fábrica y lo mandado a otra máquina no cuentan. Una falla se reintenta una vez.
 
 Una **falla clara** que encontró un agente entra sola y va antes que las mejoras: [correcciones.md](correcciones.md).
 
@@ -53,6 +53,25 @@ chats, los que la prueban y los que la comparan. Va de a uno y sólo si entra en
 no contesta, vale lo último que se supo: una red caída no es un trabajo terminado.
 
 La **revisión de paquetes del SDK**, las **demos de la búsqueda**, las **correcciones de paquetes** y las **pruebas del SDK** pueden programarse en la nube de Claude Code, con su propio tope e interruptor: [nube.md](nube.md).
+
+## En las otras computadoras
+
+Con `"otras_maquinas": true` lo automático que no necesita la Mac sale a la Lenovo o a Batata, aunque acá haya lugar. De fábrica está apagado.
+
+- **Qué viaja:** lo que suma el Equipo, lo del motor de oportunidades y el radar (`viajan`). Se queda lo que nombra iPhone, firma, simuladores, la Mac o una ruta que sólo
+  existe acá (la misma regla de [espacio.md](espacio.md)), y siempre lo que lleva el freno del servidor contra producción, terceros y plata: las **correcciones** y lo que
+  vuelve de la **nube**. Los Bridges de las otras dos no tienen ese freno. También se quedan la **búsqueda** y sus **ideas**: usan las carpetas de los proyectos y `nienfos-uat` de acá.
+- **Topes:** los de `ejecuciones.equipos` (dos en la Lenovo, una en Batata) valen para todo lo mandado desde acá, y en la Lenovo queda un lugar libre para lo que mande
+  Bruno. Además la máquina tiene que responder, tener margen y 25 GB, y tiene que haberse podido leer su gasto en los últimos 20 minutos. Si hay algo de Bruno esperando lugar, sale antes.
+  Lo que corre allá no ocupa los lugares de acá, ni espera ni se corta con un reinicio de este Bridge.
+- **Cupo:** el mismo. Se le cuenta lo que gasta su conversación, leída de los registros de esa máquina, y se frena y se retoma en el mismo chat de allá.
+- **No corre dos veces:** si se pierde la respuesta, insiste con la misma máquina y la misma llave. Sólo si es seguro que no entró vuelve a la cola, y sale en ésta.
+- **Frenarlo:** «pausá lo automático» con frenar, sacarlo de la cola o quedarse sin cupo lo cortan allá. Si esa máquina no contesta, se insiste en cada vuelta hasta que
+  confirme; mientras tanto figura corriendo.
+- **Si allá falla enseguida** (sesión, caída), esa máquina descansa 30 minutos y el resto de la cola sigue.
+- `GET /voice/budget` dice en `en` dónde corre cada uno. Los pedidos llevan la dirección de este Bridge en la red privada en lugar de `127.0.0.1`.
+
+Con el disco de la Mac bajo, sale sólo lo que puede irse. Al apagarlo no sale nada más; lo que ya está allá termina o se retoma allá.
 
 ## Permisos que nadie contesta
 
@@ -75,7 +94,7 @@ POST /voice/budget/cola/{id}/primero|sacar|reintentar ┘
 En `~/.config/codex-bridge/novedades.json`, sin reiniciar:
 
 ```json
-{ "presupuesto": { "activo": true, "chats": 10, "simultaneas": 2, "equipos": ["lenovo", "batata"], "proyecto": "plataforma",
+{ "presupuesto": { "activo": true, "chats": 10, "simultaneas": 2, "equipos": ["lenovo", "batata"], "proyecto": "plataforma", "otras_maquinas": false,
                    "sesiones": [{ "id": "<conversación de Claude>", "chat": "<chat del Bridge>", "desde": "2026-12-23T08:45:00-03:00" }] } }
 ```
 

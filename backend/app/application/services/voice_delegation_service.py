@@ -899,6 +899,11 @@ class DelegationService:
             "updated_at": d["updated_at"],
             "origin_host": d.get("origin_host"),
             "origin_label": d.get("origin_label"),
+            # Para el regulador: en qué otra máquina corre (o está saliendo) lo que se mandó desde acá, con qué conversación, y si está en pausa.
+            "runs_on": (d.get("held") or {}).get("host") or (d.get("origin_host") if d.get("sent") else None),
+            "agent_session": d.get("agent_session"),
+            "paused": bool(d.get("paused")) and d["status"] == STOPPED,
+            "bounced": d.get("bounced") if d["status"] == STOPPED else None,
         }
 
     def get(self, delegation_id: str) -> dict | None:
@@ -949,6 +954,14 @@ class DelegationService:
         return "\n".join(lines)
 
     # -- lanzar / seguir una ejecución -------------------------------------------
+    def _project(self, directory: ProjectDirectory, name: str) -> Project | None:
+        project = directory.by_name(name)
+        if project is None and self._platform_workspace and normalize(name) in {
+            normalize(Path(self._platform_workspace).name), "plataforma", "sdk"
+        }:
+            project = Project(name=Path(self._platform_workspace).name, path=self._platform_workspace)
+        return project
+
     def launch(
         self,
         project_name: str,
@@ -962,21 +975,19 @@ class DelegationService:
         guarded: bool = False,
         app: str | None = None,
         key: str | None = None,
+        host: str | None = None,
     ) -> LaunchResult:
         """``automatic``: el título de un trabajo que lanzó el regulador, no Bruno. Lleva su propio encargo y no avisa de noche.
         ``silent``: tampoco avisa al terminar, porque su resultado se cuenta en otro lado. Si pide una decisión, avisa igual.
         ``guarded``: el servidor le frena producción, terceros y plata.
         ``key``: qué orden es. Con la misma llave no sale dos veces, aunque quien la manda no se haya enterado de que salió.
+        ``host``: en qué otra máquina, si es automática (la que devolvió ``elsewhere``). Si esa máquina no la toma, vuelve al regulador.
         ``role`` es quien la pide; queda a nombre del dueño del tema (``app``: el cliente, el enlatado o «plataforma», si se sabe)."""
         brief = (brief or "").strip()
         if len(brief) < 10:
             raise ValueError("El pedido de la ejecución está vacío: armalo con todo lo acordado.")
         directory = self.directory()
-        project = directory.by_name(project_name)
-        if project is None and self._platform_workspace and normalize(project_name) in {
-            normalize(Path(self._platform_workspace).name), "plataforma", "sdk"
-        }:
-            project = Project(name=Path(self._platform_workspace).name, path=self._platform_workspace)
+        project = self._project(directory, project_name)
         if project is None:
             raise ValueError(f"No encuentro el proyecto «{project_name}».")
         asker = role if role in ROLE_NAMES else DEFAULT_ROLE
@@ -1001,7 +1012,8 @@ class DelegationService:
                 rules=rules,
             )
             now = _iso(self._now())
-            if record:  # Quedó anotada y un corte no la dejó salir: sale ahora, en el mismo chat.
+            if record:  # Quedó anotada y un corte no la dejó salir, o la otra máquina no la tomó: sale ahora, en el mismo chat.
+                record.pop("bounced", None)
                 record.update(status=WORKING, summary=None, created_at=now, updated_at=now)
                 self._mark_seen(data, record["id"])
             else:
@@ -1040,6 +1052,11 @@ class DelegationService:
                 data["delegations"].append(record)
             # Lo automático lo espacia el regulador, que ya mira el disco: acá sólo se reparte lo que pidió Bruno.
             why = self.placement.short("\n".join([brief, *lines])) if self.placement is not None and not automatic else ""
+            if automatic and host and self.placement is not None and not guarded:
+                record["held"] = {"why": f"está saliendo para la {self.placement.label(host)}", "since": now, "brief": brief, "asked": brief, "execution": execution, "host": host,
+                                  "session": None, "tries": int(record.get("bounces") or 0)}
+                self._save(data)
+                return self._launched(record, asker)
             if why:
                 record["held"] = {"why": why, "since": now, "brief": brief, "asked": "\n".join([brief, *lines]), "execution": execution, "host": None, "session": None, "tries": 0}
                 self._save(data)
@@ -1119,9 +1136,13 @@ class DelegationService:
         try:
             chat, submission = there.send(
                 held["host"], key=f"{record['id']}-{held['tries']}", title=getattr(session, "title", None) or clean_request_title(record["request"]),
-                workspace=record["workspace_path"], text=held["execution"], session=held["session"], opened=lambda s: self._hold(record["id"], session=s))
+                workspace=record["workspace_path"], text=held["execution"], session=held["session"], opened=lambda s: self._hold(record["id"], session=s),
+                **({"automatic": True} if record.get("automatic") else {}))
         except Rejected as exc:
             logging.getLogger(__name__).warning("la %s no tomó la ejecución %s: %s", name, record["id"], exc)
+            if record.get("automatic"):
+                self._bounce(record["id"], f"La {name} no lo tomó.")
+                return
             self._hold(record["id"], host=None, session=None, tries=held["tries"] + 1, why=f"la {name} no la tomó; pruebo de nuevo")
             return
         except Unsure:
@@ -1139,6 +1160,81 @@ class DelegationService:
                 self._messages.set_session_archived(session_id=record["session_id"], archived=True)
             except Exception:  # noqa: BLE001 - queda un chat vacío en la lista, nada más.
                 logging.getLogger(__name__).exception("no pude guardar el chat vacío de %s", record["id"])
+
+    # -- lo automático en otra máquina (docs/presupuesto.md) ----------------------------
+    def can_leave(self, text: str) -> bool:
+        """Si ese trabajo se puede hacer en otra máquina. No sale a la red."""
+        return self.placement is not None and self.placement.on and not self.placement.only_here(text)
+
+    def elsewhere(self, project_name: str, hosts: set[str]) -> tuple[str | None, str]:
+        """En cuál de ``hosts`` hay lugar ahora para un trabajo automático, o por qué en ninguna. Sale a la red."""
+        there, project = self.placement, self._project(self.directory(), project_name)
+        if there is None or not there.on or project is None:
+            return None, "no hay otra máquina para eso"
+        with self._lock:
+            if any(d.get("held") and not d.get("automatic") for d in self._load()["delegations"]):
+                return None, "primero sale lo que mandó Bruno"
+        return there.choose(project.path, self._sent_running(), automatic=hosts)
+
+    def _bounce(self, delegation_id: str, why: str) -> None:
+        """Seguro que no corre allá: vuelve al regulador, que lo lanza de nuevo donde haya lugar."""
+        with self._lock:
+            data = self._load()
+            record = self._record(data, delegation_id)
+            if record is None or not record.pop("held", None):
+                return
+            record.update(status=STOPPED, summary=why, bounced=why, bounces=int(record.get("bounces") or 0) + 1, updated_at=_iso(self._now()))
+            self._save(data)
+
+    def note_agent(self, delegation_id: str, provider_session: str | None) -> None:
+        """Qué conversación de Claude es allá: con eso el regulador le cuenta su gasto."""
+        agent = (provider_session or "").rpartition(":")[2]
+        with self._lock:
+            data = self._load()
+            record = self._record(data, delegation_id)
+            if record is not None and agent and record.get("agent_session") != agent:
+                record["agent_session"] = agent
+                self._save(data)
+
+    def _stop_there(self, delegation_id: str, host: str, submission: str) -> bool:
+        with self._lock:  # Si la respuesta se pierde y quedó frenado igual, `settle_remote` sabe que fue por cupo.
+            data = self._load()
+            self._record(data, delegation_id)["stopping"] = submission
+            self._save(data)
+        if self.placement is None or not self.placement.stop(host, submission):
+            return False
+        with self._lock:
+            data = self._load()
+            record = self._record(data, delegation_id)
+            if record.get("remote_submission") == submission:
+                self._paused_there(record)
+                self._save(data)
+            return bool(record.get("paused"))
+
+    def _paused_there(self, record: dict) -> None:
+        record.update(status=STOPPED, summary="En pausa por cupo.", paused=True, stopping=None, remote_submission=None, updated_at=_iso(self._now()))
+
+    def _continue_there(self, record: dict, message: str) -> None:
+        if self.placement is None:
+            raise RuntimeError("no puedo llegar a la otra máquina")
+        turn = int(record.get("turn") or 0) + 1
+        key, refused = f"ejecucion-{record['id']}-sigue-{turn}", ""
+        try:
+            self.placement.resume(record["origin_host"], key=key, session=record["session_id"], text=message)
+        except Rejected as exc:
+            refused = str(exc) or "no lo tomó"
+        except Unsure:
+            pass  # Pudo haber entrado: se lo sigue como corriendo y el seguimiento dice qué pasó.
+        with self._lock:
+            data = self._load()
+            current = self._record(data, record["id"])
+            current["turn"] = turn
+            if not refused:
+                current.update(status=WORKING, paused=False, stopping=None, waits_for=None, question=None, remote_submission=key, updated_at=_iso(self._now()))
+                self._mark_seen(data, record["id"])
+            self._save(data)
+        if refused:
+            raise RuntimeError(f"la {record['origin_label']} no lo tomó: {refused}")
 
     def _hold(self, delegation_id: str, **changes) -> bool:
         """Anota cómo sigue una en cola. ``False`` si ya no estaba (la canceló)."""
@@ -1332,7 +1428,15 @@ class DelegationService:
         with self._lock:
             data = self._synced()
             record = self._record(data, delegation_id)
-            if record is None or not record.get("automatic") or record["status"] != WORKING:
+            if record is None or not record.get("automatic") or record["status"] != WORKING or record.get("held"):
+                return False  # Lo que está saliendo para otra máquina se frena cuando se sepa que entró.
+            there = (record["origin_host"], record["remote_submission"]) if record.get("origin_host") else None
+        if there:  # Fuera del candado: la red puede tardar.
+            return bool(there[1]) and self._stop_there(delegation_id, *there)
+        with self._lock:
+            data = self._synced()
+            record = self._record(data, delegation_id)
+            if record is None or record["status"] != WORKING:
                 return False
             jobs = self._live_jobs(record)
             if not jobs:
@@ -1363,6 +1467,13 @@ class DelegationService:
         return survives is None or not jobs or not all(survives(j.id) for j in jobs)
 
     def continue_automatic(self, delegation_id: str, message: str) -> None:
+        with self._lock:
+            data = self._synced()
+            record = self._record(data, delegation_id)
+            there = dict(record) if record and record.get("automatic") and record.get("origin_host") else None
+        if there:
+            self._continue_there(there, message)
+            return
         with self._lock:
             data = self._synced()
             record = self._record(data, delegation_id)
@@ -1631,7 +1742,7 @@ class DelegationService:
             current = self._record(data, record["id"])
             if current is not None:
                 current.update(
-                    status=WORKING, question=None, remote_submission=key,
+                    status=WORKING, question=None, remote_submission=key, paused=False, stopping=None,
                     updated_at=_iso(self._now()),
                 )
                 self._mark_seen(data, record["id"], role_id=by_role or role)
@@ -1808,6 +1919,10 @@ class DelegationService:
             data = self._load()
             record = self._record(data, delegation_id)
             if record is None or record.get("remote_submission") != submission:
+                return
+            if status == "cancelled" and record.get("stopping") == submission:
+                self._paused_there(record)
+                self._save(data)
                 return
             record["remote_submission"] = None
             record["settled_here"] = _iso(self._now())

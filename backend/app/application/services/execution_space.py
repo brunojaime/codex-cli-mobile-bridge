@@ -2,6 +2,7 @@
 
 - **Al arrancar.** Con lugar, acá, como siempre. Con poco, lo que no necesita esta máquina va a otra de la flota que tenga margen; si
   ninguna puede, la orden queda anotada con el motivo y se vuelve a mirar sola. Nunca se pierde ni sale dos veces.
+- **Lo automático** (docs/presupuesto.md) usa el mismo camino aunque acá haya lugar: lo elige el regulador, con ``choose(automatic=…)``.
 - **Al terminar.** `nienfos-respaldo terminar` borra las copias de ese chat, sólo si está todo en GitHub y nadie más las usa. Las
   condiciones son de ese programa: acá sólo se lo llama.
 """
@@ -34,6 +35,7 @@ READINGS = "~/.local/state/equipos-20261224/estado.json"
 ONLY_HERE = re.compile(
     r"\b(?:iphone|ipad|ios|xcode|testflight|app ?store|apple|simulador(?:es)?|emulador(?:es)?|firma(?:r|do|da)?|mac|macos|launchd|launchagents?|"
     r"bridge ?prod|equipo-prueba)\b")
+_LOCAL = re.compile(r"http://(?:127\.0\.0\.1|localhost):8000\b")
 _PATH = re.compile(r"(?:~|/Users/[\w.-]+|/home/[\w.-]+)/[\w./@+-]+")
 
 
@@ -94,16 +96,23 @@ class Placement:
         return False
 
     # -- ¿en cuál? -----------------------------------------------------------------
-    def choose(self, workspace: str, running: dict[str, int]) -> tuple[str | None, str]:
-        """(máquina, "") o (None, por qué ninguna puede)."""
+    @property
+    def on(self) -> bool:
+        return self._config().get("activo") is not False
+
+    def choose(self, workspace: str, running: dict[str, int], *, automatic: set[str] | None = None) -> tuple[str | None, str]:
+        """(máquina, "") o (None, por qué ninguna puede). ``automatic``: es un trabajo del regulador y sólo valen ésas; donde entran dos o
+        más deja un lugar libre para lo que mande Bruno."""
         config = self._config()
         hosts, fleet, me = self._fleet()
         limits = config.get("equipos") or {}
         readings, why = self._readings(config), []
         for name in fleet.get("order") or []:
             limit = limits.get(name, MORE_AT_ONCE.get(name, AT_ONCE))
-            if name == me or name not in hosts or not limit:
+            if name == me or name not in hosts or not limit or automatic is not None and name not in automatic:
                 continue
+            if automatic is not None:
+                limit = max(1, limit - 1)
             label, seen = fs.label(hosts, name), readings.get(name)
             if seen is None:
                 why.append(f"no sé cómo está la {label}")
@@ -142,7 +151,8 @@ class Placement:
         return fs.label(self._fleet()[0], name)
 
     # -- mandarla --------------------------------------------------------------------
-    def send(self, name: str, *, key: str, title: str, workspace: str, text: str, session: str | None, opened: Callable[[str], None]) -> tuple[str, str]:
+    def send(self, name: str, *, key: str, title: str, workspace: str, text: str, session: str | None, opened: Callable[[str], None],
+             automatic: bool = False) -> tuple[str, str]:
         """La deja en la otra máquina y devuelve (chat, envío a seguir). Repetirlo con la misma ``key`` no la corre dos veces."""
         team = self._team(name)
         if team is None:
@@ -156,9 +166,12 @@ class Placement:
                 raise Rejected(str(exc)) from None
             opened(session)
         root, their_root = (hosts.get(me or "") or {}).get("projects_root"), (hosts.get(name) or {}).get("projects_root")
-        where = (f"Esta ejecución la mandó el Equipo desde la {fs.label(hosts, me)} porque allá falta lugar en el disco. Corre acá, en la "
-                 f"{fs.label(hosts, name)}: lo que diga {root}/… acá está en {their_root}/…, y otras rutas de la {fs.label(hosts, me)} no existen. "
-                 "La dirección http://127.0.0.1:8000/voice/fallas no sirve desde acá: una falla clara de otra app contala al final, en una línea.\n\n")
+        if automatic:
+            where, text = self._about_there(hosts, me, name, text)
+        else:
+            where = (f"Esta ejecución la mandó el Equipo desde la {fs.label(hosts, me)} porque allá falta lugar en el disco. Corre acá, en la "
+                     f"{fs.label(hosts, name)}: lo que diga {root}/… acá está en {their_root}/…, y otras rutas de la {fs.label(hosts, me)} no existen. "
+                     "La dirección http://127.0.0.1:8000/voice/fallas no sirve desde acá: una falla clara de otra app contala al final, en una línea.\n\n")
         parts = _split(where + text)
         for number, part in enumerate(parts, 1):
             submission = f"ejecucion-{key}" + (f"-{number}" if len(parts) > 1 else "")
@@ -167,6 +180,37 @@ class Placement:
                     "Todavía no empieces: contestá sólo «listo» y esperá la que sigue.)\n\n" if number < len(parts) else "Con ésta está completo: hacelo.)\n\n") + part
             self._deliver(team, submission, session, part, last=number == len(parts))
         return session, submission
+
+    @staticmethod
+    def _about_there(hosts: dict, me: str | None, name: str, text: str) -> tuple[str, str]:
+        """Lo que cambia para un trabajo del regulador que corre en ``name``, y el pedido con las direcciones que sirven desde allá."""
+        mine, their, here, there = hosts.get(me or "") or {}, hosts.get(name) or {}, fs.label(hosts, me), fs.label(hosts, name)
+        where = (f"Este trabajo corre en la {there} para no cargar la {here}: lo que diga {mine.get('projects_root')}/… acá está en {their.get('projects_root')}/…, y otras "
+                 f"rutas de la {here} no existen. Suites y compilaciones, con «pesado» adelante: esta máquina tiene topes.")
+        if url := (mine.get("tailnet_bridge") or "").rstrip("/"):
+            text = _LOCAL.sub(url, text)
+            proxy = f" y a curl sumale --socks5-hostname {their['socks5']}" if their.get("socks5") else ""
+            where += f" El Bridge del Equipo quedó en la {here}: usá su dirección ({url}) sólo para lo que nombra este pedido{proxy}."
+        return where + "\n\n", text
+
+    # -- frenarla y retomarla (sólo el regulador) --------------------------------------
+    def stop(self, name: str, submission: str) -> bool:
+        """``True`` sólo si allá quedó frenada. Si terminó justo antes o no se sabe, sigue contando como corriendo."""
+        team = self._team(name)
+        try:
+            receipt = team.delivery(submission) if team is not None else {}
+            if receipt.get("state") != "accepted" or not receipt.get("job"):
+                return False
+            return team.cancel(receipt["job"]["job_id"]) not in {"completed", "failed"}
+        except fs.FleetHttpError:
+            return False
+
+    def resume(self, name: str, *, key: str, session: str, text: str) -> None:
+        """Le escribe al mismo chat de allá. ``Rejected``: no entró. ``Unsure``: pudo haber entrado, y repetirlo con la misma ``key`` no lo duplica."""
+        team = self._team(name)
+        if team is None:
+            raise Rejected("ya no está configurada")
+        self._deliver(team, key, session, text, last=True)
 
     @staticmethod
     def _deliver(team, submission: str, session: str, text: str, *, last: bool) -> None:

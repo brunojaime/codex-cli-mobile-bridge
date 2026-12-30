@@ -30,8 +30,8 @@ haber lugar; sólo elige otra cuando es seguro que no entró. Un pedido de más 
 
 Un permiso que nadie contesta en diez minutos se rechaza, igual que acá.
 
-**No cambia:** los chats que Bruno abre a mano arrancan donde los abre. Lo automático no sale a otra máquina: lo espacia el regulador, que ahora también espera
-con menos de 15 GB (`presupuesto.disco_minimo_gb`; antes 6).
+**No cambia:** los chats que Bruno abre a mano arrancan donde los abre. Lo automático lo reparte el regulador, con
+este mismo camino y su propio interruptor ([presupuesto.md](presupuesto.md#en-las-otras-computadoras)); acá espera con menos de 15 GB (`presupuesto.disco_minimo_gb`).
 
 ## Configurar o apagar
 

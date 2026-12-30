@@ -246,9 +246,9 @@ def test_while_it_waits_bruno_can_add_repeat_or_cancel(mac):
     assert len(mac.bridge.submitted) == 1
 
 
-def test_the_automatic_ones_are_not_sent_out(mac):
+def test_the_automatic_ones_do_not_leave_on_their_own(mac):
     mac.launch(automatic="Corregir algo")
-    assert len(mac.bridge.submitted) == 1  # Los espacia el regulador, que no los lanza sin lugar.
+    assert len(mac.bridge.submitted) == 1  # Los reparte el regulador (test_budget_elsewhere.py).
 
 
 def test_off_it_is_as_before(mac):
