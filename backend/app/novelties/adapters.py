@@ -687,6 +687,17 @@ class MeetingNotes(Adapter):
         return poll
 
 
+class HouseBills(Adapter):
+    """El robot de la Lenovo ya decidió qué hay que decir y con qué clave: acá no se vuelve a pensar."""
+
+    id, every, role = "servicioscasa", 15 * MIN, "tesorero"
+
+    def items(self, data, now, memo):
+        # ``base``: lo que ya estaba cuando se encendió (una factura vieja) no es novedad. Un vencimiento sí, aunque sea la primera pasada.
+        return Poll([Item(n["clave"], n["titulo"], self.role, level=URGENT if n["nivel"] == "urgente" else NORMAL, detail=n["detalle"],
+                          topic="servicioscasa:" + n["clave"].split("|")[0], at=n["fecha"], timed=not n.get("base")) for n in data["vigentes"]])
+
+
 class Domains(Adapter):
     id, every, role = "dominios", 24 * HOUR, "ingeniera"
 
@@ -831,7 +842,7 @@ class Banks(Adapter):
 
 ADAPTERS: tuple[type[Adapter], ...] = (
     Bridge, Mail, Calendar, Gestion, MercadoPago, Whop, PayPal, Apps, GitHub, Cloudflare, Services, ClaudeUsage, Drive, Stores, Meta,
-    WhatsApp, Groups, Meetings, MeetingNotes, Domains, ElevenLabs, Expo, SearchConsole, GoogleCloud, ZeptoMail, Expenses, Anthropic, MercadoLibre, Facebook, Web, Banks)
+    WhatsApp, Groups, Meetings, MeetingNotes, HouseBills, Domains, ElevenLabs, Expo, SearchConsole, GoogleCloud, ZeptoMail, Expenses, Anthropic, MercadoLibre, Facebook, Web, Banks)
 
 # Conectores que no pueden traer novedades, con el motivo.
 NO_NEWS: dict[str, str] = {}

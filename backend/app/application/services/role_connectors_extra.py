@@ -460,6 +460,54 @@ print(json.dumps({"rows":rows,"total":len(found),"connection":health}))
                              "cantidad": len(data), "mensajes": data})
 
 
+class HouseBillsConnector:
+    """AySA, Edesur y Metrogas de las casas de Bruno, tal como las leyó el robot de la Lenovo (platform, packages/servicios-casa).
+
+    Es personal: no son gastos de Nienfos. Acá sólo se lee lo que ese programa guardó; no entra a ninguna página ni puede pagar.
+    """
+
+    id, name = "servicioscasa", "Servicios de las casas de Bruno"
+    params = frozenset({"mes"})
+    cache_seconds = 60.0
+    permission = READ_ONLY
+    usage = ("servicioscasa: luz, gas y agua de las casas de Bruno (personal, no es gasto de Nienfos): qué está pago, qué falta, cuánto y cuándo vence "
+             "(mes=2026-12). Decí siempre la hora de lectura; «todo_pago: null» es que no se sabe, no que está pago. Si una página pide que entre "
+             "Bruno: `ssh lenovo .local/bin/nienfos-servicios-casa entrar aysa|edesur|metrogas` da el enlace, y cuando termine `leer --sitio` con el mismo nombre")
+
+    def __init__(self, config: dict, run: Callable[[list[str], str], tuple[int, str]] | None = None, now: Callable[[], datetime] = utcnow) -> None:
+        self._host = config.get("equipo") or "lenovo"
+        self._run, self._now = run or GroupsConnector._ssh, now
+
+    def probe(self) -> dict[str, str]:
+        return {}
+
+    def read(self, params: dict[str, str]) -> Reading:
+        month = params.get("mes") or ""
+        if month and not re.fullmatch(r"20\d\d-(0[1-9]|1[0-2])", month):
+            raise BadQuery("El mes va como 2026-12.")
+        if not re.fullmatch(r"[A-Za-z][\w.-]*", self._host):
+            raise ConnectorError("configuracion", "La configuración de los servicios de la casa no es válida.")
+        code, out = self._run(["ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes", self._host,
+                               ".local/bin/nienfos-servicios-casa estado --json" + (f" --mes {month}" if month else "")], "")
+        try:
+            body = json.loads(out) if code == 0 else None
+            situation, accounts, notices = body["situacion"], body["cuentas"], body["avisos"]
+        except (ValueError, KeyError, TypeError):
+            raise ConnectorError("sin_conexion", f"No pude leer los servicios de la casa en {self._host.capitalize()}: está apagada o no contesta. "
+                                                 "No se sabe si están pagos.") from None
+        warnings = []
+        if body.get("pausado"):
+            warnings.append("El robot está en pausa: no lee ni avisa.")
+        ran = parse_at(body.get("corrida"))
+        if ran is None or self._now() - ran > timedelta(hours=27):
+            warnings.append("El robot no corre desde " + (local(body["corrida"]) if ran else "nunca") + ": puede faltar lo último.")
+        # Las que no se pudieron leer van también en los avisos: así nadie toma un dato viejo por uno de hoy.
+        warnings += [f"Sin lectura de hoy: {x['servicio']} de {x['domicilio']} (última: {local(x['ultima_lectura']) or 'nunca'})." for x in situation["sin_leer"]]
+        return Reading(source=f"Robot de servicios de la casa ({self._host.capitalize()})", warnings=warnings, data={
+            "corrida": local(body.get("corrida")), "situacion": situation, "mes": body["resumen"],
+            "cuentas": [{**a, "leida": local(a["leida"])} for a in accounts], "vigentes": notices})
+
+
 # -- entregas de reuniones (sistema propio) -------------------------------------------------------------------------------
 
 class MeetingsConnector:
@@ -987,7 +1035,7 @@ class BanksConnector:
 
 
 EXTRA_CONNECTORS = (MercadoPagoConnector, WhopConnector, PayPalConnector, ElevenLabsConnector, ExpoConnector, DomainsConnector,
-                    GroupsConnector, MeetingsConnector, MeetingNotesConnector, SearchConsoleConnector, GoogleCloudConnector, ZeptoMailConnector,
+                    GroupsConnector, HouseBillsConnector, MeetingsConnector, MeetingNotesConnector, SearchConsoleConnector, GoogleCloudConnector, ZeptoMailConnector,
                     AnthropicConnector, MercadoLibreConnector, FacebookConnector, WebConnector, BanksConnector)
 # Programadas y probadas con respuestas simuladas; falta el permiso.
 WAITING = ("searchconsole", "googlecloud", "zeptomail", "anthropic", "mercadolibre", "facebook", "web", "bancos")
