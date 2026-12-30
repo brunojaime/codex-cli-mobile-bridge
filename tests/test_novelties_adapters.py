@@ -13,6 +13,7 @@ from backend.app.application.services.role_expenses import ExpensesConnector
 from backend.app.novelties.adapters import ADAPTERS, NO_NEWS
 from backend.app.novelties.detector import DEFAULTS, Detector
 from backend.app.novelties.interpreter import Usage
+from backend.app.novelties.model import clean
 
 NOW = datetime(2026, 12, 22, 18, 0, tzinfo=timezone.utc)  # Martes, 15:00 en Argentina.
 NATIVE = {"bridge", "correo", "calendario", "gestion"}
@@ -209,6 +210,22 @@ def case_relevamientos():
     f.rows = []
     return f, lambda: f.rows.append({"id": "polo/20261222-1", "proyecto": "polo", "titulo": "Resumen — Reunión Polo × Nienfos", "hora": at(minutes=-5),
                                      "secciones": {"acuerdos": "- Nienfos manda el presupuesto el viernes."}}), "Resumen listo: Reunión Polo × Nienfos", "registro"
+
+
+def house(notices, **more):
+    """Lo que imprime el robot de la Lenovo. Datos inventados."""
+    return {"corrida": at(minutes=-5), "pausado": False, "situacion": {"todo_pago": False, "texto": "Falta pagar 1.", "impagas": [], "sin_leer": []},
+            "resumen": {"mes": "2026-12"}, "cuentas": [{"servicio": "AySA", "domicilio": "Calle Falsa 100", "leida": at(minutes=-5)}], "avisos": notices} | more
+
+
+def notice(key, title, level="normal", **more):
+    return {"clave": key, "nivel": level, "titulo": title, "detalle": "Figura impaga.", "fecha": at()} | more
+
+
+def case_servicioscasa():
+    notices = [notice("nueva|1001|A1", "Llegó la factura de AySA de Calle Falsa 100: $1.000,50, vence el lunes 18/1", base=True)]
+    f = extra.HouseBillsConnector({}, run=lambda *_: (0, json.dumps(house(notices))), now=lambda: NOW)
+    return f, lambda: notices.append(notice("vence|1001|A1", "Vence el lunes 18/1 AySA de Calle Falsa 100: $1.000,50", "urgente")), "Vence el lunes 18/1 AySA", "urgente"
 
 
 def case_dominios():
@@ -621,3 +638,34 @@ def test_low_mail_credit_warns_once_and_stays_open(tmp_path):
     d.poll("zeptomail")
     low = [i for s in sent for i in s["items"] if "poco crédito" in i["title"]]
     assert len(low) == 1 and low[0]["level"] == "urgente"
+
+
+def test_a_bill_due_today_is_told_even_on_the_first_look_but_an_old_one_is_not(tmp_path):
+    notices = [notice("nueva|1001|A1", "Llegó la factura de AySA", base=True), notice("vencida|1001|A0", "Venció el lunes 21/12 y sigue impaga", "urgente")]
+    sent = []
+    detector(tmp_path, extra.HouseBillsConnector({}, run=lambda *_: (0, json.dumps(house(notices))), now=lambda: NOW), [NOW], sent).poll("servicioscasa")
+    told = [i for s in sent for i in s["items"]]
+    assert [(i["title"], i["role"], i["level"]) for i in told] == [("Venció el lunes 21/12 y sigue impaga", "tesorero", "urgente")]
+
+
+def test_the_monthly_summary_of_eight_bills_reaches_the_inbox_whole():
+    lines = "; ".join(f"Metrogas Calle Falsa 100{n} $48.624,21 IMPAGA" for n in range(8)) + "."
+    assert clean(lines, 420) == lines
+
+
+def test_house_bills_never_pass_an_old_reading_as_todays_and_fail_out_loud():
+    asked = []
+    def run(argv, _script):
+        asked.append(argv[-1])
+        return 0, json.dumps(house([], corrida=at(days=-2), situacion={"todo_pago": None, "texto": "No puedo asegurar que esté todo pago.", "impagas": [], "sin_leer": [
+            {"servicio": "Edesur", "domicilio": "Calle Falsa 100", "ultima_lectura": at(days=-2)}]}))
+    connector = extra.HouseBillsConnector({}, run=run, now=lambda: NOW)
+    reading = connector.read({"mes": "2026-12"})
+    assert asked == [".local/bin/nienfos-servicios-casa estado --json --mes 2026-12"]
+    assert reading.data["situacion"]["todo_pago"] is None
+    assert any("no corre desde" in w for w in reading.warnings) and any("Sin lectura de hoy: Edesur" in w for w in reading.warnings)
+    with pytest.raises(rc.BadQuery):
+        connector.read({"mes": "12; rm -rf ~"})
+    for answer in ((255, ""), (0, "roto"), (0, "{}")):
+        with pytest.raises(rc.ConnectorError, match="No se sabe si están pagos"):
+            extra.HouseBillsConnector({}, run=lambda *_, a=answer: a).read({})

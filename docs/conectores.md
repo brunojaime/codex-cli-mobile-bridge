@@ -33,6 +33,7 @@ Tercera tanda (`role_connectors_extra.py`):
 | `elevenlabs`, `expo`, `dominios` | Consumo del plan; compilaciones; vencimiento de los dominios de `lista` | |
 | `grupos` | Lo que se escribió en los grupos, tal como lo guardó la cuenta que escucha. No marca como leído | `horas`, `grupo`, `limite` |
 | `reuniones` | Grabaciones que entraron y en qué quedó cada una | |
+| `servicioscasa` | Luz, gas y agua de las casas de Bruno, leídas por el robot de la Lenovo (platform, `packages/servicios-casa`). Es personal: no es gasto de Nienfos. `todo_pago: null` es «no se sabe» | `mes=2026-12` |
 | `gastos` | Gastos de la tarjeta ICBC: resumen del Gmail de Bruno, Mercado Pago y recibos. Nienfos / personal (no se nombra) / dudoso | `meses=3` |
 | `searchconsole` | Clics, impresiones y mapas por sitio; búsquedas, páginas e indexación (página por página) | `ver`, `sitio`, `dias`, `url` |
 | `zeptomail` | Correos que mandan las apps, rebotes con su categoría y crédito estimado: ZeptoMail no da el crédito por API | `dias=7` |
