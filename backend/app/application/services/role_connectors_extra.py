@@ -471,7 +471,9 @@ class HouseBillsConnector:
     cache_seconds = 20.0
     permission = READ_ONLY
     usage = ("servicioscasa: servicios de las casas de Bruno (personal, no es gasto de Nienfos): qué está pago, qué falta, cuánto y cuándo vence "
-             "(mes=2026-12, por vencimiento). Decí siempre la hora de lectura; «todo_pago: null» es que no se sabe, no que está pago. "
+             "(mes=2026-12, por vencimiento). El robot entra a las páginas cada 5 días: decí siempre de qué fecha es el dato (`ultima_lectura`) y cuándo se vuelve a leer "
+             "(`proxima_lectura`). Con un dato de otro día no digas que algo sigue impago ni que está pago: «al 5/1 figuraba sin pagar». «todo_pago: null» es que no se sabe hoy. "
+             "No fuerces una lectura salvo que Bruno la pida. "
              "ver=reintegro (mes=2026-12, por emisión): `texto` es el mensaje para pedir el reintegro; pasalo tal cual en un bloque para copiar, y aparte `pagos` "
              "y `aclaraciones`. Sólo a Bruno: no se manda a nadie. Si `completo` es false decí qué falta; nunca lo completes con otro mes. "
              "En la Lenovo (`ssh lenovo .local/bin/nienfos-servicios-casa …`): `entrar adt|personal|movistar` da el enlace para que entre Bruno; el robot anota el importe "
@@ -509,15 +511,16 @@ class HouseBillsConnector:
         warnings = []
         if body.get("pausado"):
             warnings.append("El robot está en pausa: no lee ni avisa.")
-        ran = parse_at(body.get("corrida"))
-        if ran is None or self._now() - ran > timedelta(hours=27):
-            warnings.append("El robot no corre desde " + (local(body["corrida"]) if ran else "nunca") + ": puede faltar lo último.")
+        # El robot sabe qué día tocaba leer: entre una lectura y otra pasan varios días y eso no es un atraso.
+        if body.get("atrasado") or parse_at(body.get("corrida")) is None:
+            warnings.append(f"El robot tenía que leer el {body.get('proxima_lectura') or '(sin fecha)'} y no leyó (última: {local(body.get('ultima_lectura')) or 'nunca'}): puede faltar lo último.")
+        rhythm = {"ultima_lectura": local(body.get("ultima_lectura")), "proxima_lectura": body.get("proxima_lectura")}
         if refund:
-            return Reading(source=f"Robot de servicios de la casa ({self._host.capitalize()})", warnings=warnings, data=body | {"corrida": local(body.get("corrida"))})
+            return Reading(source=f"Robot de servicios de la casa ({self._host.capitalize()})", warnings=warnings, data=body | rhythm | {"corrida": local(body.get("corrida"))})
         # Las que no se pudieron leer van también en los avisos: así nadie toma un dato viejo por uno de hoy.
-        warnings += [f"Sin lectura de hoy: {x['servicio']} de {x['domicilio']} (última: {local(x['ultima_lectura']) or 'nunca'})." for x in situation["sin_leer"]]
+        warnings += [f"Sin una lectura al día: {x['servicio']} de {x['domicilio']} (última: {local(x['ultima_lectura']) or 'nunca'})." for x in situation["sin_leer"]]
         return Reading(source=f"Robot de servicios de la casa ({self._host.capitalize()})", warnings=warnings, data={
-            "corrida": local(body.get("corrida")), "situacion": situation, "mes": body["resumen"],
+            **rhythm, "corrida": local(body.get("corrida")), "situacion": situation, "mes": body["resumen"],
             "cuentas": [{**a, "leida": local(a["leida"])} for a in accounts], "vigentes": notices})
 
 
