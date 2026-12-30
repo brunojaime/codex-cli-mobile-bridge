@@ -453,8 +453,12 @@ class NoveltyDesk:
         """Lo que el motor de oportunidades puede mirar: líneas ya limpias, agrupadas por tema. Nunca el texto de un mensaje."""
         view = self.inbox.view(hours=14 * 24, log=True, limit=2000)
         groups: dict[str, dict] = {}
+        failing = {o["id"] for o in view["falta"]}
         for row in view["paso"]:
             topic = row["tema"]
+            # Una comprobación que ya no falla no es algo por arreglar: contarla proponía el mismo trabajo cada pocos días.
+            if row["fuente"] == "github" and row["asunto"] and row["asunto"] not in failing:
+                continue
             # Lo que intentó dar órdenes no llega al motor ni como señal.
             if row["fuente"] in ("oportunidades", "compromisos", "cierres") or topic.startswith("calendario:") or row.get("sospechosa") or is_suspicious(row["que"]):
                 continue

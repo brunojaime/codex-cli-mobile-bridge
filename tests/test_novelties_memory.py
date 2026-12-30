@@ -11,7 +11,7 @@ from backend.app.application.services import role_connectors_extra as extra
 from backend.app.infrastructure.config.settings import Settings
 from backend.app.main import create_app
 from backend.app.novelties import desk as desk_module
-from backend.app.novelties.adapters import Calendar, Groups, Mail, MeetingNotes, WhatsApp
+from backend.app.novelties.adapters import Calendar, GitHub, Groups, Mail, MeetingNotes, WhatsApp
 from backend.app.novelties.interpreter import Usage
 from backend.app.novelties.memory import BadMemory, Memory
 from backend.app.novelties.scout import Scout, choose
@@ -378,6 +378,23 @@ def test_opportunities_door_is_local_and_bruno_decides(tmp_path, monkeypatch):
     signals = here.get("/voice/opportunities/senales").json()
     assert signals["descartado"][0]["motivo"] == "Ya lo cubre el vigía" and signals["ya_propuesto"][0]["estado"] == "descartada"
     assert TestClient(app, client=("100.64.0.9", 1)).get("/voice/opportunities/senales").status_code == 403
+
+
+def test_a_check_that_works_again_is_no_longer_a_signal(tmp_path):
+    """30/12: «320 en 14 días» de main, todas ya resueltas, propusieron tres veces el mismo trabajo."""
+    run = lambda n, m: {"tarea": "ci", "rama": "main", "hora": at(minutes=m), "enlace": f"https://github.com/x/{n}", "despues_anduvo": False}  # noqa: E731
+    source = Fake("github", {"repos": [{"repo": "tienda", "fallas": []}], "pr_abiertos": [{"repo": "tienda", "numero": 7, "titulo": "Precios"}]})
+    team = Team(tmp_path, source, adapters=[GitHub()])
+    team.look("github", 31)
+    said = lambda: [s["que"] for s in team.desk.signals()["senales"]]  # noqa: E731
+    source.data["repos"][0]["fallas"] = [run(1, 20), run(2, 25)]
+    source.data["pr_abiertos"].append({"repo": "tienda", "numero": 8, "titulo": "Fotos"})
+    team.look("github", 31)
+    assert any("github:tienda: Falló" in s for s in said()) and any(s.startswith("Sigue faltando: Sigue fallando") for s in said())
+    source.data["repos"][0]["fallas"] = [f | {"despues_anduvo": True} for f in source.data["repos"][0]["fallas"]]
+    team.look("github", 31)
+    assert not any("all" in s and "comprobación" in s for s in said())
+    assert any("Cambio para revisar" in s for s in said())  # Lo demás del repositorio se sigue mirando.
 
 
 # -- el motor de oportunidades ------------------------------------------------------------------------------------------

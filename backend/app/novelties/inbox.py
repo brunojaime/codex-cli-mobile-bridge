@@ -329,7 +329,7 @@ class Inbox:
             opened = [r for r in opened if (r["key"], r["title"]) not in settled]
             hidden = self._db.execute("SELECT count(*) FROM items WHERE created>=? AND (? IS NULL OR role=?) AND level=?", (since, role, role, LOG)).fetchone()[0]
         return {
-            "paso": [{"id": r["uid"], "fuente": r["source"], "tema": r["topic"], "rol": r["role"], "nivel": r["level"], "que": say(r["title"]), "detalle": say(r["detail"]),
+            "paso": [{"id": r["uid"], "fuente": r["source"], "tema": r["topic"], "asunto": r["about"], "rol": r["role"], "nivel": r["level"], "que": say(r["title"]), "detalle": say(r["detail"]),
                       "propuesta": json.loads(r["proposal"]) if r["proposal"] and not r["answer"] else None, "respuesta": r["answer"],
                       "hora": r["at"] or r["created"], "contada": bool(r["told_at"]), "sospechosa": bool(r["suspicious"])} for r in rows],
             "solo_registro": 0 if log else hidden,
