@@ -33,7 +33,7 @@ from backend.app.novelties.radar import RULES as RADAR_RULES
 from backend.app.novelties.dates import ART, friendly
 from backend.app.novelties.detector import read_config, utcnow
 from backend.app.novelties.drafts import MAIL
-from backend.app.novelties.inbox import ASKS, DAILY_CAP, BadNews, Inbox, _when
+from backend.app.novelties.inbox import ASKS, DAILY_CAP, BadNews, Inbox, _when, copy_block
 from backend.app.novelties.adapters import decision_title
 from backend.app.novelties.closing import EXACT, EXACT_RULES, RULES as CLOSING_RULES, SEEMS
 from backend.app.novelties.memory import CLOSED, OPEN, PROPOSED, REFUSED, BadMemory, Memory, day_name, say
@@ -240,7 +240,7 @@ class NoveltyDesk:
                                     f" Se puede agendar {_when(p['start'])}." if decide and p.get("start") else " Ya está hecho." if r["answer"] else "")
             out.append({"uid": r["uid"], "source": r["source"], "topic": r["topic"], "title": friendly(r["title"], self._now()), "detail": friendly(detail.strip(), self._now()),
                         "line": friendly(r["line"], self._now()), "created": r["created"], "about": r["about"], "urgent": r["level"] == URGENT, "always": bool(r["always"]),
-                        "suspicious": bool(r["suspicious"]), "decide": decide, "asks": asks})
+                        "suspicious": bool(r["suspicious"]), "decide": decide, "asks": asks, "copy": copy_block(r["copy"])})
         return out
 
     def briefing_agenda(self) -> list[dict]:

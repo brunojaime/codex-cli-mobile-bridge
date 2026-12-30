@@ -728,7 +728,7 @@ class Briefing:
                 n["told_at"] = n.get("told_at") or self._team._now().isoformat()
                 self._team._close_notice(n)
                 continue
-            content = "\n".join(r["line"] for r in keep)
+            content = "\n\n".join(["\n".join(r["line"] for r in keep), *(r["copy"] for r in keep if r.get("copy"))])
             n.update(items=[r["uid"] for r in keep], count=len(keep), content=re.sub(r" \[[0-9a-f]{24}\]", "", content), marked=content,
                      summary=" · ".join(r["title"] for r in keep[:2]) + (f" · y {len(keep) - 2} más" if len(keep) > 2 else ""))
         return changed

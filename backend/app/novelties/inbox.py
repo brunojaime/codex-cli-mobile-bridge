@@ -231,7 +231,7 @@ class Inbox:
             return None
         news, asks = [self._line(r) for r in rows if r["topic"] != ASKS], self._asks(rows)
         notice = {"id": _notice_id([r["uid"] for r in rows]), "role": role, "level": level, "rings": rings, "count": len(rows),
-                  "summary": _join([r["title"] for r in rows]), "content": "\n\n".join(b for b in (_list(news, 20), asks, *(f"Para copiar:\n```\n{r['copy']}\n```" for r in rows if r["copy"])) if b),
+                  "summary": _join([r["title"] for r in rows]), "content": "\n\n".join(b for b in (_list(news, 20), asks, *(copy_block(r["copy"]) for r in rows)) if b),
                   "items": [r["uid"] for r in rows], "drafts": _drafts(rows), "own": level == URGENT and rows[0]["source"] == OWN}
         self._send(notice, now)
         if level == NORMAL and rings:
@@ -370,6 +370,11 @@ def _notice_id(uids: list[str]) -> str:
 def _drafts(rows: list) -> int:
     """Cuántos correos listos trae el aviso."""
     return sum(json.loads(r["proposal"]).get("type") == MAIL for r in rows if r["proposal"] and not r["answer"])
+
+
+def copy_block(text: str | None) -> str:
+    """El texto listo para copiar, tal cual: en un bloque aparte de los renglones."""
+    return f"Para copiar:\n```\n{text}\n```" if text else ""
 
 
 def _list(lines: list[str], show: int) -> str:

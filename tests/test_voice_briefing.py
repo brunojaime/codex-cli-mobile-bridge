@@ -474,3 +474,19 @@ def test_looking_is_not_ordering():
     assert opens_only("sí") and opens_only("veamos la primera") and opens_only("contame lo de la concesionaria")
     assert not opens_only("dale, publicá la concesionaria") and not opens_only("veamos eso y publicalo")
     assert vb.is_briefing("resumen") and vb.is_briefing("resumen-ab12") and not vb.is_briefing("n123")
+
+
+def test_dropping_what_was_already_told_keeps_the_text_to_copy_of_the_rest(tmp_path):
+    day, text = Day(tmp_path), "Diciembre\nAySA: 10.000,00\nTotal: 10.000,00"
+    first, second = "a" * 24, "b" * 24
+    day.news(first, "Llegó un correo", role="tesorero", topic="correo:x", copy="otro texto")
+    day.news(second, "Está la lista de diciembre", role="tesorero", topic="casa:reintegro", copy=text)
+    [saved] = [n for n in day.delegation._load()["notices"] if n["kind"] == "novedad"]
+    with day.delegation._lock:
+        data = day.delegation._load()
+        notice = next(n for n in data["notices"] if n["id"] == saved["id"])
+        notice["told_items"] = {notice["items"][0]: "Correo"}
+        assert day.briefing._tidy_news(data)
+    assert "Llegó un correo" not in notice["content"] and "otro texto" not in notice["content"]
+    assert notice["content"] == f"- Está la lista de diciembre\n\nPara copiar:\n```\n{text}\n```"
+    assert text in notice["marked"]
