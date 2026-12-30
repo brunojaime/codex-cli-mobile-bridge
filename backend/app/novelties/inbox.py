@@ -30,7 +30,7 @@ ASKS = "cierres:preguntas"  # Tema de lo que parece hecho y espera que Bruno dig
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items(uid TEXT PRIMARY KEY, source TEXT NOT NULL, role TEXT NOT NULL, level TEXT NOT NULL, topic TEXT NOT NULL,
   title TEXT NOT NULL, detail TEXT NOT NULL, at TEXT, created TEXT NOT NULL, told_at TEXT, notice TEXT, always INTEGER NOT NULL DEFAULT 0,
-  fact TEXT, verified INTEGER NOT NULL DEFAULT 0, suspicious INTEGER NOT NULL DEFAULT 0, proposal TEXT, answer TEXT, result TEXT, about TEXT);
+  fact TEXT, verified INTEGER NOT NULL DEFAULT 0, suspicious INTEGER NOT NULL DEFAULT 0, proposal TEXT, answer TEXT, result TEXT, about TEXT, copy TEXT);
 CREATE INDEX IF NOT EXISTS untold ON items(told_at, level);
 CREATE TABLE IF NOT EXISTS members(uid TEXT PRIMARY KEY, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS open(key TEXT PRIMARY KEY, source TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
@@ -49,6 +49,12 @@ def _text(value, limit: int) -> str:
     return clean(value if isinstance(value, str) else "", limit)
 
 
+def _block(value) -> str | None:
+    """Un texto para copiar: se limpia renglón por renglón y conserva los cortes."""
+    lines = [clean(line, 200) for line in value.strip().splitlines()[:60]] if isinstance(value, str) else []
+    return "\n".join(lines) or None
+
+
 class Inbox:
     def __init__(self, path: Path, notify: Callable[[dict], None], *, now: Callable[[], datetime] = utcnow,
                  act: Callable[[dict], dict | None] = lambda _item: None,
@@ -65,6 +71,8 @@ class Inbox:
         # ``cap``: cuántas veces por día suena lo de «avisame siempre». Pasado el tope queda para el resumen, sin sonar.
         self._cap, self._offer = cap, offer
         self._db = private_db(path, SCHEMA)
+        if "copy" not in {c["name"] for c in self._db.execute("PRAGMA table_info(items)")}:
+            self._db.execute("ALTER TABLE items ADD COLUMN copy TEXT")
         # ``learn``: la memoria mira cada novedad nueva; puede sumarle una línea («detail») o cambiar si se avisa («level»).
         self._notify, self._now, self._act, self._learn = notify, now, act, learn
         # ``lock``: el del tablero, si lo hay. Avisar escribe en el tablero y el tablero lee la bandeja: con dos candados se
@@ -114,7 +122,7 @@ class Inbox:
             "detail": _text(" ".join(t for t in (row.get("detail"), learned.get("detail")) if isinstance(t, str) and t), 420), "at": row.get("at") if isinstance(row.get("at"), str) else None, "created": now,
             "always": int(pref == ALWAYS), "fact": row.get("fact") if row.get("fact") in FACTS else None, "verified": int(row.get("verified") is True),
             "suspicious": int(bool(row.get("suspicious"))), "proposal": json.dumps(proposal, ensure_ascii=False) if proposal else None,
-            "about": str(row["about"])[:64] if row.get("about") else None}
+            "about": str(row["about"])[:64] if row.get("about") else None, "copy": None if row.get("suspicious") else _block(row.get("copy"))}
         self._db.execute("BEGIN IMMEDIATE")
         try:
             self._db.execute(f"INSERT OR IGNORE INTO items({','.join(item)}) VALUES({','.join('?' * len(item))})", tuple(item.values()))
@@ -223,7 +231,7 @@ class Inbox:
             return None
         news, asks = [self._line(r) for r in rows if r["topic"] != ASKS], self._asks(rows)
         notice = {"id": _notice_id([r["uid"] for r in rows]), "role": role, "level": level, "rings": rings, "count": len(rows),
-                  "summary": _join([r["title"] for r in rows]), "content": "\n\n".join(b for b in (_list(news, 20), asks) if b),
+                  "summary": _join([r["title"] for r in rows]), "content": "\n\n".join(b for b in (_list(news, 20), asks, *(f"Para copiar:\n```\n{r['copy']}\n```" for r in rows if r["copy"])) if b),
                   "items": [r["uid"] for r in rows], "drafts": _drafts(rows), "own": level == URGENT and rows[0]["source"] == OWN}
         self._send(notice, now)
         if level == NORMAL and rings:
@@ -349,7 +357,7 @@ class Inbox:
         today = now.date().isoformat()
         if self._meta("limpieza") == today:
             return
-        self._db.execute("UPDATE items SET detail='', proposal=NULL WHERE created<?", (iso(now - timedelta(days=7)),))
+        self._db.execute("UPDATE items SET detail='', copy=NULL, proposal=NULL WHERE created<?", (iso(now - timedelta(days=7)),))
         self._db.execute("DELETE FROM items WHERE created<?", (iso(now - timedelta(days=60)),))
         self._db.execute("DELETE FROM members WHERE at<?", (iso(now - timedelta(days=130)),))
         self._meta("limpieza", today)

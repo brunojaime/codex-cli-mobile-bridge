@@ -55,6 +55,8 @@ class Item:
     fulfilled: list[dict] = field(default_factory=list)
     # De qué app o cliente es, si la fuente lo dice: con eso la bandeja decide de quién es.
     app: str = ""
+    # Texto que Bruno va a copiar tal cual, con sus renglones: va aparte, debajo de la lista.
+    copy: str = ""
     # Había que leerlo con el modelo y no se pudo (sin cupo o falló): quien lo entrega decide si espera.
     unread: bool = False
 

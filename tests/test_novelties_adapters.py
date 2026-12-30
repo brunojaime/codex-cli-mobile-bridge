@@ -653,6 +653,50 @@ def test_the_monthly_summary_of_eight_bills_reaches_the_inbox_whole():
     assert clean(lines, 420) == lines
 
 
+REFUND = "Diciembre\n\nEDESUR (luz)\n15.819,69 (Calle Falsa 1732) + 26.957,79 (Calle Falsa 1734)\n\nTotal:\n1.330.741,96"
+
+
+def test_the_refund_text_reaches_bruno_with_its_lines_and_only_once(tmp_path):
+    from backend.app.novelties.inbox import Inbox
+    notices = [notice("reintegro|2026-12|completo", "Está la lista de diciembre para el reintegro: $330.741,96", "urgente", copiar=REFUND)]
+    # Una bandeja de antes de este cambio, sin la columna.
+    old = Inbox(tmp_path / "b.sqlite3", lambda _n: None)
+    old._db.execute("ALTER TABLE items DROP COLUMN copy")
+    old._db.close()
+    told = []
+    inbox = Inbox(tmp_path / "b.sqlite3", told.append, now=lambda: NOW)
+    d = detector(tmp_path, extra.HouseBillsConnector({}, run=lambda *_: (0, json.dumps(house(notices))), now=lambda: NOW), [NOW], [])
+    d._deliver = inbox.receive
+    for _ in range(2):
+        d.poll("servicioscasa")
+        inbox.tick()
+    assert len(told) == 1 and told[0]["content"].endswith(f"Para copiar:\n```\n{REFUND}\n```")
+    assert "```" not in told[0]["summary"]
+
+
+def test_a_single_item_keeps_the_app_that_decides_its_owner():
+    from backend.app.novelties.interpreter import merge
+    from backend.app.novelties.model import Item
+    assert merge([Item("k", "Falló algo", "ingeniera", app="polo", copy="a\nb")], ["u"]).app == "polo"
+
+
+def test_the_refund_view_asks_the_robot_and_never_hides_what_is_missing():
+    asked = []
+    answer = {"corrida": at(minutes=-5), "pausado": False, "mes": "2026-12", "texto": REFUND, "completo": False, "falta": ["Personal Calle Falsa 100"], "pagos": []}
+    def run(argv, _script):
+        asked.append(argv[-1])
+        return 0, json.dumps(answer)
+    connector = extra.HouseBillsConnector({}, run=run, now=lambda: NOW)
+    reading = connector.read({"ver": "reintegro", "mes": "2026-12"})
+    assert asked == [".local/bin/nienfos-servicios-casa reintegro --json --mes 2026-12"]
+    assert reading.data["texto"] == REFUND and reading.data["completo"] is False and reading.data["falta"]
+    with pytest.raises(rc.BadQuery):
+        connector.read({"ver": "pagar"})
+    answer.clear()
+    with pytest.raises(rc.ConnectorError):
+        connector.read({"ver": "reintegro"})
+
+
 def test_house_bills_never_pass_an_old_reading_as_todays_and_fail_out_loud():
     asked = []
     def run(argv, _script):

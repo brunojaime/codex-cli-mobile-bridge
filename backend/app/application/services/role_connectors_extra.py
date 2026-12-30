@@ -461,18 +461,23 @@ print(json.dumps({"rows":rows,"total":len(found),"connection":health}))
 
 
 class HouseBillsConnector:
-    """AySA, Edesur y Metrogas de las casas de Bruno, tal como las leyó el robot de la Lenovo (platform, packages/servicios-casa).
+    """AySA, Edesur, Metrogas, ADT, Personal y Movistar de las casas de Bruno, tal como las leyó el robot de la Lenovo (platform, packages/servicios-casa).
 
     Es personal: no son gastos de Nienfos. Acá sólo se lee lo que ese programa guardó; no entra a ninguna página ni puede pagar.
     """
 
     id, name = "servicioscasa", "Servicios de las casas de Bruno"
-    params = frozenset({"mes"})
-    cache_seconds = 60.0
+    params = frozenset({"mes", "ver"})
+    cache_seconds = 20.0
     permission = READ_ONLY
-    usage = ("servicioscasa: luz, gas y agua de las casas de Bruno (personal, no es gasto de Nienfos): qué está pago, qué falta, cuánto y cuándo vence "
-             "(mes=2026-12). Decí siempre la hora de lectura; «todo_pago: null» es que no se sabe, no que está pago. Si una página pide que entre "
-             "Bruno: `ssh lenovo .local/bin/nienfos-servicios-casa entrar aysa|edesur|metrogas` da el enlace, y cuando termine `leer --sitio` con el mismo nombre")
+    usage = ("servicioscasa: servicios de las casas de Bruno (personal, no es gasto de Nienfos): qué está pago, qué falta, cuánto y cuándo vence "
+             "(mes=2026-12, por vencimiento). Decí siempre la hora de lectura; «todo_pago: null» es que no se sabe, no que está pago. "
+             "ver=reintegro (mes=2026-12, por emisión): `texto` es el mensaje para pedir el reintegro; pasalo tal cual en un bloque para copiar, y aparte `pagos` "
+             "y `aclaraciones`. Sólo a Bruno: no se manda a nadie. Si `completo` es false decí qué falta; nunca lo completes con otro mes. "
+             "En la Lenovo (`ssh lenovo .local/bin/nienfos-servicios-casa …`): `entrar adt|personal|movistar` da el enlace para que entre Bruno; el robot anota el importe "
+             "solo, así que cuando diga «listo» volvé a consultar y nada más. `entrar aysa|edesur|metrogas` es igual, y después `leer --sitio` con el mismo nombre. "
+             "Si te dicta un importe: `informar <servicio> 2026-12 28.250,89 --pago|--impago` (queda «informado por Bruno»). `facturas` trae la ruta de cada PDF "
+             "(copialo con `scp lenovo:<ruta>`); la de Edesur la baja Bruno del enlace `edesur`. Nunca pagues, ni pidas ni escribas documentos o claves")
 
     def __init__(self, config: dict, run: Callable[[list[str], str], tuple[int, str]] | None = None, now: Callable[[], datetime] = utcnow) -> None:
         self._host = config.get("equipo") or "lenovo"
@@ -485,13 +490,19 @@ class HouseBillsConnector:
         month = params.get("mes") or ""
         if month and not re.fullmatch(r"20\d\d-(0[1-9]|1[0-2])", month):
             raise BadQuery("El mes va como 2026-12.")
+        if params.get("ver") not in (None, "", "reintegro"):
+            raise BadQuery("Se puede ver=reintegro.")
+        refund = params.get("ver") == "reintegro"
         if not re.fullmatch(r"[A-Za-z][\w.-]*", self._host):
             raise ConnectorError("configuracion", "La configuración de los servicios de la casa no es válida.")
         code, out = self._run(["ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes", self._host,
-                               ".local/bin/nienfos-servicios-casa estado --json" + (f" --mes {month}" if month else "")], "")
+                               f".local/bin/nienfos-servicios-casa {'reintegro' if refund else 'estado'} --json" + (f" --mes {month}" if month else "")], "")
         try:
             body = json.loads(out) if code == 0 else None
-            situation, accounts, notices = body["situacion"], body["cuentas"], body["avisos"]
+            if refund:
+                body["texto"], body["completo"], body["pagos"]
+            else:
+                situation, accounts, notices = body["situacion"], body["cuentas"], body["avisos"]
         except (ValueError, KeyError, TypeError):
             raise ConnectorError("sin_conexion", f"No pude leer los servicios de la casa en {self._host.capitalize()}: está apagada o no contesta. "
                                                  "No se sabe si están pagos.") from None
@@ -501,6 +512,8 @@ class HouseBillsConnector:
         ran = parse_at(body.get("corrida"))
         if ran is None or self._now() - ran > timedelta(hours=27):
             warnings.append("El robot no corre desde " + (local(body["corrida"]) if ran else "nunca") + ": puede faltar lo último.")
+        if refund:
+            return Reading(source=f"Robot de servicios de la casa ({self._host.capitalize()})", warnings=warnings, data=body | {"corrida": local(body.get("corrida"))})
         # Las que no se pudieron leer van también en los avisos: así nadie toma un dato viejo por uno de hoy.
         warnings += [f"Sin lectura de hoy: {x['servicio']} de {x['domicilio']} (última: {local(x['ultima_lectura']) or 'nunca'})." for x in situation["sin_leer"]]
         return Reading(source=f"Robot de servicios de la casa ({self._host.capitalize()})", warnings=warnings, data={

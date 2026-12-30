@@ -695,7 +695,7 @@ class HouseBills(Adapter):
     def items(self, data, now, memo):
         # ``base``: lo que ya estaba cuando se encendió (una factura vieja) no es novedad. Un vencimiento sí, aunque sea la primera pasada.
         return Poll([Item(n["clave"], n["titulo"], self.role, level=URGENT if n["nivel"] == "urgente" else NORMAL, detail=n["detalle"],
-                          topic="servicioscasa:" + n["clave"].split("|")[0], at=n["fecha"], timed=not n.get("base")) for n in data["vigentes"]])
+                          topic="servicioscasa:" + n["clave"].split("|")[0], at=n["fecha"], timed=not n.get("base"), copy=n.get("copiar") or "") for n in data["vigentes"]])
 
 
 class Domains(Adapter):

@@ -297,7 +297,7 @@ class Detector:
     def _row(id: str, i: Item) -> dict:
         members = i.members or [uid(id, i.key, i.state)]
         return {"uid": uid(id, i.key, i.state), "members": members, "source": id, "role": i.role, "level": i.level, "topic": i.topic or id,
-                "title": i.title, "detail": i.detail, "at": i.at, "fact": i.fact if i.fact in FACTS else None, "verified": bool(i.verified),
+                "title": i.title, "detail": i.detail, "copy": i.copy, "at": i.at, "fact": i.fact if i.fact in FACTS else None, "verified": bool(i.verified),
                 "proposal": i.proposal, "suspicious": i.suspicious, "about": uid(id, i.about, "") if i.about else None,
                 "app": i.app, "person": i.person, "origin": i.origin, "people": i.people, "commitments": [] if i.suspicious else i.commitments,
                 "fulfilled": [] if i.suspicious else i.fulfilled}
