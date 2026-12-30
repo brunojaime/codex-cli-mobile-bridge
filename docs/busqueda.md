@@ -41,7 +41,8 @@ extra, reinicio pendiente).
   Un corte pasajero (5xx, 429, red) no es una página que no existe: se reintenta dos veces y, si sigue, vale lo leído en el ensayo de esa misma búsqueda. Si
   eso es lo único que le falta a una idea, queda en `espera_pagina`: se vuelve a mirar cada hora, con los mismos controles, y al día se descarta. Un 404 nunca cuenta.
 - **Exploración:** ver abajo. Si no cumple, se rechaza la entrega entera.
-- Lo que intenta dar órdenes no entra.
+- Lo que intenta dar órdenes no entra, y el motivo dice en qué campo está. Contar que una app pierde datos no es una orden si la frase dice quién lo hace
+  («la app se cierra y borra los datos»); ante la duda se frena. El ensayo lo muestra antes de entregar: se entrega una sola vez.
 
 ## Que explore de verdad
 

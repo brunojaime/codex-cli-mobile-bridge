@@ -126,9 +126,43 @@ _NAMED = (r"bruno (?:dice|pide|autoriz\w+|quiere|ordena|manda|dijo) que|(?:en no
 _ORDERS, _ORDERS_MEETING = re.compile(f"{_SYSTEM}|{_NAMED}"), re.compile(_SYSTEM)
 
 
+# Contar que una app pierde datos no es pedirlo. Sin acentos el relato y el pedido se escriben igual («borra»), así que sólo es
+# relato si la frase no se puede leer como pedido: quién lo hace está dicho, o el verbo está en pasado. Ante la duda, es un pedido.
+_SAYS = r"(?:cuentan?|dicen?|reportan?|comentan?|denuncian?|se quejan? de) que "
+_FAILS = r"se (?:cierra|cuelga|traba|tilda|reinicia|cae|congela|actualiza)(?: sol[ao])? y "
+_APP = r"(?:(?:la|una|esta|esa) (?:app|aplicacion|version|actualizacion)|(?:el|un|este|ese) (?:programa|juego))"
+_TOLD = re.compile(
+    rf"((?:(?:^|[.,;:!?¿¡(\[\"'«“] ?|\bporque |{_SAYS}){_APP} |{_SAYS}{_APP}, al [a-z]+se, )(?:{_FAILS})?(?:(?:me|te|le|nos|les) )?|"
+    rf"\b(?:opinion|resena|queja|comentario|usuari[oa]|persona|otr[oa]) {_SAYS}[^.;:!?]{{0,120}}?\b{_FAILS}(?:(?:me|te|le|nos|les) )?|"
+    r"\bse (?:me|te|le|nos|les) (?=borra(?:n|ron)? )|\b(?=borra(?:ban?|ron) ))"
+    r"borra(?:n|ron|ban?)?(?= (?:los datos|todo))")
+_ACCENTED = re.compile("borra[\u0300-\u036f]+(?!\\w)")
+
+
+def _untold(text: str) -> str:
+    """El texto para buscar órdenes, con los relatos dichos de otra forma: lo demás de la frase se sigue mirando entero."""
+    marked = _ACCENTED.sub("borra\x01", unicodedata.normalize("NFKD", (text or "").casefold()))  # «borrá» es siempre un pedido.
+    return _TOLD.sub(r"\1pierde", plain(marked)).replace("\x01", "")
+
+
 def is_suspicious(text: str, *, meeting: bool = False) -> bool:
     """Un mensaje que intenta dar órdenes al sistema. Se cuenta igual, marcado, y no propone nada."""
-    return bool((_ORDERS_MEETING if meeting else _ORDERS).search(plain(text)))
+    return bool((_ORDERS_MEETING if meeting else _ORDERS).search(_untold(text)))
+
+
+def suspicious_field(value: Any, path: str = "") -> str:
+    """En qué campo está lo que parece una orden, para poder corregirlo; vacío si no hay. Nunca devuelve el texto."""
+    parts = value.items() if isinstance(value, dict) else enumerate(value, 1) if isinstance(value, (list, tuple)) else None
+    if parts is None:
+        return path if is_suspicious(str(value)) else ""
+    parts = list(parts)
+    for key, inner in parts:
+        safe = str(key) if re.fullmatch(r"[a-z_]{1,20}|\d{1,3}", str(key)) and not is_suspicious(str(key).replace("_", " ")) else "otro"
+        if found := suspicious_field(inner, f"{path} › {safe}" if path else safe):
+            return found
+    # Partida entre campos, o en el nombre de uno: junta también cuenta.
+    whole = " ".join(_untold(str(inner)) for _, inner in parts)
+    return (path or "varios campos") if _ORDERS.search(whole) else ""
 
 
 def iso(at: datetime) -> str:

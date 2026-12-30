@@ -28,7 +28,7 @@ from backend.app.novelties.dates import ART
 from backend.app.novelties.detector import private_db
 from backend.app.novelties.memory import BadMemory, Memory, words
 from backend.app.domain.topic_owner import ENGINEER, MANAGER, Owners
-from backend.app.novelties.model import NORMAL, clean, is_suspicious, iso, plain, uid
+from backend.app.novelties.model import NORMAL, clean, is_suspicious, iso, plain, suspicious_field, uid
 from backend.app.novelties.radar import FREE, IN_QUEUE, SEED, fetch
 from backend.app.novelties.ux import reviewed, study
 
@@ -690,8 +690,8 @@ class Hunt:
         card["mercado"] = {k: clean(str(market.get(k) or ""), 240) for k in ("rubro", "cuantos", "pagan_hoy", "por_que_cambiarian")}
         card["proyectos"] = [known[plain(str(p))] for p in named if plain(str(p)) in known]
         no = lambda why: (card, NO, why)  # noqa: E731
-        if is_suspicious(" ".join(str(v) for v in raw.values())):
-            return card | {"titulo": "Idea con una orden escondida"}, NO, "Traía texto que parece una orden."
+        if where := suspicious_field(raw):
+            return card | {"titulo": "Idea con una orden escondida"}, NO, f"Traía texto que parece una orden, en «{where}»."
         if lacking := [k for k in need if not card[k]]:
             return no(f"Incompleta: falta {', '.join(lacking)}.")
         canned = card["donde"] == CANNED
