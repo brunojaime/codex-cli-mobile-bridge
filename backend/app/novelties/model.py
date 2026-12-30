@@ -53,6 +53,8 @@ class Item:
     # Lo que encontró el modelo, ya validado contra el texto: compromisos nuevos y los que se cumplieron.
     commitments: list[dict] = field(default_factory=list)
     fulfilled: list[dict] = field(default_factory=list)
+    # Texto que Bruno va a copiar tal cual, con sus renglones: va aparte, debajo de la lista.
+    copy: str = ""
     # Había que leerlo con el modelo y no se pudo (sin cupo o falló): quien lo entrega decide si espera.
     unread: bool = False
 

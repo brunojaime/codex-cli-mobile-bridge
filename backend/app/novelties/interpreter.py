@@ -105,7 +105,7 @@ def merge(messages: list[Item], ids: list[str]) -> Item:
                 detail=last.detail, thread=last.thread, about=last.about, fact=last.fact, verified=last.verified,
                 proposal=next((m.proposal for m in reversed(messages) if m.proposal), None),
                 suspicious=any(is_suspicious(m.raw) for m in messages if not m.long), members=ids, person=last.person, origin=last.origin,
-                people=last.people, long=any(m.long for m in messages))
+                people=last.people, long=any(m.long for m in messages), copy=last.copy)
 
 
 def _quoted(quote, raw: str) -> bool:

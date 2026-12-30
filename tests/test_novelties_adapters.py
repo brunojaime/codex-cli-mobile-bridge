@@ -669,3 +669,10 @@ def test_house_bills_never_pass_an_old_reading_as_todays_and_fail_out_loud():
     for answer in ((255, ""), (0, "roto"), (0, "{}")):
         with pytest.raises(rc.ConnectorError, match="No se sabe si están pagos"):
             extra.HouseBillsConnector({}, run=lambda *_, a=answer: a).read({})
+
+
+def test_the_refund_text_travels_with_its_lines(tmp_path):
+    sent = []
+    notices = [notice("reintegro|2026-12|completo", "Está la lista", "urgente", copiar="Diciembre\n\nTotal:\n1,00")]
+    detector(tmp_path, extra.HouseBillsConnector({}, run=lambda *_: (0, json.dumps(house(notices))), now=lambda: NOW), [NOW], sent).poll("servicioscasa")
+    assert [i["copy"] for s in sent for i in s["items"]] == ["Diciembre\n\nTotal:\n1,00"]
