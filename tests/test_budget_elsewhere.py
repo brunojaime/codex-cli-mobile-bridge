@@ -303,17 +303,20 @@ def test_only_the_machine_running_the_radar_can_deliver_it_from_outside(tmp_path
     """Mac, 30/12/2026: el radar podía salir a la Lenovo y su entrega se rechazaba por no venir de la Mac."""
     d = Fleet(tmp_path)
     lenovo, batata = "100.2.2.2", "100.3.3.3"
+    other = "100.4.4.4"  # La Lenovo de verdad contesta en una dirección y llama desde otra.
     hosts = {n: c | {"tailnet_bridge": f"http://{ip}:8000"} for (n, c), ip in zip(HOSTS.items(), ("100.1.1.1", lenovo, batata))}
+    hosts["lenovo"]["llama_desde"] = [other]
     d.delegation.placement._fleet = lambda: (hosts, {"order": ["mac", "lenovo", "batata"]}, "mac")
     may = lambda ip: d.governor.runs_from("radar", ip)  # noqa: E731
     d.add("Revisar el paquete de agenda")
     d.tick()
-    assert len(d.there["lenovo"].sent) == 1 and not may(lenovo)  # Corre otra cosa.
+    assert len(d.there["lenovo"].sent) == 1 and not may(lenovo) and not may(other)  # Corre otra cosa.
     d.there["lenovo"].end()
     for _ in range(2):
         d.tick()
     d.add("Radar: evaluar novedades", source="radar")
     d.tick()
+    assert may(other)
     assert len(d.there["lenovo"].sent) == 2 and may(lenovo) and not may(batata) and not may("100.9.9.9") and not may("")
     d.there["lenovo"].end()
     for _ in range(2):

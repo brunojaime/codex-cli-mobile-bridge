@@ -69,7 +69,8 @@ Con `"otras_maquinas": true` lo automático que no necesita la Mac sale a la Len
 - **Frenarlo:** «pausá lo automático» con frenar, sacarlo de la cola o quedarse sin cupo lo cortan allá. Si esa máquina no contesta, se insiste en cada vuelta hasta que
   confirme; mientras tanto figura corriendo.
 - **Si allá falla enseguida** (sesión, caída), esa máquina descansa 30 minutos y el resto de la cola sigue.
-- **El radar entrega acá:** la otra máquina puede dejar sus fichas sólo mientras corre ahí ese trabajo; el resto de lo que pide «sólo esta máquina» sigue igual.
+- **El radar entrega acá:** la otra máquina puede dejar sus fichas sólo mientras corre ahí ese trabajo. Si sale por una dirección distinta de la de su
+  Bridge, va en `flota.json` de esta máquina: `"llama_desde": ["100.x.y.z"]`. El resto de lo que pide «sólo esta máquina» sigue igual.
 - `GET /voice/budget` dice en `en` dónde corre cada uno. Los pedidos llevan la dirección de este Bridge en la red privada en lugar de `127.0.0.1`.
 
 Con el disco de la Mac bajo, sale sólo lo que puede irse. Al apagarlo no sale nada más; lo que ya está allá termina o se retoma allá.

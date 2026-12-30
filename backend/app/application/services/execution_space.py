@@ -148,9 +148,10 @@ class Placement:
     def _there(hosts: dict, me: str | None, name: str, path: str) -> str:
         return fs.map_path(path, (hosts.get(me or "") or {}).get("projects_root"), (hosts.get(name) or {}).get("projects_root"))
 
-    def address(self, name: str) -> str | None:
-        """La dirección de esa máquina en la red privada, la que se ve cuando llama."""
-        return urlsplit((self._fleet()[0].get(name) or {}).get("tailnet_bridge") or "").hostname
+    def addresses(self, name: str) -> set[str]:
+        """Desde qué direcciones de la red privada llama esa máquina: la de su Bridge y las de ``llama_desde`` en la flota, si sale por otra."""
+        host = self._fleet()[0].get(name) or {}
+        return {a for a in (urlsplit(host.get("tailnet_bridge") or "").hostname, *(host.get("llama_desde") or [])) if a}
 
     def label(self, name: str) -> str:
         return fs.label(self._fleet()[0], name)
