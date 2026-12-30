@@ -9500,6 +9500,15 @@ def _radar(container: AppContainer) -> Radar:
     return radar
 
 
+def _radar_worker(request: Request, container: AppContainer) -> None:
+    """Entrega esta máquina, o la otra de la flota mientras corre ahí el trabajo del radar (docs/presupuesto.md)."""
+    try:
+        _only_this_machine(request)
+    except HTTPException:
+        if not request.client or request.headers.get("x-forwarded-for") or not _budget(container).runs_from("radar", request.client.host):
+            raise
+
+
 @router.get("/voice/radar")
 async def get_radar(todo: bool = False, container: AppContainer = Depends(get_container)) -> dict:
     """What is new in technology: adopted, being tried, watched, and which sources could not be read."""
@@ -9523,7 +9532,7 @@ async def read_radar(request: Request, container: AppContainer = Depends(get_con
 
 @router.post("/voice/radar/fichas", status_code=201)
 async def deliver_radar(request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
-    _only_this_machine(request)
+    await run_in_threadpool(_radar_worker, request, container)
     radar = _radar(container)
     try:
         return await run_in_threadpool(radar.deliver, payload)
@@ -9533,7 +9542,7 @@ async def deliver_radar(request: Request, payload: dict, container: AppContainer
 
 @router.post("/voice/radar/fichas/{card_id}")
 async def settle_radar_card(card_id: str, request: Request, payload: RadarOutcomeRequest, container: AppContainer = Depends(get_container)) -> dict:
-    _only_this_machine(request)
+    await run_in_threadpool(_radar_worker, request, container)
     radar = _radar(container)
     try:
         return await run_in_threadpool(radar.settle, card_id, payload.estado, payload.resultado)

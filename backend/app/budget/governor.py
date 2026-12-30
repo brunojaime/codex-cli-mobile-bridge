@@ -437,6 +437,11 @@ class Governor:
         """En qué otra máquina corre, si salió de acá."""
         return next((d["runs_on"] for d in self._delegation.board() if d["id"] == item["delegation"]), None)
 
+    def runs_from(self, source: str, address: str) -> bool:
+        """Si quien llama por la red privada es la máquina donde ahora corre un trabajo de esa fuente. Nada más la habilita a entregar."""
+        place = self._delegation.placement
+        return place is not None and any(place.address(host) == address for i in self._items(RUNNING) if i["source"] == source and (host := self._host(i)))
+
     def _can_travel(self, item: dict) -> bool:
         """Lo que lleva el freno del servidor (correcciones, lo que vuelve de la nube) se queda: los otros Bridges no lo tienen."""
         source = item["source"]

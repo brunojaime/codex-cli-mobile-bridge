@@ -297,3 +297,25 @@ def test_the_other_machine_is_stopped_through_its_api(monkeypatch):
     team, asked = RemoteTeam("lenovo", "Lenovo", "http://l:8000"), []
     monkeypatch.setattr(team, "_call", lambda method, path, form=None, payload=None: asked.append((method, path)) or {"status": "cancelled"})
     assert team.cancel("a/b") == "cancelled" and asked == [("POST", "/jobs/a%2Fb/cancel")]
+
+
+def test_only_the_machine_running_the_radar_can_deliver_it_from_outside(tmp_path):
+    """Mac, 30/12/2026: el radar podía salir a la Lenovo y su entrega se rechazaba por no venir de la Mac."""
+    d = Fleet(tmp_path)
+    lenovo, batata = "100.2.2.2", "100.3.3.3"
+    hosts = {n: c | {"tailnet_bridge": f"http://{ip}:8000"} for (n, c), ip in zip(HOSTS.items(), ("100.1.1.1", lenovo, batata))}
+    d.delegation.placement._fleet = lambda: (hosts, {"order": ["mac", "lenovo", "batata"]}, "mac")
+    may = lambda ip: d.governor.runs_from("radar", ip)  # noqa: E731
+    d.add("Revisar el paquete de agenda")
+    d.tick()
+    assert len(d.there["lenovo"].sent) == 1 and not may(lenovo)  # Corre otra cosa.
+    d.there["lenovo"].end()
+    for _ in range(2):
+        d.tick()
+    d.add("Radar: evaluar novedades", source="radar")
+    d.tick()
+    assert len(d.there["lenovo"].sent) == 2 and may(lenovo) and not may(batata) and not may("100.9.9.9") and not may("")
+    d.there["lenovo"].end()
+    for _ in range(2):
+        d.tick()
+    assert not may(lenovo)

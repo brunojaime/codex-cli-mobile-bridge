@@ -17,6 +17,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Callable, Iterable
 
 from backend.app.application.services import fleet_service as fs
@@ -146,6 +147,10 @@ class Placement:
     @staticmethod
     def _there(hosts: dict, me: str | None, name: str, path: str) -> str:
         return fs.map_path(path, (hosts.get(me or "") or {}).get("projects_root"), (hosts.get(name) or {}).get("projects_root"))
+
+    def address(self, name: str) -> str | None:
+        """La dirección de esa máquina en la red privada, la que se ve cuando llama."""
+        return urlsplit((self._fleet()[0].get(name) or {}).get("tailnet_bridge") or "").hostname
 
     def label(self, name: str) -> str:
         return fs.label(self._fleet()[0], name)
