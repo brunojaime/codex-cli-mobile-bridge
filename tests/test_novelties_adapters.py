@@ -697,17 +697,24 @@ def test_the_refund_view_asks_the_robot_and_never_hides_what_is_missing():
         connector.read({"ver": "reintegro"})
 
 
+def test_four_days_between_readings_is_not_a_delay_and_says_when_it_reads_again():
+    answer = house([], corrida=at(days=-4), ultima_lectura=at(days=-4), proxima_lectura="2026-12-23", atrasado=False)
+    reading = extra.HouseBillsConnector({}, run=lambda *_: (0, json.dumps(answer)), now=lambda: NOW).read({})
+    assert reading.warnings == []
+    assert reading.data["ultima_lectura"] and reading.data["proxima_lectura"] == "2026-12-23"
+
+
 def test_house_bills_never_pass_an_old_reading_as_todays_and_fail_out_loud():
     asked = []
     def run(argv, _script):
         asked.append(argv[-1])
-        return 0, json.dumps(house([], corrida=at(days=-2), situacion={"todo_pago": None, "texto": "No puedo asegurar que esté todo pago.", "impagas": [], "sin_leer": [
+        return 0, json.dumps(house([], corrida=at(days=-7), ultima_lectura=at(days=-7), proxima_lectura="2026-12-20", atrasado=True, situacion={"todo_pago": None, "texto": "No puedo asegurar que esté todo pago.", "impagas": [], "sin_leer": [
             {"servicio": "Edesur", "domicilio": "Calle Falsa 100", "ultima_lectura": at(days=-2)}]}))
     connector = extra.HouseBillsConnector({}, run=run, now=lambda: NOW)
     reading = connector.read({"mes": "2026-12"})
     assert asked == [".local/bin/nienfos-servicios-casa estado --json --mes 2026-12"]
     assert reading.data["situacion"]["todo_pago"] is None
-    assert any("no corre desde" in w for w in reading.warnings) and any("Sin lectura de hoy: Edesur" in w for w in reading.warnings)
+    assert any("tenía que leer el 2026-12-20 y no leyó" in w for w in reading.warnings) and any("Sin una lectura al día: Edesur" in w for w in reading.warnings)
     with pytest.raises(rc.BadQuery):
         connector.read({"mes": "12; rm -rf ~"})
     for answer in ((255, ""), (0, "roto"), (0, "{}")):
