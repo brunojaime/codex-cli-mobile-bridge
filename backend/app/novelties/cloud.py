@@ -920,7 +920,7 @@ class Cloud:
                 self._governor.add(id=f"repaso-{package}-{now.astimezone(ART).date()}", title=f"Repaso a fondo del SDK: {package}", size="medio", source="equipo", kind="sdk",
                                    why=f"{changed}Lo usan o lo van a usar varias apps: una falla se copia a todas. Buscá {FOCUS}. Después, lo que su último informe dejó como «Qué falta» y se pueda hacer sin una persona.",
                                    evidence=f"packages/{package} en main de nienfos-platform, sus pruebas y sus informes en docs/reports.",
-                                   done="Cada falla reproducida, corregida en el SDK con una prueba que se vio fallar y versión nueva en main; suite del paquete en verde. Sin tocar apps ni agregar relleno: si no hay nada que valga la pena, se dice y se termina.")
+                                   done="Tres pasadas distintas: 1) plata, permisos y datos de otro negocio; 2) lo repetido, lo simultáneo, fechas y errores tragados; 3) uso real, instalado en un consumidor limpio y, si tiene pantalla, en Chromium a 360 y 1280 px y con teclado. Cada falla, corregida con una prueba que se vio fallar. Suite en verde y versión nueva en main. Sin relleno ni tocar apps: si no hay nada, se dice.")
             except ValueError:
                 pass  # Ya estaba.
             self._meta(f"repaso:{package}", iso(now))

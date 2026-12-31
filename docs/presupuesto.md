@@ -30,8 +30,9 @@ Mac, Lenovo, Batata┘
 - **Parado más de una hora con trabajo pendiente:** primero sale lo que puede ir a la nube, la Lenovo o Batata, también con el disco de la Mac lleno. Si no hay adónde, Bruno recibe un
   aviso con la causa, uno por parada. De noche espera a las 8.
 - **Una línea por noche** (21:30, dentro del resumen): cuánto va, cuánto se esperaba y qué quedó terminado.
-- **Cuánto trabajo hace falta:** con chats de 5 puntos por día quedan 9 o 10 para lo automático. Las ideas solas dan unos 6, porque la Mac las comprueba de a una; el resto son
-  8 a 12 trabajos por día del SDK que puedan correr en varias máquinas. Los repasos del SDK ([nube.md](nube.md)) reponen los que falten; si aun así no alcanza, la semana cierra más abajo.
+- **Cuánto trabajo hace falta:** con chats de 5 puntos por día quedan unos 9 para lo automático. Una idea gasta 0,22 y la Mac termina una cada 40 minutos: hasta 8 por día, mientras haya
+  ideas. El resto son trabajos del SDK, que pueden correr en varias máquinas: uno corto gasta 0,1 y uno de varias pasadas 0,2 a 0,3. Los repasos ([nube.md](nube.md)) los reponen; si
+  aun así no alcanza, la semana cierra más abajo.
 - `tests/test_weekly_goal.py` corre el regulador de verdad una semana entera: normal, atrasada, sin disco, sin poder leer el uso, el último día y con ideas acumuladas.
 
 ## Si falla el lector del uso

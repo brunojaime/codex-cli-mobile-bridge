@@ -1,7 +1,7 @@
 """La meta de la semana: el regulador de verdad durante siete días, con trabajos, máquinas y chats inventados.
 
-Los costos y tiempos salen de lo medido en la cola real entre el 23 y el 31/12/2026 (docs/presupuesto.md): un trabajo del SDK gasta 0,17 puntos por hora, armar
-una idea 0,23 en total entre la nube y la Mac. Lo que se mira es cómo cierra la semana, que nunca pase de 99 y que los chats tengan siempre sus 10 puntos del día."""
+Los costos y tiempos salen de lo medido en la cola real entre el 23 y el 31/12/2026 (docs/presupuesto.md): una idea gasta 0,22 en total entre la nube y la Mac; uno
+del SDK, de 0,1 el corto a 0,34 el de varias pasadas (acá, 0,34: con los cortos hace falta el triple y la semana cierra más abajo, ver docs/presupuesto.md). Lo que se mira es cómo cierra la semana, que nunca pase de 99 y que los chats tengan siempre sus 10 puntos del día."""
 from __future__ import annotations
 
 from collections import Counter
@@ -18,8 +18,8 @@ from backend.app.novelties.model import URGENT
 START = datetime(2026, 12, 31, 2, 0, tzinfo=ART)
 RESET = START + timedelta(days=7)
 USD = 45.0                                         # Dólares de lista por punto, medido.
-COST = {"equipo": (.34, 120), "correccion": (.05, 40), "motor": (.06, 50), "busqueda": (.05, 10), "idea": (.1, 50)}   # Puntos y minutos en una máquina.
-CLOUD = (.13, 90)                                  # Lo que la nube programa de una idea, antes de que la Mac la termine.
+COST = {"equipo": (.34, 120), "correccion": (.05, 40), "motor": (.06, 50), "busqueda": (.05, 10), "idea": (.17, 40)}   # Puntos y minutos en una máquina.
+CLOUD = (.05, 20)                                  # Lo que la nube programa de una idea, antes de que la Mac la termine.
 STEP = timedelta(minutes=10)
 AWAKE = range(9, 24)
 
