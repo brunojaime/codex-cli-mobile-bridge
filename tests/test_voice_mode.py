@@ -92,6 +92,9 @@ class _FakeMessageService:
         self.submitted: list[dict] = []
         self.messages: dict[str, list[_FakeMessage]] = {}
 
+    def list_recent_messages(self, session_id, *, limit):
+        return getattr(self, "messages", {}).get(session_id, [])[-limit:]
+
     def list_messages(self, session_id: str):
         return self.messages.get(session_id, [])
 

@@ -71,6 +71,9 @@ class FakeBridge:
         self.steered: list[tuple[str, str]] = []
         self._n = 0
 
+    def list_recent_messages(self, session_id, *, limit):
+        return getattr(self, "messages", {}).get(session_id, [])[-limit:]
+
     def _id(self, prefix: str) -> str:
         self._n += 1
         return f"{prefix}{self._n}"

@@ -52,6 +52,7 @@ SUMMARY_TIMEOUT_SECONDS = 45.0
 
 QuickModel = Callable[[str, str, float], str | None]
 
+from backend.app.novelties.links import missing_link  # noqa: E402
 from backend.app.application.services.voice_speech_guard import (  # noqa: E402
     check_speech,
     check_transcript,
@@ -206,8 +207,10 @@ READ_RULES = (
     "Bruno te escribe o te habla desde el celular y esta vez lee tu respuesta "
     "en pantalla, no la escucha. Respondé en castellano rioplatense, claro y "
     "breve: unas pocas frases o una lista corta si ayuda. Sin rutas de "
-    "archivos, código ni identificadores largos salvo que los pida. Si la "
-    "tarea lleva tiempo, hacela y al final contá el resultado. Si necesitás "
+    "archivos, código ni identificadores largos salvo que los pida. "
+    "Si le pedís que mire, abra o pruebe algo publicado, la dirección va en ese "
+    "mismo mensaje: está en el celular y no la puede buscar. "
+    "Si la tarea lleva tiempo, hacela y al final contá el resultado. Si necesitás "
     "su OK (producción, mensajes a terceros, plata real), preguntale sí o no y "
     "esperá."
 )
@@ -220,7 +223,10 @@ RICH_READ_RULES = (
     "negritas, listas cortas y tablas chicas. Si hay un informe, captura o "
     "archivo que le sirva y existe, enlazalo con su ruta absoluta, así: "
     "[Informe](/ruta/informe.md); fuera de esos enlaces, sin rutas, código "
-    "ni identificadores largos salvo que los pida. Si la tarea lleva tiempo, "
+    "ni identificadores largos salvo que los pida. "
+    "Si le pedís que mire, abra o pruebe algo publicado, la dirección va en ese "
+    "mismo mensaje: está en el celular y no la puede buscar. "
+    "Si la tarea lleva tiempo, "
     "hacela y al final contá el resultado. Si necesitás su OK (producción, "
     "mensajes a terceros, plata real), preguntale sí o no y esperá."
 )
@@ -352,6 +358,16 @@ RESULT_BLOCK = (
     "{content}\n>>>\nSi Bruno decide seguir (corregir, pasar a QA, responder "
     "la decisión), mandalo sólo con su orden explícita a "
     "POST {bridge_url}/voice/executions/{id}/message."
+)
+
+# El control de backend/app/novelties/links.py: lo que mandó a mirar sin decir dónde.
+RESULT_WITHOUT_LINK = (
+    "\nOjo: ahí le pide a Bruno que mire algo («{asked}») y no trae la dirección. Buscala en el proyecto y "
+    "pasásela por escrito junto con el pedido (si te está escuchando, ofrecésela); si no hay ninguna, decíselo."
+)
+REPLY_WITHOUT_LINK = (
+    "En tu respuesta anterior le pediste que mirara algo sin pasarle la dirección: «{asked}». Si todavía viene al "
+    "caso, dásela en ésta."
 )
 
 REMOTE_RESULT_NOTE = (
@@ -798,6 +814,9 @@ class VoiceModeService:
         parts.extend(self._remote_chat_parts(role.id, session_id, state))
         if output == "read":
             parts.append(RICH_READ_RULES if rich else READ_RULES)
+            asked = self._asked_without_link(session_id)
+            if asked:
+                parts.append(REPLY_WITHOUT_LINK.format(asked=asked))
         else:
             parts.append(VOICE_RULES)
         parts.append(DECISION_RULES)
@@ -813,6 +832,13 @@ class VoiceModeService:
         if alert:
             parts.append(alert)
         return "\n\n".join(parts)
+
+    def _asked_without_link(self, session_id: str) -> str | None:
+        """Lo que la última respuesta de esta charla mandó a mirar sin decir dónde."""
+        for message in reversed(self._message_service.list_recent_messages(session_id, limit=6)):
+            if str(getattr(message.role, "value", message.role)) == "assistant" and (message.content or "").strip():
+                return missing_link(message.content)
+        return None
 
     # -- lo que quedó de la charla de otro rol ---------------------------------
     def _hand(self, state: dict, sender: str, owner: str, text: str) -> None:
@@ -1848,6 +1874,9 @@ class VoiceModeService:
             content=(result.get("content") or result.get("summary") or "").strip() or "(sin texto)",
             bridge_url=self._bridge_url,
         )
+        asked = missing_link(result.get("content") or result.get("summary") or "")
+        if asked:
+            block += RESULT_WITHOUT_LINK.format(asked=asked)
         return block + (REMOTE_RESULT_NOTE.format(label=result["origin_label"]) if result.get("origin_label") else "")
 
     @staticmethod
