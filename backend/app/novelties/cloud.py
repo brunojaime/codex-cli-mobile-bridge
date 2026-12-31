@@ -39,9 +39,9 @@ REPO = "https://github.com/brunojaime/nienfos-platform.git"
 REPORTS = "docs/reports/nube-sdk"
 TRIES = 3                                      # Sesiones por revisión: cada una gasta.
 TOP = 4                                        # Bruno, 25/12/2026: 3 o 4 a la vez como máximo. La configuración puede bajarlo, no subirlo.
-DEFAULTS = {"activo": False, "tarea": "", "simultaneas": 3, "por_dia": 6, "plazo_min": 90, "automatica": True, "cambio_minimo": 400,
+DEFAULTS = {"activo": False, "tarea": "", "simultaneas": 3, "por_dia": 6, "plazo_min": 90, "automatica": True, "cambio_minimo": 400, "repasos": False, "repasos_en_cola": 6, "repaso_dias": 14,
             "tarea_trabajos": "", "demos": False, "correcciones": False, "pruebas": False, "trabajos_por_dia": 6, "plazo_demo_min": 180}
-LIMITS = {"trabajos_por_dia": (0, 50), "plazo_demo_min": (10, 600), "simultaneas": (0, TOP), "por_dia": (0, 50), "plazo_min": (10, 600), "cambio_minimo": (1, 10**9)}
+LIMITS = {"trabajos_por_dia": (0, 50), "plazo_demo_min": (10, 600), "simultaneas": (0, TOP), "por_dia": (0, 50), "plazo_min": (10, 600), "cambio_minimo": (1, 10**9), "repasos_en_cola": (0, 20), "repaso_dias": (7, 365)}
 STILL = timedelta(minutes=10)                  # Quieta puede estar esperando un proceso suyo: recién acá se da por terminada sin informe.
 MAX_USD = 100                                  # Más que esto en una revisión es un archivo roto, no un gasto.
 AUTHOR = "noreply@anthropic.com"
@@ -828,6 +828,7 @@ class Cloud:
             self._follow(r)
         if self.active:
             self._propose()
+            self._rounds()
 
     def _orphans(self) -> None:
         """En la cola del regulador, pero sin registro acá (se perdió o se restauró de un respaldo): no hay con qué seguirla."""
@@ -892,6 +893,38 @@ class Cloud:
         lines, package = max(changed, default=(0, ""))
         if lines >= int(rule["cambio_minimo"]):
             self.request({"paquetes": [package], "foco": f"lo que cambió desde {(self._meta(f'visto:{package}') or base)[:12]} ({lines} renglones); además, {FOCUS}"}, ordered=False)
+
+    def _rounds(self) -> None:
+        """Que a la cola no le falte trabajo del SDK (Bruno, 31/12/2026: cerrar la semana entre 95 y 99 %): el paquete que más cambió desde su último repaso entra como un
+        trabajo que puede hacer cualquier máquina. Ninguno se repite antes de ``repaso_dias`` (la mitad, con la semana atrasada): si ya se repasaron todos, no se inventa."""
+        rule, now = self.rule(), self._now()
+        if not rule["repasos"] or (self._meta("repaso_mirado") or "") > iso(now - timedelta(minutes=30)) or self._governor.blocked(disk=False):
+            return
+        missing = int(rule["repasos_en_cola"]) - self._governor.travelling()
+        if missing <= 0:
+            return
+        self._meta("repaso_mirado", iso(now))
+        try:
+            self._git.fetch()
+            old = iso(now - timedelta(days=int(rule["repaso_dias"]) / (2 if self._governor.behind else 1)))
+            due = [p for p in self._git.packages() if (self._meta(f"repaso:{p}") or "") < old]
+            base = self._meta("desde") or self._meta("desde", self._git.head())
+            rows = sorted(((self._git.since(self._meta(f"repaso_en:{p}") or base, p), p) for p in due), reverse=True)[:missing]
+            head = self._git.head()
+        except CloudDown as exc:
+            self._quiet = clean(str(exc), 200)
+            return
+        for lines, package in rows:
+            changed = f"Cambiaron {lines} renglones desde el último repaso. " if lines else ""
+            try:
+                self._governor.add(id=f"repaso-{package}-{now.astimezone(ART).date()}", title=f"Repaso a fondo del SDK: {package}", size="medio", source="equipo", kind="sdk",
+                                   why=f"{changed}Lo usan o lo van a usar varias apps: una falla se copia a todas. Buscá {FOCUS}. Después, lo que su último informe dejó como «Qué falta» y se pueda hacer sin una persona.",
+                                   evidence=f"packages/{package} en main de nienfos-platform, sus pruebas y sus informes en docs/reports.",
+                                   done="Cada falla reproducida, corregida en el SDK con una prueba que se vio fallar y versión nueva en main; suite del paquete en verde. Sin tocar apps ni agregar relleno: si no hay nada que valga la pena, se dice y se termina.")
+            except ValueError:
+                pass  # Ya estaba.
+            self._meta(f"repaso:{package}", iso(now))
+            self._meta(f"repaso_en:{package}", head)
 
     # -- mostrar -------------------------------------------------------------------------
     @staticmethod

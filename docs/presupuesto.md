@@ -31,7 +31,7 @@ Mac, Lenovo, Batata┘
   aviso con la causa, uno por parada. De noche espera a las 8.
 - **Una línea por noche** (21:30, dentro del resumen): cuánto va, cuánto se esperaba y qué quedó terminado.
 - **Cuánto trabajo hace falta:** con chats de 5 puntos por día quedan 9 o 10 para lo automático. Las ideas solas dan unos 6, porque la Mac las comprueba de a una; el resto son
-  8 a 12 trabajos por día del SDK que puedan correr en varias máquinas. Si la cola no los tiene, la semana cierra más abajo.
+  8 a 12 trabajos por día del SDK que puedan correr en varias máquinas. Los repasos del SDK ([nube.md](nube.md)) reponen los que falten; si aun así no alcanza, la semana cierra más abajo.
 - `tests/test_weekly_goal.py` corre el regulador de verdad una semana entera: normal, atrasada, sin disco, sin poder leer el uso, el último día y con ideas acumuladas.
 
 ## Si falla el lector del uso

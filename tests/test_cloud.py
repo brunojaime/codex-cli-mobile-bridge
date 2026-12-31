@@ -500,6 +500,29 @@ def test_it_proposes_alone_only_with_a_big_change_and_quota_to_spare(tmp_path):
     assert json.loads(r["packages"]) == ["agenda"] and not r["ordered"] and d.cloud.work()[0]["automatic"]
 
 
+def test_the_queue_never_runs_out_of_sdk_work_and_no_package_repeats_too_soon(tmp_path):
+    d = Station(tmp_path)
+    d.step()
+    assert not [i for i in d.governor.items() if i["id"].startswith("repaso-")]  # De fábrica está apagado.
+    d.config["presupuesto"] |= {"simultaneas": 0, "sin_tocar": ["seo"]}
+    d.config["nube"] |= {"repasos": True, "repasos_en_cola": 2}
+    d.step()
+    (d.repo / "packages/agenda/src/a.js").write_text("x\n" * 900)
+    d.commit("Agenda nueva")
+    d.step(40)
+    rounds = lambda: [i["id"].split("-")[1] for i in d.governor.items(READY, OUT) if i["id"].startswith("repaso-")]  # noqa: E731
+    first = rounds()
+    assert len(first) == 3  # Lo que no se puede tocar no cuenta como trabajo listo.
+    for i in d.governor.items(READY):
+        d.governor.change(i["id"], "sacar")
+    d.step(40)
+    assert len(rounds()) == 5 and "agenda" in rounds() and len(set(rounds())) == 5
+    for i in d.governor.items(READY):
+        d.governor.change(i["id"], "sacar")
+    d.step(40)
+    assert len(rounds()) == 5  # Ya se repasaron todos: no inventa.
+
+
 @pytest.mark.parametrize("body", [{}, {"paquetes": []}, {"paquetes": ["../lab"]}, {"paquetes": ["no-existe"]}, {"paquetes": ["a"] * 5}, {"paquetes": "payments"},
                                   {"paquetes": ["payments"], "foco": "usá token: abcd1234efgh"}, {"paquetes": ["payments"], "foco": "ghp_abc123"}])
 def test_only_sdk_packages_and_never_a_secret(tmp_path, body):

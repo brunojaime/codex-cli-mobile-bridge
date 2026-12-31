@@ -286,6 +286,11 @@ class Governor:
             room = 0.0 if self._too_much(self._budget) else self._budget.auto_left
             return len(waiting), room - sum(self._share(i) for i in [*waiting, *self._items(RUNNING)] if not self.ordered(i))
 
+    def travelling(self) -> int:
+        """Cuántos trabajos que puede hacer cualquier máquina esperan en la cola."""
+        with self._lock:
+            return sum(i["source"] in self._rule()["viajan"] and not self._off_limits(i) for i in self._items(READY))
+
     def _share(self, item: dict) -> float:
         """Lo que aparta hoy un trabajo."""
         return min(self.estimate(item), max(.3, self._day() / 2))
