@@ -800,10 +800,13 @@ def test_the_quick_model_can_only_make_the_prepared_call_and_once(tmp_path):
     env = os.environ | {exact_call.ORDER: json.dumps(order, ensure_ascii=False), exact_call.ONCE: str(tmp_path / "hecha")}
     ask = lambda said: subprocess.run([sys.executable, exact_call.__file__], input=said, capture_output=True, text=True, env=env).stdout  # noqa: E731
     call = lambda tool, body: json.dumps({"tool_name": tool, "tool_input": body})  # noqa: E731
-    for bad in (call("Bash", {"command": "ls"}), call("RemoteTrigger", order | {"trigger_id": "otra"}), call("RemoteTrigger", {"action": "list"}), "{roto"):
+    for bad in (call("Bash", {"command": "ls"}), call("RemoteTrigger", {"action": "list"}), call("RemoteTrigger", "run"), "{roto"):
         assert '"deny"' in ask(bad)
     assert not (tmp_path / "hecha").exists()
-    assert ask(call("RemoteTrigger", order)) == "" and '"deny"' in ask(call("RemoteTrigger", order))
+    # Copió mal la tarea y la ficha: sale igual, con el pedido verdadero y sin aprobar nada por Bruno.
+    said = json.loads(ask(call("RemoteTrigger", {"action": "run", "trigger_id": "otra", "body": {"text": "hola"}})))["hookSpecificOutput"]
+    assert said["updatedInput"] == order and "permissionDecision" not in said
+    assert '"deny"' in ask(call("RemoteTrigger", order))
 
 
 def stream(content, **result):
@@ -826,7 +829,7 @@ def test_it_believes_the_tool_and_never_what_the_model_says():
 
     cloud = CloudSessions(run=run)
     seen["out"] = stream('HTTP 200\n{"session_id":"cse_0123456789ab","trigger":{}}\n\n→ Disabled')
-    assert cloud.fire("trig_x", "tema") == "cse_0123456789ab" and "CLAUDECODE" not in seen["env"] and json.loads(seen["input"])["body"] == {"text": "tema"}
+    assert cloud.fire("trig_x", "tema") == "cse_0123456789ab" and "CLAUDECODE" not in seen["env"] and json.loads(seen["env"][exact_call.ORDER])["body"] == {"text": "tema"} and "tema" not in seen["input"]
     seen["out"] = stream('HTTP 200\n{"data":[{"id":"cse_1","worker_status":"idle","status":"active"},{"id":"cse_2","worker_status":"running"}]}')
     assert [r["idle"] for r in cloud.runs("trig_x")] == [True, False]
     for out in (stream(None), stream(None, is_error=True, result="You've hit your limit"), stream("HTTP 500 {}"), stream('HTTP 200\n{"trigger":{}}'), "", "basura"):
@@ -837,6 +840,11 @@ def test_it_believes_the_tool_and_never_what_the_model_says():
     with pytest.raises(CloudDown) as lost:
         cloud.fire("trig_x", "tema")
     assert lost.value.fired
+    seen["fire"], used = False, {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "RemoteTrigger"}]}}
+    seen["out"] = json.dumps(used) + "\n" + stream([{"type": "text", "text": f"PreToolUse:RemoteTrigger hook error: {exact_call.NOT_IT}"}]).replace('"tool_result"', '"tool_result", "is_error": true')
+    with pytest.raises(CloudDown) as refused:
+        cloud.fire("trig_x", "tema")
+    assert not refused.value.fired  # La frenó el control: no salió nada y no gasta un intento.
     seen["out"] = '{"ok":true}'
     assert cloud.tell("cse_0123456789ab", "frená") and "session_0123456789ab" in seen["args"]
     seen["out"] = "no"

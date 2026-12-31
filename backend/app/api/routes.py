@@ -9441,6 +9441,17 @@ def _opportunity_view(o: dict) -> dict:
             "primer_paso": o["step"], "rol": o["role"], "estado": o["state"], "motivo": o["reason"], "propuesta": o["created"]}
 
 
+def _calling_chat(container: AppContainer) -> Callable[[], str | None]:
+    """El chat del agente que llama; vacío si es un agente y no se sabe cuál; ``None`` si no es ninguno. Se arma en el pedido y se mira después: tarda."""
+    folder, scope = str(agents_folder(container.settings)), CALLER.get()
+
+    def caller() -> str | None:
+        line = agent_line(scope, folder)
+        job = container.message_service.get_job(agent_job(line, folder)) if line else None
+        return None if line is None else job.session_id if job else ""
+    return caller
+
+
 def _budget(container: AppContainer) -> Governor:
     budget = _news_desk(container).budget
     if budget is None:
@@ -9457,13 +9468,20 @@ async def get_budget(container: AppContainer = Depends(get_container)) -> dict:
 
 
 @router.post("/voice/budget/cola", status_code=201)
-async def add_budget_work(payload: BudgetWorkRequest, container: AppContainer = Depends(get_container)) -> dict:
+async def add_budget_work(payload: BudgetWorkRequest, request: Request, container: AppContainer = Depends(get_container)) -> dict:
+    """Asked by Bruno to a role, or by an execution he ordered (``origen``)."""
     budget = _budget(container)
+    if payload.origen:
+        _only_this_machine(request)
+    caller = _calling_chat(container)
 
     def run() -> dict:
-        _voice_mode_service(container).budget_order(payload.role, "cola")
+        if payload.origen:
+            budget.check_origin(payload.origen, caller())
+        else:
+            _voice_mode_service(container).budget_order(payload.role, "cola")
         return budget.add(title=payload.titulo, why=payload.por_que, evidence=payload.evidencia, size=payload.tamano, done=payload.terminado,
-                          project=payload.proyecto)
+                          project=payload.proyecto, kind=payload.clase)
     return await run_in_threadpool(_memory_call, run)
 
 
@@ -9851,13 +9869,7 @@ async def get_cloud_review(review_id: str, container: AppContainer = Depends(get
 async def ask_cloud(request: Request, payload: dict, container: AppContainer = Depends(get_container)) -> dict:
     """A review of SDK packages, or new tests for them: asked by Bruno to a role, or by an execution he ordered."""
     _only_this_machine(request)
-    cloud, folder, scope = _cloud(container), str(agents_folder(container.settings)), CALLER.get()
-
-    def caller() -> str | None:
-        """El chat del agente que llama; vacío si es un agente y no se sabe cuál."""
-        line = agent_line(scope, folder)
-        job = container.message_service.get_job(agent_job(line, folder)) if line else None
-        return None if line is None else job.session_id if job else ""
+    cloud, caller = _cloud(container), _calling_chat(container)
 
     def run() -> dict:
         if payload.get("origen"):

@@ -36,7 +36,7 @@ Al apagarla no sale nada nuevo y a lo que corre se le pide que frene; al prender
 ## Qué se manda
 
 - **Lo que pide Bruno:** a un rol («mandá pagos a la nube»: un mensaje vale para una revisión, y sólo desde la charla de ese rol), o lo que manda una ejecución que él ordenó (`origen`, el id de la que llama). Si el Bridge no puede comprobar qué agente llama, responde 409. Cuenta como chat de Bruno, no espera el cupo automático, y no sale con 5 puntos o menos de la semana.
-- **Sola:** sólo con la cola vacía y cupo automático de sobra, el paquete con más de `cambio_minimo` renglones de código cambiados desde la última vez que se miró, se haya unido o no. De a una.
+- **Sola:** con cupo automático de sobra, aunque haya ideas en la cola (con la semana atrasada, dos a la vez), el paquete con más de `cambio_minimo` renglones de código cambiados desde la última vez que se miró, se haya unido o no. De a una.
 
 - **Demos y correcciones:** salen de su cola de siempre, en su turno. De una demo viaja sólo la ficha pública de la idea: sin clientes, señales ni comparaciones. Una corrección va sólo si es del SDK, nombra de uno a tres paquetes, no es urgente ni grave ni toca producción, y es su primer intento. Lo que parezca traer una clave, un dato privado o pase de 14.000 letras se hace en la Mac, sin avisar a nadie.
 
@@ -78,7 +78,7 @@ Todo se comprueba en `~/.cache/nienfos-nube/copia`, una sola y reutilizable, con
 
 Hay una tarea programada de claude.ai, **sin horario y sin conectores**, con las reglas fijas; el trabajo está en `scripts/nube/PEDIDO.md` del SDK. Las demos, correcciones y pruebas usan otra igual (`tarea_trabajos`), con `PEDIDO-TRABAJO.md` y el resumen `CONTEXTO.md`. El Bridge sólo las dispara con la clave y los paquetes o la ficha, y rechaza un foco que parezca traer una clave.
 
-- `cloud_sessions.py` usa la CLI con el modelo rápido como caño: `exact_call.py` corta toda llamada que no sea exactamente la preparada, y sólo deja una. Se cree lo que devuelve la herramienta, no lo que dice el modelo.
+- `cloud_sessions.py` usa la CLI con el modelo rápido como caño: `exact_call.py` deja una sola llamada y le pone él mismo la orden preparada, letra por letra: el modelo no la copia (hasta el 31/12 la copiaba, se equivocaba y gastaba los tres intentos). Se cree lo que devuelve la herramienta, no lo que dice el modelo.
 - **Permisos:** disparar una sesión pide aprobación. Se usa el modo que Bruno configuró para los agentes de este Bridge (`CLAUDE_PERMISSION_MODE`, hoy `bypassPermissions`). Si se cambia por uno que pregunta, la nube deja de salir y el trabajo queda en la cola.
 - **Lo que no tiene traba técnica:** la app de GitHub llega a todos los repositorios de Bruno. Que la nube use sólo éste lo dicen el pedido y la tarea; que una rama no llegue a `main` lo limita además el permiso de cada sesión, y el Bridge lo controla.
 

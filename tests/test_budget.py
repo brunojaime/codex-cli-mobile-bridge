@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from backend.app.application.services.voice_delegation_service import ANSWER_WITHIN, FINISHED, STOPPED, WORKING
 from backend.app.budget import ledger
 from backend.app.budget.governor import DONE, OUT, PAUSED, READY, RUNNING, STUCK, Governor
-from backend.app.budget.plan import Reading, Spend, compute, edges, steady
+from backend.app.budget.plan import Reading, Spend, compute, edges, pace, steady
 from backend.app.infrastructure.config.settings import Settings
 from backend.app.main import create_app
 from backend.app.novelties import desk as desk_module
@@ -51,11 +51,11 @@ def test_the_example_bruno_gave():
 
 
 def test_today_as_bruno_read_it():
-    """23/12: 70% a la medianoche, 73% a las 8:38, todo de chats: 7 para chats y 20 para lo automático."""
+    """23/12: 70% a la medianoche, 73% a las 8:38, todo de chats: 7 para chats y 20 para lo automático (desde el 31/12, 19)."""
     now = datetime(2026, 12, 23, 8, 38, tzinfo=ART)
     readings = [Reading(datetime(2026, 12, 22, 23, 58, tzinfo=ART), 70, RESET), Reading(now, 73, RESET)]
     b = compute(readings, [Spend(now - timedelta(hours=7), 90, False)], now)
-    assert (b.days_left, b.chats_used, b.chats_left, b.auto_today, b.auto_left) == (1, 3, 7, 20, 20)
+    assert (b.days_left, b.chats_used, b.chats_left, b.auto_today, b.auto_left) == (1, 3, 7, 20, 19)  # Se apunta a 99.
 
 
 def test_unused_automatic_also_carries_over():
@@ -85,15 +85,56 @@ def test_every_simulated_week_ends_close_to_full_and_bruno_always_had_his_ten(ch
     assert total + last.auto_left >= 98 and total <= 100.01
 
 
-def test_the_last_day_releases_what_chats_did_not_use_unless_bruno_is_chatting():
+def test_the_last_day_releases_what_chats_did_not_use_and_keeps_what_bruno_can_still_spend():
     data = lambda now: ([Reading(day(7, 0) - timedelta(minutes=5), 80, RESET), Reading(now, 82, RESET)], [Spend(day(7, 9), 2, False)])  # noqa: E731
-    evening = RESET - timedelta(hours=6)
-    assert compute(*data(evening), evening).released == 0
+    morning, evening = RESET - timedelta(hours=13), RESET - timedelta(hours=6)
+    assert compute(*data(morning), morning).released == 0
+    assert compute(*data(evening), evening).released == pytest.approx(8 * 9 / 12) and compute(*data(evening), evening, last_chat=evening).released == 2
     late = RESET - timedelta(hours=1)
     free = compute(*data(late), late, last_chat=late - timedelta(hours=3))
-    assert free.released > 5 and free.chats_left >= 1 and free.auto_left == pytest.approx(18 - free.chats_left)
+    assert free.chats_left == 0 and free.auto_left == 17
     back = compute(*data(late), late, last_chat=late - timedelta(minutes=3))
-    assert back.released == 0 and back.chats_left == 8
+    assert back.chats_left == 1  # Chateando: en una hora no gasta más que eso, y no se le toca.
+
+
+def test_what_chats_do_not_use_today_is_released_today_and_never_from_the_next_days():
+    now = day(3, 23)
+    b = compute(*week((10, 4), (10, 4), (1, 4), until=now), now, last_chat=now)
+    assert b.released == pytest.approx(8, abs=.01) and b.free - b.chats_left - 40 >= b.auto_left > 7
+    assert compute(*week((10, 4), (10, 4), (1, 4), until=day(3, 11.5)), day(3, 11.5)).released == 0
+    tight = compute(*week((30, 10), (15, 0), (4, 0), until=now), now)  # Quedan 41: 40 son de los cuatro días que siguen.
+    assert tight.auto_left == pytest.approx(41 - 40 - tight.chats_left, abs=.01)
+
+
+def test_a_screen_without_the_date_uses_the_last_known_one_only_if_it_fits():
+    new, now = RESET + timedelta(days=7), RESET + timedelta(hours=7)
+    before = [Reading(RESET - timedelta(minutes=10), 76, RESET)]
+    b = compute([*before, Reading(RESET + timedelta(minutes=3), 0, None), Reading(now, 1, None)], [], now)
+    assert b.ok and b.reset == new and b.used == 1 and "31/12 a las 02:00" in b.note
+    same = compute([Reading(day(3, 8), 20, RESET), Reading(day(3, 9), 21, None)], [], day(3, 9))
+    assert same.ok and same.reset == RESET and same.note
+    assert not compute([*before, Reading(now, 77, None)], [], now).ok                                             # No bajó: no se renovó.
+    late = RESET + timedelta(days=8)
+    assert not compute([*before, Reading(late, 3, None)], [], late).ok and not compute([Reading(now, 3, None)], [], now).ok  # Hace más de una semana, o nunca se supo.
+
+
+def test_without_fresh_readings_it_calculates_for_a_while_with_what_each_chat_spent():
+    now = day(3)
+    rows = [Reading(now - timedelta(hours=9), 10, RESET), Reading(now - timedelta(hours=2), 20, RESET)]
+    spends = [Spend(now - timedelta(hours=5), 400, True), Spend(now - timedelta(hours=1), 80, True)]  # 40 dólares por punto: 2 puntos más, contados 2,5.
+    b = compute(rows, spends, now)
+    assert b.ok and b.used == 23 and "120 minutos" in b.note
+    assert not compute(rows, spends, now + timedelta(hours=5)).ok and not compute(rows, None, now).ok
+    high = [Reading(now - timedelta(hours=9), 79, RESET), Reading(now - timedelta(hours=2), 89, RESET)]
+    assert not compute(high, spends, now).ok  # Cerca del final no se adivina.
+
+
+def test_the_pace_says_how_far_behind_and_what_is_needed():
+    now = day(4, 12)
+    readings, spends = week((4, 2), (4, 2), (4, 2), (4, 2), until=now)
+    p = pace(readings, compute(readings, spends, now), now)
+    assert p.expected == pytest.approx(99 * 82 / 168, abs=.1) and p.behind == pytest.approx(p.expected - 24) and p.late > 5
+    assert p.per_day == pytest.approx(75 / (86 / 24), abs=.01) and p.end == pytest.approx(24 + 6 * 86 / 24, abs=.1)
 
 
 def test_days_are_cut_at_midnight_and_the_leftover_joins_its_neighbour():
@@ -212,7 +253,7 @@ def test_it_launches_what_fits_and_tells_the_chat_its_limits(tmp_path):
     d.tick()
     assert len(d.bridge.submitted) == 2  # Dos a la vez como mucho.
     view = d.governor.view()
-    assert view["chats"]["quedan"] == 7 and view["automatico"]["quedan"] == 20 and [i["titulo"] for i in view["sigue"]] == ["Tercero que espera su turno"]
+    assert view["chats"]["quedan"] == 7 and view["automatico"]["quedan"] == 19 and [i["titulo"] for i in view["sigue"]] == ["Tercero que espera su turno"]
 
 
 def test_with_little_room_it_picks_the_small_one(tmp_path):
@@ -223,10 +264,10 @@ def test_with_little_room_it_picks_the_small_one(tmp_path):
     d.spend("manual", 1000)
     d.spend("manual", 2000)
     big, small = d.add("Investigar a fondo", "grande"), d.add("Arreglo chico y claro", "chico")
-    d.used = 96
+    d.used = 94
     d.tick()
     b = d.governor._budget
-    assert b.chats_used == pytest.approx(26 * 7 / 27) and b.free == 4 and .7 <= b.auto_left < 5
+    assert b.chats_used == pytest.approx(24 * 7 / 27) and b.free == 6 and .7 <= b.auto_left < 5
     assert (d.item(big["id"])["state"], d.item(small["id"])["state"]) == (READY, RUNNING)
     d.governor.change(small["id"], "sacar")
     assert d.item(small["id"])["state"] == OUT and len(d.cancelled) == 1
@@ -262,17 +303,17 @@ def test_it_measures_each_job_and_learns_its_size(tmp_path):
 
 
 def test_when_bruno_comes_back_the_reserve_is_his_and_the_job_continues_later(tmp_path):
-    d = Desk(tmp_path, now=RESET - timedelta(minutes=70), used=90, started=88)
+    d = Desk(tmp_path, now=RESET - timedelta(hours=4), used=90, started=88)
     d.usd = {("bruno", int((RESET - timedelta(hours=9)).timestamp())): 200}
     item = d.add("Trabajo que usa la reserva", "medio")
     d.tick()
     assert d.item(item["id"])["state"] == RUNNING
     chat = d.item(item["id"])["chat"]
     d.spend(f"claude-{chat}", 300)
-    d.tick(used=93)
+    d.tick(used=95)
     assert d.cancelled == []
     d.chat = d.clock[0]
-    d.tick(used=93)
+    d.tick(used=97)
     assert len(d.cancelled) == 1 and d.item(item["id"])["state"] == PAUSED
     assert d.delegation.refresh() == [] and d.delegation.results() == []  # Frenar por cupo no es un resultado ni una falla.
     d.clock[0] += timedelta(minutes=30)
@@ -510,14 +551,14 @@ def test_pausing_something_that_just_ended_does_not_repeat_it(tmp_path, last, st
 
 
 def test_someone_using_claude_on_another_machine_keeps_the_reserve(tmp_path):
-    d = Desk(tmp_path, now=RESET - timedelta(minutes=50), used=90, started=88)
+    d = Desk(tmp_path, now=RESET - timedelta(hours=3), used=90, started=88)
     d.usd.clear()
     d.usd[("bruno", int((RESET - timedelta(hours=9)).timestamp()))] = 200
     d.tick(minutes=1)
-    assert d.governor._budget.released > 5
+    assert d.governor._budget.released > 7
     d.spend("otra-maquina", 5)
     d.tick(minutes=1)
-    assert d.governor._budget.released == 0
+    assert d.governor._budget.chats_left == pytest.approx(3, abs=.1)  # Vuelve a tener un punto por cada hora que queda.
 
 
 def test_paid_credits_or_blindness_also_stop_what_is_running(tmp_path):
@@ -553,7 +594,7 @@ def test_a_launch_during_maintenance_waits_its_turn(tmp_path):
 
 
 def test_on_the_last_day_a_big_job_starts_with_what_is_left(tmp_path):
-    d = Desk(tmp_path, used=89, started=88)
+    d = Desk(tmp_path, used=88, started=87)
     item = d.add("Investigación grande de verdad", "grande")
     d.tick()
     assert d.governor._budget.auto_left == 2 and d.item(item["id"])["state"] == RUNNING and "unos 2.0 puntos" in d.bridge.submitted[0]["exec"]

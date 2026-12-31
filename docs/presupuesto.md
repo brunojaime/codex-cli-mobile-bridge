@@ -15,13 +15,34 @@ Mac, Lenovo, Batata┘
 - Lo que sobra pasa a lo automático de mañana. Los chats vuelven a 10.
 - Si los chats se pasan, baja lo automático de los días siguientes, nunca los 10.
 - `automático de hoy = libre al empezar − 10 × días que quedan (con hoy) − 4,3 × días posteriores`, mínimo 0.
-- Último día: todo lo automático y, en las últimas 5 horas, también lo que sobró de chats, de a poco. Si Bruno escribió hace
-  menos de 20 minutos, o hay consumo que no es automático en cualquiera de las tres máquinas, no se libera nada, y lo que corre con su reserva se frena y se retoma después. Queda siempre 1 punto. Ese día un trabajo grande puede empezar con lo que haya y seguir la semana siguiente.
+- Lo que los chats no usan se libera de a poco en las últimas 12 horas de cada día, no recién mañana. Los 10 de los días que siguen no se tocan nunca.
+- Si Bruno escribió hace menos de 20 minutos, o hay consumo que no es automático en cualquiera de las tres máquinas, se le guarda un punto por cada hora que
+  queda del día (hasta sus 10): lo que corre con esa reserva se frena y se retoma después.
+- Último día: todo lo automático y lo que sobró de chats, que se termina de liberar tres horas antes del reinicio para que dé tiempo a usarlo. Se apunta a 99: con 2 puntos o menos
+  no arranca nada y con 1 se frena todo junto. Ese día un trabajo grande puede empezar con lo que haya y seguir la semana siguiente.
 - El día va de medianoche a medianoche. Como el reinicio es a las 2, el último día sigue hasta las 2.
+
+## La meta: cerrar entre 95 y 99 % (Bruno, 31/12/2026)
+
+- **Cómo viene** (`semana` en `GET /voice/budget`): lo usado, lo que se esperaba a esta hora, el atraso, cuánto hay que usar por día y en cuánto cierra al ritmo de las últimas 24 horas.
+- **Atrasado más de 5 puntos al empezar el día:** el atraso se reparte solo entre los días que quedan (es la misma fórmula) y además se arma y se revisa el doble: el doble de ideas
+  de la [búsqueda](busqueda.md) en la cola y dos revisiones del SDK en la [nube](nube.md).
+- **Parado más de una hora con trabajo pendiente:** primero sale lo que puede ir a la nube, la Lenovo o Batata, también con el disco de la Mac lleno. Si no hay adónde, Bruno recibe un
+  aviso con la causa, uno por parada. De noche espera a las 8.
+- **Una línea por noche** (21:30, dentro del resumen): cuánto va, cuánto se esperaba y qué quedó terminado.
+- **Cuánto trabajo hace falta:** con chats de 5 puntos por día quedan 9 o 10 para lo automático. Las ideas solas dan unos 6, porque la Mac las comprueba de a una; el resto son
+  8 a 12 trabajos por día del SDK que puedan correr en varias máquinas. Si la cola no los tiene, la semana cierra más abajo.
+- `tests/test_weekly_goal.py` corre el regulador de verdad una semana entera: normal, atrasada, sin disco, sin poder leer el uso, el último día y con ideas acumuladas.
+
+## Si falla el lector del uso
+
+- **La pantalla no dice cuándo se renueva** (pasó el 31/12): vale la última fecha conocida, o una semana más si esa ya pasó y el uso bajó. Si no es coherente, no arranca nada.
+- **No hay lectura:** hasta 6 horas y hasta 90 % se calcula con lo que gastó cada chat, contado un 25 % de más.
+- En los dos casos `calculado` dice por qué y sale un aviso por día. El lector vive en `scripts/uso_claude/` y se instala en `~/.local/share/nienfos-runtime/uso-claude`.
 
 ## Cuándo no arranca nada
 
-Dato de uso con más de 16 minutos, sin registros de la Mac, consumo extra pago encendido, ventana de 5 horas sobre 85% (hoy la
+Dato de uso con más de 16 minutos que no se pudo calcular, sin registros de la Mac, consumo extra pago encendido, ventana de 5 horas sobre 85% (hoy la
 pantalla no la muestra), en pausa, quedan menos de 15 GB libres en la Mac (`disco_minimo_gb`), el Bridge esperando reinicio, o el trabajo no entra en lo que queda. Una lectura que baja se
 ignora hasta que se repite; si se confirma, resta (sólo un reinicio cuenta desde cero).
 
@@ -44,6 +65,11 @@ Cada trabajo lleva motivo, evidencia, tamaño y cuándo está terminado; sin eso
 oportunidades entra solo. Con poco en la cola y cupo de sobra sale la
 [búsqueda propia](busqueda.md); si está apagada y la cola queda vacía con 2 puntos o más, avisa una vez por día y no inventa nada. El tamaño se estima con el
 promedio de los últimos trabajos iguales. Hasta dos a la vez, tres contando lo que mandó Bruno; la fábrica y lo mandado a otra máquina no cuentan. Una falla se reintenta una vez.
+
+**Orden:** fallas y correcciones; lo que Bruno marcó «sirve», preparado en el SDK (`"clase": "sirve"`); revisiones y pruebas del SDK (`"sdk"`); ideas ya elegidas; al final, búsquedas
+nuevas, que además no salen con 80 ideas esperando ni antes que un trabajo listo. «Primero» sigue poniendo un trabajo adelante de todo.
+
+**Lo que no se toca:** `sin_tocar` lleva los nombres de las apps en pausa. Un trabajo que las nombra en el título espera en la cola, y a los demás se les avisa que no las cambien.
 
 Una **falla clara** que encontró un agente entra sola y va antes que las mejoras: [correcciones.md](correcciones.md).
 
@@ -89,14 +115,14 @@ De 22 a 8 lo automático no avisa: queda en pendientes.
 GET  /voice/budget                                  cuánto queda, qué corre, qué sigue, qué se hizo y cuánto costó
 POST /voice/budget/pausar {"frenar": true}          siempre se puede
 POST /voice/budget/seguir                           ┐
-POST /voice/budget/cola                             ├ sólo si Bruno lo pidió en esa charla (409 si no)
+POST /voice/budget/cola                             ├ sólo si Bruno lo pidió en esa charla (409 si no), o con "origen": la ejecución que él mandó y desde la que se llama
 POST /voice/budget/cola/{id}/primero|sacar|reintentar ┘
 ```
 
 En `~/.config/codex-bridge/novedades.json`, sin reiniciar:
 
 ```json
-{ "presupuesto": { "activo": true, "chats": 10, "simultaneas": 2, "equipos": ["lenovo", "batata"], "proyecto": "plataforma", "otras_maquinas": false,
+{ "presupuesto": { "activo": true, "chats": 10, "simultaneas": 2, "equipos": ["lenovo", "batata"], "proyecto": "plataforma", "otras_maquinas": false, "sin_tocar": ["Peloteo", "Orilla"],
                    "sesiones": [{ "id": "<conversación de Claude>", "chat": "<chat del Bridge>", "desde": "2026-12-23T08:45:00-03:00" }] } }
 ```
 

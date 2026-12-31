@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.app.budget.governor import DONE, PAUSED, READY, RUNNING
+from backend.app.budget.governor import DONE, PAUSED, READY, RUNNING, Governor
 from backend.app.budget.plan import Reading
 from backend.app.infrastructure.config.settings import Settings
 from backend.app.main import create_app
@@ -508,7 +508,26 @@ def test_a_review_that_tells_of_lost_data_enters_and_a_real_order_says_where_it_
     assert states(d)["Recordatorio de turno montable"][0] == QUEUED
 
 
-def test_only_two_are_open_at_once_and_the_rest_enter_when_there_is_room(tmp_path):
+def test_with_plenty_of_ideas_it_builds_instead_of_searching(tmp_path):
+    d = Night(tmp_path)
+    d.hunt._db.executemany("INSERT INTO ideas VALUES(?,'r','x','elegible','',3,?,NULL,'2026','2026',NULL)", [(f"i{n}", json.dumps(idea(f"Idea {n}"))) for n in range(81)])
+    d.tick()
+    assert "81 ideas esperando" in d.hunt.why_not()
+    d.config["busqueda"]["ideas_tope"] = 100
+    assert "ideas" not in d.hunt.why_not()
+
+
+def test_a_week_that_is_late_opens_twice_as_many(tmp_path):
+    d = Night(tmp_path)
+    run = d.search()
+    d.config["busqueda"]["maximo"] = 1
+    assert d.governor.behind  # 73 % a un día del cierre.
+    d.hunt.deliver(delivery(run, *(idea(n) for n in ("Recordatorio de turno montable", "Lista de espera para horarios llenos", "Seña al reservar con reembolso"))))
+    assert [s for s, _ in states(d).values()].count(QUEUED) == 2
+
+
+def test_only_two_are_open_at_once_and_the_rest_enter_when_there_is_room(tmp_path, monkeypatch):
+    monkeypatch.setattr(Governor, "behind", False)
     d = Night(tmp_path)
     run = d.search()
     names = ["Recordatorio de turno montable", "Lista de espera para horarios llenos", "Seña al reservar con reembolso"]

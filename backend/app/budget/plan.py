@@ -4,20 +4,33 @@ Regla de Bruno (23/12/2026), en puntos del cupo semanal:
 - Cada día hay 10 para sus chats y 100/7 − 10 ≈ 4,3 para lo automático.
 - Lo que sobra (de chats o de automático) pasa a lo automático del día siguiente; los chats vuelven a empezar en 10.
 - Si los chats se pasan, se descuenta de lo automático de los días que siguen, nunca de los 10 de chats.
-- El último día se usa todo; cerca del reinicio también se libera lo que sobró de chats, salvo que Bruno esté chateando.
+- El último día se usa todo; cerca del reinicio también se libera lo que sobró de chats.
 De ahí sale una sola fórmula: automático de hoy = libre al empezar − 10 × días que quedan (con hoy) − 4,3 × días posteriores.
+
+Desde el 31/12/2026 (la semana anterior cerró en 76 %):
+- La meta es cerrar cada semana entre 95 y 99 %: ``Pace`` dice cuánto se esperaba a esta hora, cuánto se viene atrás y cómo termina así.
+- Lo que hoy no usan los chats se libera de a poco desde la mitad del día, no recién mañana. Los 10 de los días que siguen no se tocan nunca.
+- Una pantalla sin fecha o sin lectura no frena todo: se calcula con lo último que se supo, con margen, y se avisa.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
+from math import ceil
 
 from backend.app.novelties.dates import ART
 
 DAYS = 7
 FRESH = timedelta(minutes=16)            # La lectura es cada 5 minutos: con tres perdidas no se arranca nada.
 IDLE = timedelta(minutes=20)             # Sin mensajes de Bruno en este rato, la reserva del último día se puede liberar.
-RELEASE = timedelta(hours=5)             # Desde cuándo, antes del reinicio, se va liberando la reserva de chats.
+RELEASE = timedelta(hours=12)            # Desde cuándo, antes de que termine el día, se va liberando la reserva de chats. Eran 5 horas: no alcanza para gastarlos.
+PACE = 1.0                               # Lo que pueden gastar sus chats por hora: mientras chatea, eso no se le toca hasta que termine el día.
+USE_UP = timedelta(hours=3)              # El último día se termina de liberar antes: lo que arranca tarda en gastarse, y con lo justo no se arranca.
+GUESS_FOR = timedelta(hours=6)           # Cuánto se puede seguir sin leer la pantalla, calculando con los registros de cada chat.
+GUESS_MARGIN, GUESS_TOP = 1.25, 90       # De más que se cuenta al calcular, y desde dónde ya no se adivina.
+WEEK = timedelta(days=DAYS)
+GOAL = (95, 99)                          # Cómo tiene que cerrar la semana (Bruno, 31/12/2026).
+BEHIND = 5.0                             # Con más que esto de atraso hay que sumar trabajo.
 FLOOR = 1.0                              # Lo que nunca se libera: el porcentaje viene entero y tarde.
 BIG_DROP = 20
 SAMPLE = 6                               # Puntos recientes con los que se calcula cuánto vale un punto.
@@ -57,6 +70,17 @@ class Budget:
     released: float = 0                  # Lo que se liberó de la reserva de chats.
     usd_per_point: float | None = None
     read_at: datetime | None = None
+    note: str = ""                       # Se decide igual, pero con un dato calculado: por qué.
+
+
+@dataclass(frozen=True)
+class Pace:
+    """Cómo viene la semana contra la meta."""
+    expected: float                      # Lo que tendría que haberse usado hasta ahora.
+    behind: float                        # Cuánto falta para eso; negativo si va adelantada.
+    late: float                          # El atraso con que empezó el día: con más de ``BEHIND`` se suma trabajo.
+    per_day: float                       # Lo que hay que usar por día para llegar.
+    end: float | None                    # Cómo termina al ritmo de las últimas 24 horas. ``None``: todavía no se sabe.
 
 
 def edges(reset: datetime) -> list[datetime]:
@@ -114,11 +138,59 @@ def point_price(rows: list[Reading], spends: list[Spend]) -> float | None:
     return usd / points if points >= 1 and usd > 0 else None
 
 
+def dated(rows: list[Reading]) -> tuple[list[Reading], str]:
+    """Completa la fecha de reinicio que la pantalla dejó de decir: la última conocida, o una semana más si esa ya pasó y el uso bajó.
+    Si no es coherente (nunca se supo, no bajó, o pasó más de una semana) quedan sin fecha y no se arranca nada."""
+    if not rows or rows[-1].reset is not None:
+        return rows, ""
+    known = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].reset is not None), None)
+    if known is None:
+        return rows, ""
+    old, last = rows[known].reset, rows[-1]
+    reset = old
+    if last.at >= old:
+        before = [r.used for r in rows if r.at < old]
+        after = [r.used for r in rows if r.at >= old]
+        if last.at >= old + WEEK or not before or min(after) >= before[-1] and before[-1] > 0:
+            return rows, ""
+        reset = old + WEEK
+    out = [r if r.reset is not None else replace(r, reset=old if r.at < old else reset) for r in rows]
+    return out, f"La pantalla de uso no dijo cuándo se renueva la semana: tomo el {reset.astimezone(ART):%d/%m a las %H:%M}, por la última fecha conocida."
+
+
+def guessed(rows: list[Reading], spends: list[Spend] | None, now: datetime) -> Reading | None:
+    """Sin lectura fresca: lo último que se leyó más lo que gastaron los chats desde entonces, contado de más. ``None`` si no hay con qué o ya es tarde."""
+    last, price = rows[-1], point_price(rows, spends or [])
+    if spends is None or not price or now - last.at > GUESS_FOR or last.reset is None or now >= last.reset:
+        return None
+    used = last.used + ceil(GUESS_MARGIN * sum(s.usd for s in spends if s.at > last.at) / price)
+    return Reading(now, used, last.reset) if used <= GUESS_TOP else None
+
+
+def pace(readings: list[Reading], budget: Budget, now: datetime) -> Pace | None:
+    """La semana contra la meta: el cupo repartido parejo entre el principio y el reinicio."""
+    if budget.reset is None or budget.day_start is None:
+        return None
+    start, top = budget.reset - WEEK, GOAL[1]
+    due = lambda at: top * max(0.0, min(1.0, (at - start) / WEEK))  # noqa: E731
+    rows = [r for r in steady([r for r in readings if r.at <= now]) if r.at >= start]
+    opened = next((r.used for r in reversed(rows) if r.at <= budget.day_start), rows[0].used if rows else budget.used)
+    left = (budget.reset - now) / timedelta(days=1)
+    since = max(start, now - timedelta(days=1))
+    hours = (now - max(since, rows[0].at)) / timedelta(hours=1) if rows else 0
+    end = min(100.0, budget.used + grown(rows, since) / hours * left * 24) if hours >= 6 else None
+    return Pace(due(now), due(now) - budget.used, due(budget.day_start) - opened, max(0.0, top - budget.used) / max(left, 1 / 24), end)
+
+
 def compute(readings: list[Reading], spends: list[Spend] | None, now: datetime, *, last_chat: datetime | None = None,
             chats: float = 10.0) -> Budget:
-    rows = steady([r for r in readings if r.at <= now])
+    rows, note = dated(steady([r for r in readings if r.at <= now]))
     if not rows:
         return Budget(False, "Todavía no hay lecturas del uso de Claude.")
+    read = rows[-1]
+    if now - read.at > FRESH and (guess := guessed(rows, spends, now)):
+        rows = [*rows, guess]
+        note = f"Hace {int((now - read.at) / timedelta(minutes=1))} minutos que no puedo leer el uso: calculo {guess.used} % con lo que gastó cada chat."
     last = rows[-1]
     if last.reset is None:
         return Budget(False, "La pantalla de uso no dijo cuándo se renueva la semana.")
@@ -138,19 +210,20 @@ def compute(readings: list[Reading], spends: list[Spend] | None, now: datetime, 
     share = 100.0 / DAYS - chats
     auto_today = max(0.0, free + today - chats * left - share * (left - 1))
     chats_left = max(0.0, chats - chats_used)
+    remaining, released = limits[index + 1] - now, 0.0
+    if remaining < RELEASE and chats_left:
+        keep = chats_left * (max(timedelta(0), remaining - (USE_UP if left == 1 else timedelta(0))) / RELEASE)
+        if last_chat is not None and now - last_chat < IDLE:
+            keep = max(keep, PACE * (remaining / timedelta(hours=1)))
+        released = chats_left - min(chats_left, keep)
     # Primero la cuota de hoy; y nunca lo que hace falta para los chats de hoy y de los días que siguen.
-    auto_left = min(auto_today - auto_used, free - chats_left - chats * (left - 1))
-    released = 0.0
+    auto_left = min(auto_today - auto_used + released, free - (chats_left - released) - chats * (left - 1))
     if left == 1:
-        remaining = last.reset - now
-        if remaining < RELEASE and (last_chat is None or now - last_chat >= IDLE):
-            keep = min(chats_left, max(FLOOR, chats_left * (remaining / RELEASE)))
-            released = chats_left - keep
-        auto_left = free - (chats_left - released)
+        auto_left = free - FLOOR - (chats_left - released)
     problem = ""
     if now - last.at > FRESH:
         problem = "El dato de uso está viejo: no arranco nada hasta tener uno nuevo."
     elif spends is None:
         problem = "No pude leer cuánto gastó cada chat: no arranco nada."
     return Budget(not problem, problem, last.used, free, index + 1, left, start, last.reset, chats, chats_used, chats_left - released,
-                  auto_today, auto_used, auto_left, released, point_price(rows, spends or []), last.at)
+                  auto_today, auto_used, auto_left, released, point_price(rows, spends or []), last.at, note)

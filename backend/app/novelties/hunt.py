@@ -56,7 +56,7 @@ ARRIVES = timedelta(hours=1)              # Lo que tarda como mucho en llegar ac
 BRAKE = [timedelta(minutes=m) for m in (15, 30, 60, 120, 240, 1440)]          # Si falla (no si no encuentra): cada vez más, hasta una prueba por día.
 GATHER = timedelta(hours=6)                                              # Cuánto espera lo terminado a que termine lo que corre, para contarlo junto.
 CACHE = Path.home() / ".cache/nienfos-busqueda"
-DEFAULTS = {"activo": False, "pausada": False, "cola_corta": 2, "minimo": 3.0, "maximo": 2, "dias": 30, "dueno": "",
+DEFAULTS = {"activo": False, "pausada": False, "cola_corta": 2, "minimo": 3.0, "maximo": 2, "ideas_tope": 80, "dias": 30, "dueno": "",
             "excluidos": [], "ignorar": [], "ramas": {}, "locales": {}, "fuera": {}, "equipo_fabrica": "lenovo",
             # Cuántos enlatados más puede empezar sola. La frecuencia la decide Bruno con la medición del primero; nunca dos a la vez.
             "enlatados": 1,
@@ -361,6 +361,10 @@ class Hunt:
             return stopped
         if self._open_run() or self._governor.busy(SEARCH):
             return "Ya hay una búsqueda en la cola o corriendo."
+        # Bruno, 31/12/2026: buscar no es relleno. Con ideas de sobra, lo que falta es armarlas.
+        ideas = self._rows("SELECT COUNT(*) AS n FROM ideas WHERE state=?", READY)[0]["n"]
+        if ideas > int(rule["ideas_tope"]):
+            return f"Ya hay {ideas} ideas esperando: primero se arman. Busco cuando queden {rule['ideas_tope']} o menos."
         waiting, room = self._governor.spare()
         if waiting > int(rule["cola_corta"]):
             return f"Hay {waiting} trabajos esperando en la cola: busco cuando queden {rule['cola_corta']} o menos."
@@ -739,8 +743,9 @@ class Hunt:
             open_now = sum(self._governor.state(i["id"]) != "corriendo" for i in self._rows("SELECT id FROM ideas WHERE state=?", QUEUED))
             size = {"chico": 0, "medio": 1, "grande": 2}
             rows = sorted(self._rows("SELECT * FROM ideas WHERE state=?", READY), key=lambda i: (-i["score"], size[json.loads(i["body"])["esfuerzo"]], i["created"]))
+            most = int(self.rule()["maximo"]) * (2 if self._governor.behind else 1)  # Semana atrasada: más para elegir.
             for row in rows:
-                if open_now + entered >= int(self.rule()["maximo"]):
+                if open_now + entered >= most:
                     break
                 card = json.loads(row["body"])
                 canned = card["donde"] == CANNED

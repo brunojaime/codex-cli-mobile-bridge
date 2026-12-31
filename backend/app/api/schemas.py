@@ -4073,6 +4073,8 @@ class BudgetWorkRequest(BaseModel):
     tamano: Literal["chico", "medio", "grande"]
     terminado: str = Field(min_length=6, max_length=500)
     proyecto: str | None = Field(default=None, max_length=80)
+    clase: Literal["", "sirve", "sdk"] = ""
+    origen: str = Field(default="", max_length=40)
 
 
 class OpportunityDecisionRequest(BaseModel):

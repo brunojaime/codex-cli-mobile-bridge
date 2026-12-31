@@ -302,11 +302,10 @@ class Cloud:
     def request_from(self, origin: str, body: dict, *, caller: str | None = None) -> dict:
         """La manda una ejecución que ordenó Bruno: gasta como esa ejecución. Lo automático no puede saltarse su cupo por acá, tampoco con el id de
         otra. ``caller``: el chat del agente que llama; ``None`` si no se pudo saber quién es, y entonces no pasa."""
-        found = self._delegation.get(origin) if origin else None
-        if found is None or found["origin_host"] or found["automatic"] or found["status"] != WORKING:
-            raise BadReview("«origen» es el id de una ejecución en curso de este Bridge que haya mandado Bruno.")
-        if caller != found["session_id"]:
-            raise PermissionError("Ese «origen» es de otra ejecución." if caller is not None else "No pude comprobar qué agente llama: pedilo desde la ejecución, sin soltarlo en otro proceso.")
+        try:
+            self._governor.check_origin(origin, caller)
+        except ValueError as exc:
+            raise BadReview(str(exc)) from None
         return self.request(body, ordered=True, origin=origin)
 
     def request(self, body: dict, *, ordered: bool, origin: str = "") -> dict:
@@ -875,12 +874,12 @@ class Cloud:
         self._notify({"source": "nube", "open": None, "items": [{"uid": uid("nube", topic.partition(":")[2], title), "role": "ingeniera", "level": NORMAL, "topic": topic, "title": title, "detail": detail}]})
 
     def _propose(self) -> None:
-        """Una por vez y sólo si sobra cupo automático: el paquete que más cambió desde que se revisó. Sin cambios grandes no manda nada."""
-        rule, now = self.rule(), self._now()
-        if not rule["automatica"] or self._rows(*OPEN) or (self._meta("mirado") or "") > iso(now - timedelta(hours=1)):
+        """Una por vez y sólo si sobra cupo automático: el paquete que más cambió desde que se revisó. Sin cambios grandes no manda nada.
+        Va antes que armar ideas (Bruno, 31/12/2026): que haya ideas en la cola no la frena, y con la semana atrasada van dos."""
+        rule, now, late = self.rule(), self._now(), self._governor.behind
+        if not rule["automatica"] or sum(r["kind"] == REVIEW for r in self._rows(*OPEN)) >= (2 if late else 1) or (self._meta("mirado") or "") > iso(now - timedelta(hours=1)):
             return
-        waiting, room = self._governor.spare()
-        if self._governor.blocked() or waiting or room < 1:
+        if self._governor.blocked(disk=False) or self._governor.spare()[1] < 1:
             return
         self._meta("mirado", iso(now))
         try:

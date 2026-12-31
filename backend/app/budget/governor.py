@@ -2,6 +2,8 @@
 
 - Sólo lanza con el dato de uso fresco, sin consumo extra pago encendido y si el trabajo entra en lo automático de hoy.
 - Si lo que corre se pasa, o Bruno vuelve a chatear mientras se usaba su reserva, lo frena y lo retoma cuando haya lugar.
+- Primero lo que deja algo hecho (``RANK``): corregir, preparar lo que Bruno marcó «sirve», revisar y probar el SDK, armar ideas y, al final, buscar.
+- Cuida la meta de la semana (95 a 99 %): si se atrasa pide más trabajo, si queda parado una hora avisa por qué, y a la noche deja una línea.
 - Cola vacía: no inventa trabajo. Si la búsqueda (novelties/hunt.py) está encendida, sale ella; si no, lo avisa una vez por día.
 """
 from __future__ import annotations
@@ -19,11 +21,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
-from backend.app.application.services.voice_delegation_service import FAILED, FINISHED, STOPPED, WAITING, WORKING
+from backend.app.application.services.voice_delegation_service import FAILED, FINISHED, STOPPED, WAITING, WORKING, is_quiet
 from backend.app.budget import ledger
-from backend.app.budget.plan import Budget, Reading, Spend, compute
+from backend.app.budget.plan import BEHIND, GOAL, WEEK, Budget, Pace, Reading, Spend, compute, pace
 from backend.app.novelties.dates import ART
-from backend.app.novelties.model import NORMAL, clean, iso, uid
+from backend.app.novelties.model import NORMAL, URGENT, clean, iso, uid
 
 log = logging.getLogger("presupuesto")
 HOME = Path.home()
@@ -34,6 +36,7 @@ SIZES = {"chico": .7, "medio": 2.0, "grande": 5.0}                     # Puntos 
 READY, RUNNING, PAUSED, DONE, STUCK, OUT = "lista", "corriendo", "en_pausa", "hecha", "frenada", "sacada"
 OVERRUN = 2.0                                                          # Pasarse hasta acá sale de lo automático de mañana.
 NO_QUOTA = "Se terminó lo automático de hoy"
+LAST = 2.0                                                             # Con esto o menos no arranca nada: la pantalla llega tarde y en enteros. Con 1 se frena todo junto.
 ORDER_FLOOR = 5.0                                                      # Con esto o menos de la semana, tampoco sale lo que mandó Bruno a esta cola.
 LEFTOVER = 2.0                                                         # Con esto o más sin usar y la cola vacía, se avisa.
 SESSION_LIMIT = 85
@@ -43,6 +46,12 @@ QUICK_TRIES = 3
 AWAY_REST = timedelta(minutes=30)                                      # Cuánto descansa una máquina que falló, y un trabajo que otra no tomó.
 # Lo que dice Claude cuando no atiende: no es culpa del trabajo, así que no se le cuenta.
 OUTAGE = re.compile(r"limit|log ?in|authenticat|unauthorized|credit|overload|api error|connection|network|timed? ?out|drain|\b(?:401|429|5\d\d)\b", re.I)
+# En qué orden sale (Bruno, 31/12/2026). Lo que no figura va con las mejoras del SDK.
+FIRST, LIKED, SDK_WORK, BUILD, LOOKING = 0, 1, 2, 3, 4
+RANK = {"correccion": FIRST, "nube-union": FIRST, "equipo": LIKED, "nube": SDK_WORK, "motor": SDK_WORK, "idea": BUILD, "enlatado": BUILD, "radar": BUILD, "busqueda": LOOKING}
+KINDS = {"sirve": LIKED, "sdk": SDK_WORK}
+STILL_FOR = timedelta(hours=1)                                         # Con trabajo pendiente y nada corriendo por este rato, se avisa por qué.
+EVENING = (21, 30)                                                     # Desde cuándo sale la línea del día. Entra en el resumen único: no suena.
 BRUNO_USD = .2                                                         # Consumo que no es automático, reciente: hay alguien usando Claude.
 RULES = (
     "Presupuesto semanal de Claude: cada día hay 10 puntos para los chats de Bruno y el resto para trabajo automático en dev, que "
@@ -134,6 +143,8 @@ class Governor:
         self._rows: dict[str, tuple[datetime, list]] = {}
         self._budget = Budget(False, "Recién arranco: todavía no leí el uso.")
         self._state: dict = {}
+        self._pace: Pace | None = None
+        self._nowhere = ""                # Por qué lo que espera no puede ir a otra máquina.
         path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         os.chmod(path, 0o600)
@@ -143,12 +154,17 @@ class Governor:
             " state TEXT, prio REAL, delegation TEXT, chat TEXT, sessions TEXT DEFAULT '[]', usd REAL DEFAULT 0, points REAL DEFAULT 0,"
             " tries INTEGER DEFAULT 0, quick INTEGER DEFAULT 0, launched TEXT, note TEXT DEFAULT '', created TEXT, started TEXT, ended TEXT);"
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);")
+        if "rank" not in {r["name"] for r in self._db.execute("PRAGMA table_info(queue)")}:
+            self._db.execute("ALTER TABLE queue ADD COLUMN rank INTEGER")
+            for source, rank in RANK.items():
+                self._db.execute("UPDATE queue SET rank=? WHERE source=?", (rank, source))
+            self._db.execute(f"UPDATE queue SET rank={SDK_WORK} WHERE rank IS NULL")
 
     # -- configuración -----------------------------------------------------------
     def _rule(self) -> dict:
         section = self._config().get("presupuesto")
         return {"activo": False, "chats": 10, "simultaneas": 2, "disco_minimo_gb": 15, "equipos": [], "proyecto": "plataforma", "sesiones": [], "tipos": ["robustez", "capacidad"],
-                "otras_maquinas": False, "viajan": ["equipo", "motor", "radar"],
+                "otras_maquinas": False, "viajan": ["equipo", "motor", "radar"], "sin_tocar": [],
                 **(section if isinstance(section, dict) else {})}
 
     @property
@@ -199,7 +215,7 @@ class Governor:
     def _items(self, *states: str) -> list[dict]:
         marks = ",".join("?" * len(states))
         with self._lock:
-            return [dict(r) for r in self._db.execute(f"SELECT * FROM queue WHERE state IN ({marks}) ORDER BY prio, created", states)]
+            return [dict(r) for r in self._db.execute(f"SELECT * FROM queue WHERE state IN ({marks}) ORDER BY rank, prio, created", states)]
 
     def items(self, *states: str) -> list[dict]:
         return self._items(*states)
@@ -209,8 +225,11 @@ class Governor:
             self._db.execute(f"UPDATE queue SET {','.join(k + '=?' for k in values)} WHERE id=?", (*values.values(), id))
 
     def add(self, *, title: str, why: str, evidence: str, size: str, done: str, project: str | None = None, source: str = "equipo", id: str | None = None,
-            first: bool = False, prio: float | None = None) -> dict:
-        """Todo trabajo entra con motivo, evidencia, tamaño y cómo se sabe que terminó. Sin eso no hay gasto que justificar."""
+            first: bool = False, prio: float | None = None, kind: str = "") -> dict:
+        """Todo trabajo entra con motivo, evidencia, tamaño y cómo se sabe que terminó. Sin eso no hay gasto que justificar.
+        ``kind``: «sirve» (lo que Bruno ya eligió) o «sdk» (revisar y probar); si no, lo dice de dónde vino."""
+        if kind and kind not in KINDS:
+            raise ValueError(f"«clase»: {' o '.join(KINDS)}.")
         fields = {"title": clean(title, 160), "why": clean(why, 600), "evidence": clean(evidence, 600), "done": clean(done, 400)}
         if size not in SIZES or not all(fields.values()):
             raise ValueError("Falta algo: título, por qué, evidencia, tamaño (chico, medio o grande) y cuándo está terminado.")
@@ -222,9 +241,17 @@ class Governor:
             if old and source != "motor":
                 raise ValueError(f"Ese trabajo ya está: {old['state'].replace('_', ' ')}.")
             prio = prio if prio is not None else self._db.execute("SELECT " + ("MIN(prio)-1" if first else "MAX(prio)+1") + " FROM queue WHERE state IN (?,?)", (READY, PAUSED)).fetchone()[0] or 1
-            self._db.execute("INSERT OR IGNORE INTO queue(id,title,why,evidence,done,size,project,source,state,prio,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                             (id, *(fields[k] for k in ("title", "why", "evidence", "done")), size, project or self._rule()["proyecto"], source, READY, prio, iso(self._now())))
+            self._db.execute("INSERT OR IGNORE INTO queue(id,title,why,evidence,done,size,project,source,state,prio,created,rank) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                             (id, *(fields[k] for k in ("title", "why", "evidence", "done")), size, project or self._rule()["proyecto"], source, READY, prio, iso(self._now()), FIRST if first else KINDS.get(kind, RANK.get(source, SDK_WORK))))
             return dict(self._db.execute("SELECT * FROM queue WHERE id=?", (id,)).fetchone())
+
+    def check_origin(self, origin: str, caller: str | None) -> None:
+        """Lo pide una ejecución en curso que ordenó Bruno. ``caller``: el chat del agente que llama; ``None`` si no se pudo saber, y entonces no pasa."""
+        found = self._delegation.get(origin) if origin else None
+        if found is None or found["origin_host"] or found["automatic"] or found["status"] != WORKING:
+            raise ValueError("«origen» es el id de una ejecución en curso de este Bridge que haya mandado Bruno.")
+        if caller != found["session_id"]:
+            raise PermissionError("Ese «origen» es de otra ejecución." if caller is not None else "No pude comprobar qué agente llama: pedilo desde la ejecución, sin soltarlo en otro proceso.")
 
     def state(self, id: str) -> str | None:
         with self._lock:
@@ -279,7 +306,7 @@ class Governor:
             if row is None:
                 raise KeyError(id)
             if action == "primero" and row["state"] in (READY, PAUSED):
-                self._set(id, prio=(self._db.execute("SELECT MIN(prio) FROM queue").fetchone()[0] or 1) - 1)
+                self._set(id, rank=FIRST, prio=(self._db.execute("SELECT MIN(prio) FROM queue").fetchone()[0] or 1) - 1)
             elif action == "sacar" and row["state"] != DONE:
                 if row["state"] == RUNNING and not self._stop(dict(row), "Lo sacó Bruno") and (host := self._host(dict(row))):
                     raise ValueError(f"Corre en la {self._delegation.placement.label(host)} y no me confirmó que lo frenó: probá de nuevo en un momento.")
@@ -374,7 +401,9 @@ class Governor:
                 self._set(item["id"], sessions=json.dumps([*known, session]))
         spends = self._spends()
         budget = compute(readings, spends, self._now(), last_chat=self._someone(spends or []), chats=float(self._rule()["chats"]))
-        self._budget = budget
+        self._budget, self._pace = budget, pace(readings, budget, self._now()) if budget.ok else self._pace
+        if budget.ok:
+            self._remember_week(readings, budget)
         if spends is not None and budget.usd_per_point:
             recent = iso(self._now() - timedelta(hours=1))
             for item in [*self._items(RUNNING), *(i for i in self._items(DONE, STUCK, PAUSED) if (i["ended"] or "") > recent)]:
@@ -507,11 +536,25 @@ class Governor:
                 return True
         return self._now() - since > STALE
 
+    @property
+    def behind(self) -> bool:
+        """El día empezó más de 5 puntos abajo de la meta: hay que sumar trabajo útil."""
+        return bool(self._pace and self._pace.late > BEHIND)
+
     def tick(self) -> None:
         if not self.active:
             return
+        try:
+            self._turn()
+        finally:  # También si la vuelta terminó antes, o falló: es justo cuando nadie se entera.
+            with self._lock:
+                self._watch()
+                self._evening()
+
+    def _turn(self) -> None:
         self.gather()
         places = self._places()
+        self._nowhere = next((why for host, why in places.values() if not host and why), "")
         with self._lock:
             self.follow()
             self._stop_late()
@@ -523,14 +566,14 @@ class Governor:
                 running = [i for i in running if not self.ordered(i)]
             if stop and running:
                 for item in reversed(self._cut() if self._must_yield() else running):
-                    if self._stop(item, stop):  # Si una máquina no contesta, se frena otro mientras tanto.
+                    if self._stop(item, stop) and budget.free > 1:  # Si una máquina no contesta, se frena otro mientras tanto.
                         break
                 return
             running = self._items(RUNNING)
             if self.blocked(disk=False) or not budget.ok:
                 return
             short = bool(self.blocked())  # Falta lugar acá: sólo sale lo que va a otra máquina.
-            if short and not any(host for host, _ in places.values()):
+            if short and not any(host for host, _ in places.values()) and not any(self._alone(i) for i in self._items(READY, PAUSED)):
                 return
             tight = self._too_much(budget)
             others = sum(1 for d in self._delegation.board() if d["status"] == WORKING and not d["runs_on"] and d["id"] not in {i["delegation"] for i in running})
@@ -539,10 +582,11 @@ class Governor:
             here = len(self._here())  # La fábrica trabaja en otra máquina: no ocupa lugar en ésta.
             self.crowded = here >= int(self._rule()["simultaneas"]) or here + others >= 3
             able = [i for i in waiting if self._has_room(i, places.get(i["id"]), short) and not self._waiting_for(i)]
+            able = [i for i in able if i["rank"] != LOOKING] or able  # Una búsqueda es chica y entraría en lo que sobra: no se adelanta a trabajo listo.
             if budget.free > ORDER_FLOOR and (mine := next((i for i in able if self.ordered(i)), None)):
                 self._launch(mine, self.estimate(mine), places.get(mine["id"], (None, ""))[0])
                 return
-            if tight:
+            if tight or budget.free <= LAST:
                 return
             if able:
                 fits = next((i for i in able if self._fits(i, room)), None)
@@ -555,7 +599,7 @@ class Governor:
                 self._empty(budget)
 
     def _has_room(self, item: dict, place: tuple[str | None, str] | None, short: bool) -> bool:
-        if place and place[0]:
+        if place and place[0] or self._alone(item):  # Lo que programa la nube no usa el disco ni los lugares de acá.
             return True
         if item["delegation"] and (host := self._host(item)):  # Quedó por la mitad allá: se retoma allá, no se empieza de nuevo.
             label = self._delegation.placement.label(host) if self._delegation.placement else host
@@ -563,9 +607,14 @@ class Governor:
             return False
         return not short and (not self.crowded or self._runner(item) is not None)
 
+    def _off_limits(self, item: dict) -> str:
+        """Una app que Bruno pidió no tocar (``sin_tocar``): lo que la nombra queda en la cola hasta que él lo levante."""
+        name = next((n for n in self._rule()["sin_tocar"] if isinstance(n, str) and n and re.search(rf"(?<!\w){re.escape(n)}(?!\w)", item["title"])), "")
+        return f"Espera a que termine la pausa de {name}: Bruno pidió no tocarla." if name else ""
+
     def _waiting_for(self, item: dict) -> str:
         runner = self._runner(item)
-        why = self.waits(item) or (runner.full(item["id"]) if runner and (not item["delegation"] or self._alone(item)) else "")
+        why = self._off_limits(item) or self.waits(item) or (runner.full(item["id"]) if runner and (not item["delegation"] or self._alone(item)) else "")
         if why != (item["note"] or "") and (why or (item["note"] or "").startswith("Espera a que termine")):
             self._set(item["id"], note=why)  # Se ve en la cola por qué no sale.
         return why
@@ -574,6 +623,10 @@ class Governor:
     def _too_much(budget: Budget) -> bool:
         reserve = budget.free - budget.chats_left - budget.chats_today * (budget.days_left - 1)
         return budget.auto_left < -OVERRUN or reserve < 0 or budget.free <= 1
+
+    def _keep_off(self) -> str:
+        names = [n for n in self._rule()["sin_tocar"] if isinstance(n, str)]
+        return f"\nPor orden de Bruno estas apps no se tocan, ni en dev: {', '.join(names)}. Lo que sirva para ellas se prepara en el SDK." if names else ""
 
     def _launch(self, item: dict, room: float, host: str | None = None) -> None:
         """``host``: la otra máquina donde sale, si no es ésta."""
@@ -587,7 +640,7 @@ class Governor:
             if runner:
                 self._set(item["id"], state=RUNNING, delegation=runner.launch(item), started=now, launched=now)
                 return
-            brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points) + self.guides.get(item["source"], "") + back
+            brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points) + self._keep_off() + self.guides.get(item["source"], "") + back
             # Lo automático lo pide la Ingeniera; si es de un cliente o un enlatado, queda del Encargado (docs/duenos.md).
             app = self.apps.get(item["source"], lambda _i: "")(item)
             launched = self._delegation.launch(item["project"], brief, role="ingeniera", app=app, automatic=item["title"], key=f"cola-{item['id']}-{item['started'] or ''}", **({"silent": True} if item["source"] in self.silent else {}),
@@ -678,7 +731,7 @@ class Governor:
         """Vuelve de la nube a la cola de esta máquina, con lo que lleva gastado. ``first``: ya está programado y sólo falta comprobarlo."""
         with self._lock:
             top = self._db.execute("SELECT MIN(prio) FROM queue").fetchone()[0] or 1
-            self._set(id, state=READY, delegation=None, note=clean(note, 300), quick=0, ended=None, **({"prio": top - 1} if first else {}))
+            self._set(id, state=READY, delegation=None, note=clean(note, 300), quick=0, ended=None, **({"prio": top - 1, "rank": FIRST} if first else {}))
 
     def _empty(self, budget: Budget) -> None:
         today = self._now().astimezone(ART).date().isoformat()
@@ -689,6 +742,68 @@ class Governor:
             "uid": uid("presupuesto", "cola", today), "role": "ingeniera", "level": NORMAL, "topic": "presupuesto:cola",
             "title": f"La cola de trabajo automático está vacía y hoy quedan {budget.auto_left:.0f} puntos del cupo sin usar",
             "detail": "No inventé trabajo. Para usarlos hay que sumar algo útil a la cola."}]})
+
+    # -- la meta de la semana ------------------------------------------------------
+    def _tell(self, topic: str, key: str, title: str, detail: str, level: str = NORMAL) -> None:
+        self._notify({"source": "presupuesto", "open": None, "items": [{"uid": uid("presupuesto", topic, key), "role": "ingeniera", "level": level,
+                                                                         "topic": f"presupuesto:{topic}", "title": title, "detail": detail}]})
+
+    def _stuck(self) -> str:
+        """Por qué no corre nada habiendo trabajo. Vacío si no hay nada raro: algo corre, lo pausó Bruno o se terminó lo de hoy."""
+        waiting = [i for i in self._items(READY, PAUSED) if not self.holds(i["source"]) and not self._off_limits(i)]
+        if self.paused or self._items(RUNNING) or not waiting:
+            return ""
+        if why := self.blocked(disk=False):
+            return why
+        if self._too_much(self._budget) or self._budget.free <= LAST or self._budget.auto_left < min(self.estimate(i) for i in waiting):
+            return ""
+        return self.blocked() or next((i["note"] for i in waiting if i["note"]), "") or "Hay lugar y cupo, pero no arrancó nada."
+
+    def _watch(self) -> None:
+        """Parado una hora con trabajo pendiente: se le dice a Bruno, una vez por parada. De noche espera a las 8, por si se destraba solo."""
+        now, why = self._now(), self._stuck()
+        if not why:
+            self._meta("quieta", "")
+        elif not (since := self._meta("quieta")):
+            self._meta("quieta", iso(now))
+        elif now - datetime.fromisoformat(since) >= STILL_FOR and self._meta("quieta_dicha") != since and not is_quiet(now):
+            self._meta("quieta_dicha", since)
+            other = f" En otra máquina tampoco: {self._nowhere}." if self._nowhere else ""
+            self._tell("parado", since, f"Lo automático está parado desde las {datetime.fromisoformat(since).astimezone(ART):%H:%M}: {why}", f"Hay trabajo en la cola.{other} Sigue solo cuando se destrabe.", URGENT)
+        note = self._budget.note
+        if note and self._budget.ok:  # Sigue andando con un dato calculado: que se sepa, sin sonar.
+            kind = "fecha" if "no dijo" in note else "lectura"
+            today = now.astimezone(ART).date().isoformat()
+            since = self._meta(f"calculo_{kind}") or self._meta(f"calculo_{kind}", iso(now))
+            if self._meta(f"calculo_{kind}_dicho") != today and (kind == "fecha" or now - datetime.fromisoformat(since) >= STILL_FOR):
+                self._meta(f"calculo_{kind}_dicho", today)
+                self._tell("calculo", f"{kind}:{today}", "El lector del uso de Claude falla: lo automático sigue con un dato calculado", note)
+        elif self._budget.ok:
+            self._meta("calculo_fecha", "")
+            self._meta("calculo_lectura", "")
+
+    def _remember_week(self, readings: list[Reading], budget: Budget) -> None:
+        """Con cuánto cerró la anterior: se cuenta en la línea de la noche."""
+        start = budget.reset - WEEK
+        if self._meta("semana") != iso(start) and (last := [r.used for r in readings if start - timedelta(hours=1) <= r.at < start]):
+            self._meta("semana", iso(start))
+            self._meta("cerro", str(last[-1]))
+
+    def _evening(self) -> None:
+        """Una línea por noche, que se cuenta en el resumen único: cuánto va, contra lo esperado, y qué quedó hecho."""
+        now = self._now().astimezone(ART)
+        today, p, b = now.date().isoformat(), self._pace, self._budget
+        if (now.hour, now.minute) < EVENING or self._meta("noche") == today or p is None or not b.ok:
+            return
+        self._meta("noche", today)
+        made = [i for i in self._items(DONE) if i["source"] not in ("busqueda", "nube") and datetime.fromisoformat(i["ended"]).astimezone(ART).date() == now.date()]
+        names = [clean(re.split(r": ", i["title"], maxsplit=1)[-1 if i["title"].startswith("Corregir ") else 0], 70) for i in sorted(made, key=lambda i: (i["rank"], i["ended"]))[:3]]
+        more = f" y {len(made) - len(names)} más" if len(made) > len(names) else ""
+        did = f"Hoy quedó: {'; '.join(names)}{more}." if names else "Hoy no quedó nada terminado."
+        late = f" Vengo {p.behind:.0f} abajo: mañana sumo trabajo." if p.behind > BEHIND else ""
+        first = b.day == 1 and (closed := self._meta("cerro"))
+        self._tell("noche", today, f"Cupo de Claude: {b.used} % usado, se esperaba {p.expected:.0f} %.{late} {did}",
+                   (f"La semana anterior cerró en {closed} %. " if first else "") + (f"A este ritmo cierra en {p.end:.0f} %. " if p.end is not None else "") + f"La meta es entre {GOAL[0]} y {GOAL[1]} %.")
 
     # -- mostrar -------------------------------------------------------------------
     def view(self, *, short: bool = False) -> dict:
@@ -702,6 +817,11 @@ class Governor:
                "chats": {"cuota": number(b.chats_today), "usado": number(b.chats_used), "quedan": number(b.chats_left)},
                "automatico": {"cuota": number(b.auto_today + b.released), "usado": number(b.auto_used), "quedan": number(b.auto_left)},
                "corriendo": running, "sigue": waiting[:1] if short else waiting}
+        if b.note:
+            out["calculado"] = b.note
+        if p := self._pace:
+            out["semana"] = {"usado": b.used, "esperado": round(p.expected, 1), "atraso": round(p.behind, 1), "por_dia_para_llegar": round(p.per_day, 1),
+                             "cierra_en": round(p.end) if p.end is not None else None, "meta": list(GOAL), "sumando_trabajo": self.behind, "cerro_la_anterior": int(self._meta("cerro") or 0) or None}
         if short:
             return out
         silent = [h or "esta Mac" for h in ["", *self._rule()["equipos"]] if h not in self._rows or self._now() - self._rows[h][0] > timedelta(minutes=30)]

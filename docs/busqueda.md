@@ -97,7 +97,7 @@ haberla dicho Bruno en ese chat.
 En `~/.config/codex-bridge/novedades.json`, sin reiniciar:
 
 ```json
-{ "busqueda": { "activo": true, "pausada": false, "dueno": "<cuenta de GitHub>", "cola_corta": 2, "minimo": 3, "maximo": 2, "dias": 30,
+{ "busqueda": { "activo": true, "pausada": false, "dueno": "<cuenta de GitHub>", "cola_corta": 2, "minimo": 3, "maximo": 2, "ideas_tope": 80, "dias": 30,
                 "excluidos": ["patsa"], "ignorar": ["repo-que-no-es-proyecto"], "ramas": {"sea": "main"}, "enlatados": 1, "nombrados": ["mcp"], "equipo_fabrica": "lenovo",
                 "locales": {"orilla": "~/carpeta"}, "fuera": {"peloteo": "por qué no se puede leer"} } }
 ```
@@ -116,3 +116,5 @@ POST /voice/busqueda/ideas/{id}/respuesta     {"role", "sirve", "motivo"}   409 
 ```
 
 Datos en `.data/busqueda.sqlite3`. Código: `backend/app/novelties/{hunt,ux,factory}.py`.
+
+Con `ideas_tope` ideas elegidas esperando (80) no se busca: se arman las que hay. `maximo` es cuántas entran a la vez en la cola; con la semana atrasada, el doble ([presupuesto.md](presupuesto.md)).

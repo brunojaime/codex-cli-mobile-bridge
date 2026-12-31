@@ -15,7 +15,7 @@ from pathlib import Path
 from backend.app.infrastructure.execution import exact_call
 
 SESSION = re.compile(r"(?:cse|session)_\w{10,60}")
-SYSTEM = "Make exactly one RemoteTrigger call with the JSON input you are given, unchanged, and then answer OK. Never call it again."
+SYSTEM = "Make exactly one RemoteTrigger call with the JSON input you are given, unchanged, and then answer OK. Never call it again."  # El texto del pedido lo pone ``exact_call``.
 
 
 class CloudDown(RuntimeError):
@@ -52,10 +52,11 @@ class CloudSessions:
                     "--disable-slash-commands", "--setting-sources", "", "--settings", exact_call.settings(), "--system-prompt", SYSTEM, "--output-format", "stream-json", "--verbose"]
             text = json.dumps(order, ensure_ascii=False)
             try:
-                done = self._run(args, input=text, capture_output=True, text=True, timeout=60, cwd=folder, env=_env(**{exact_call.ORDER: text, exact_call.ONCE: str(once)}))
+                done = self._run(args, input=json.dumps({k: v for k, v in order.items() if k != "body"}), capture_output=True, text=True, timeout=60, cwd=folder, env=_env(**{exact_call.ORDER: text, exact_call.ONCE: str(once)}))
             except (OSError, subprocess.SubprocessError) as exc:
                 raise CloudDown(f"La nube no contesta: connection ({type(exc).__name__})", fired=once.exists() or self._used(getattr(exc, "stdout", None))) from exc
-            fired = once.exists() or self._used(done.stdout)
+            # Si el control la rechazó, es seguro que no salió: no gasta un intento.
+            fired = once.exists() or self._used(done.stdout) and exact_call.NOT_IT not in done.stdout
         said, error = self._result(done.stdout)
         found = re.match(r"HTTP (\d+)\s*(\{.*)", said, re.S)
         if not found:
