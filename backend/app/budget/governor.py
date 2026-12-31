@@ -156,9 +156,9 @@ class Governor:
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);")
         if "rank" not in {r["name"] for r in self._db.execute("PRAGMA table_info(queue)")}:
             self._db.execute("ALTER TABLE queue ADD COLUMN rank INTEGER")
-            for source, rank in RANK.items():
-                self._db.execute("UPDATE queue SET rank=? WHERE source=?", (rank, source))
-            self._db.execute(f"UPDATE queue SET rank={SDK_WORK} WHERE rank IS NULL")
+        for source, rank in RANK.items():  # También lo que haya sumado una versión anterior, si se volvió atrás.
+            self._db.execute("UPDATE queue SET rank=? WHERE source=? AND rank IS NULL", (rank, source))
+        self._db.execute(f"UPDATE queue SET rank={SDK_WORK} WHERE rank IS NULL")
 
     # -- configuración -----------------------------------------------------------
     def _rule(self) -> dict:

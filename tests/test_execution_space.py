@@ -251,6 +251,15 @@ def test_the_automatic_ones_do_not_leave_on_their_own(mac):
     assert len(mac.bridge.submitted) == 1  # Los reparte el regulador (test_budget_elsewhere.py).
 
 
+def test_the_automatic_ones_go_first_where_more_fit(mac):
+    mac.measure()
+    both, choose = {"lenovo", "batata"}, mac.board.placement.choose
+    assert choose("/ws/polo-barber", {}, automatic=both)[0] == "lenovo"  # De fábrica entran más en la Lenovo.
+    mac.config["equipos"] = {"lenovo": 2, "batata": 3}
+    assert [choose("/ws/polo-barber", {"batata": n}, automatic=both)[0] for n in range(3)] == ["batata", "batata", "lenovo"]
+    assert choose("/ws/polo-barber", {})[0] == "lenovo"  # Lo de Bruno sigue el orden de siempre.
+
+
 def test_off_it_is_as_before(mac):
     mac.config["activo"] = False
     mac.launch()

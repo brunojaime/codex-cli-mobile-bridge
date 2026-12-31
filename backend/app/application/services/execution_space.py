@@ -108,8 +108,10 @@ class Placement:
         hosts, fleet, me = self._fleet()
         limits = config.get("equipos") or {}
         readings, why = self._readings(config), []
-        for name in fleet.get("order") or []:
-            limit = limits.get(name, MORE_AT_ONCE.get(name, AT_ONCE))
+        most = lambda name: limits.get(name, MORE_AT_ONCE.get(name, AT_ONCE))  # noqa: E731
+        names = fleet.get("order") or []
+        for name in names if automatic is None else sorted(names, key=lambda n: -(most(n) or 0)):  # Lo automático, primero donde entra más: la otra queda para Bruno.
+            limit = most(name)
             if name == me or name not in hosts or not limit or automatic is not None and name not in automatic:
                 continue
             if automatic is not None:
