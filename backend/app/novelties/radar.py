@@ -58,7 +58,7 @@ AGENT = "Mozilla/5.0 (compatible; lector-de-novedades/1.0)"
 
 RULES = (
     "Radar tecnológico: lee fuentes todos los días y evalúa lo que sirve para el SDK y las apps. «¿Qué hay de nuevo en tecnología?»: curl -s "
-    "{url}/voice/radar y contá, corto, lo urgente, lo adoptado, lo que se prueba y lo que se observa; si una fuente no se pudo leer, decilo así y no "
+    "{url}/voice/radar y contá, corto, lo urgente, lo adoptado, lo que se prueba y lo que se observa; si pregunta cuándo se busca un tema, la fecha está en «temas»; si una fuente no se pudo leer, decilo así y no "
     "«sin novedades». Sólo si Bruno lo pide en esta charla, sumar o silenciar una fuente: POST {url}/voice/radar/fuentes con {{\"role\": \"{role}\", "
     "\"accion\": \"sumar|silenciar|activar\", \"nombre\", \"tipo\": \"rss|atom|github|npm|pypi|html\", \"url\", \"frente\"}}."
 )
@@ -331,6 +331,19 @@ class Radar:
             job = self._meta(f"tema-trabajo:{topic['id']}")
             if (weeks is None or weeks >= max(1, int(topic["semanas"]))) and now.weekday() >= int(topic["dia"]) and not (job and self._state(job) in IN_QUEUE):
                 out.append(topic)
+        return out
+
+    def _schedule(self) -> list[dict]:
+        """Cuándo vuelve a salir cada tema. La fecha es la de entrar a la cola: el cupo decide la hora."""
+        now = self._now().astimezone(ART)
+        monday, out = now.date() - timedelta(days=now.weekday()), []
+        for topic in self._topics():
+            last, job = self._meta(f"tema:{topic['id']}"), self._meta(f"tema-trabajo:{topic['id']}")
+            state = self._state(job) if job else None
+            start = max(monday, datetime.fromisoformat(last).date() + timedelta(weeks=max(1, int(topic["semanas"])))) if last else monday
+            day = max(now.date(), start + timedelta(days=int(topic["dia"])))
+            out.append({"id": topic["id"], "titulo": topic["titulo"], "cada_semanas": max(1, int(topic["semanas"])), "proxima": day.isoformat() if self.active else None,
+                        "ultima": job, "ultima_estado": state, "en_cola": state in IN_QUEUE})
         return out
 
     def _meta(self, key: str, value: str | None = None) -> str | None:
@@ -708,7 +721,7 @@ class Radar:
                     "fuente": c.get("fuente_oficial"), "motivo": c["motivo"], "resultado": r["outcome"], "volver_a_mirar": c.get("volver_a_mirar"), "en_cola": bool(r["work"]) and self._state(r["work"]) in IN_QUEUE, **full}
 
         pick = lambda test, n: [line(r) for r in cards if test(r)][: 400 if everything else n]  # noqa: E731
-        return {"activo": self.active, "urgente": pick(lambda r: r["urgent"] and r["state"] == OPEN and r["verdict"] != NO, 5), "adoptado": pick(lambda r: r["state"] == ADOPTED, 5),
+        return {"activo": self.active, "temas": self._schedule(), "urgente": pick(lambda r: r["urgent"] and r["state"] == OPEN and r["verdict"] != NO, 5), "adoptado": pick(lambda r: r["state"] == ADOPTED, 5),
                 "probando": pick(lambda r: r["verdict"] == TRY and r["state"] in (OPEN, TRYING), 8), "observando": pick(lambda r: r["verdict"] == WATCH, 8),
                 "descartado": pick(lambda r: r["verdict"] == NO, 3), "sin_evaluar": waiting, "pasadas": runs if everything else runs[:3],
                 "fuentes_no_leidas": [{"fuente": s["name"], "motivo": s["error"], "ultima_vez_bien": s["last_ok"]} for s in sources if s["fails"] and not s["silenced"]],

@@ -32,7 +32,7 @@ fichas para probar ─ de a tres ───────────────�
 ## Direcciones
 
 ```
-GET  /voice/radar               urgente, adoptado, probando, observando, fuentes no leídas   (?todo=1: además búsquedas y fuentes)
+GET  /voice/radar               urgente, adoptado, probando, observando, temas con su próxima fecha, fuentes no leídas   (?todo=1: además búsquedas y fuentes)
 GET  /voice/radar/novedades     lo nuevo sin evaluar
 POST /voice/radar/fuentes       {"role", "accion": "sumar|silenciar|activar", "nombre", "tipo", "url", "frente"}   sólo si Bruno lo pidió
 POST /voice/radar/leer          la pasada diaria, ahora                 ┐

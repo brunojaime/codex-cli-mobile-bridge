@@ -484,3 +484,26 @@ def test_a_topic_says_what_it_costs_and_repeats_nothing_even_in_other_words(tmp_
     assert len(d.told) == told  # Sin nada para probar, no se avisa.
     assert d.radar.deliver({"pasada": "tema-integraciones-2027-03", "busquedas": searches(2, 2, "c")})["fichas"] == 0
     assert d.radar.view()["pasadas"][0]["tipo"] == "tema integraciones"
+
+
+def test_the_next_date_of_a_topic_is_in_sight(tmp_path):
+    d = themed(tmp_path)
+    states = {}
+    d.radar._state = lambda id: states.get(id)
+    see = lambda: (lambda t: (t["proxima"], t["en_cola"]))(d.radar.view()["temas"][0])  # noqa: E731
+    d.clock[0] = NOW - timedelta(days=1)
+    assert see() == (NOW.date().isoformat(), False)  # Martes: sale mañana.
+    for days in (2, 14):  # Encendido un viernes, sale ese día; la siguiente vuelve al miércoles.
+        d.clock[0] = NOW + timedelta(days=days)
+        d.radar.tick()
+        states[d.jobs[-1]["id"]] = "lista"
+        assert see() == ((NOW + timedelta(days=14 if days == 2 else 28)).date().isoformat(), True)
+        states[d.jobs[-1]["id"]] = "hecha"
+        assert see()[1] is False
+    assert len(d.jobs) == 2
+    d.clock[0] = NOW + timedelta(days=37)  # Se pasó la fecha con la máquina apagada: sale hoy.
+    assert see()[0] == d.clock[0].date().isoformat()
+    d.config["radar"]["activo"] = False
+    assert see()[0] is None
+    d.config["radar"]["temas"] = []
+    assert d.radar.view()["temas"] == []
