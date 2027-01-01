@@ -9,6 +9,7 @@ import pytest
 from backend.app.application.services import role_connectors as rc
 from backend.app.application.services import role_connectors_extra as extra
 from backend.app.application.services.role_connectors_ops import OPS_CONNECTORS, PendingConnector
+from backend.app.application.services.role_connectors_gcloud import GoogleCloudConnector
 from backend.app.application.services.role_expenses import ExpensesConnector
 from backend.app.novelties.adapters import ADAPTERS, NO_NEWS
 from backend.app.novelties.detector import DEFAULTS, Detector
@@ -21,7 +22,7 @@ at = lambda **k: (NOW + timedelta(**k)).isoformat()  # noqa: E731
 
 
 def test_every_connector_has_an_adapter_or_says_why_not():
-    connectors = NATIVE | {c.id for c in (*OPS_CONNECTORS, *extra.EXTRA_CONNECTORS, ExpensesConnector)}
+    connectors = NATIVE | {c.id for c in (*OPS_CONNECTORS, *extra.EXTRA_CONNECTORS, GoogleCloudConnector, ExpensesConnector)}
     adapters = [a.id for a in ADAPTERS]
     assert len(adapters) == len(set(adapters))
     missing = connectors - set(adapters) - set(NO_NEWS)
@@ -252,10 +253,31 @@ def case_searchconsole():
     return f, put(maps, "errors", "3"), "Google encontró 3 errores en el mapa de nienfos.com", "normal"
 
 
+def googlecloud(**more):
+    p = {"id": "nienfos-x", "nombre": "Nienfos X", "estado": "activo", "facturacion_activa": False,
+         "avisos": {"pedidos": 200, "aceptados": 200, "fallas": 0, "telefonos_dados_de_baja": 0}} | more
+    return Fake("googlecloud", {"dias": 7, "proyectos": [p]}), p
+
+
 def case_googlecloud():
-    p = {"projectId": "nienfos-x", "name": "Nienfos X", "lifecycleState": "ACTIVE"}
-    return web(extra.GoogleCloudConnector, {"/v1/projects": {"projects": [p]}}), put(p, "lifecycleState", "DELETE_REQUESTED"), \
-        "Google Cloud: el proyecto Nienfos X está pedido de borrado", "urgente"
+    f, p = googlecloud()
+    return f, put(p, "estado", "pedido de borrado"), "Google Cloud: el proyecto Nienfos X está pedido de borrado", "urgente"
+
+
+def test_google_cloud_tells_billing_and_push_failures_but_never_an_unread_value(tmp_path):
+    f, p = googlecloud()
+    sent: list = []
+    d = detector(tmp_path, f, [NOW], sent)
+    d.poll("googlecloud")
+    p |= {"facturacion_activa": None, "avisos": None}  # No se pudo leer: no es un cambio.
+    d.poll("googlecloud")
+    p |= {"facturacion_activa": False, "avisos": {"pedidos": 200, "aceptados": 120, "fallas": 4, "telefonos_dados_de_baja": 76}}
+    d.poll("googlecloud")
+    assert not [i for s in sent for i in s["items"]]
+    p |= {"facturacion_activa": True, "avisos": {"pedidos": 200, "aceptados": 150, "fallas": 50, "telefonos_dados_de_baja": 0}}
+    d.poll("googlecloud")
+    assert sorted(i["title"] for s in sent for i in s["items"]) == [
+        "Fallan avisos al teléfono en Nienfos X: 50 de 200 en 7 días", "Google Cloud: Nienfos X tiene la facturación activa: puede cobrar"]
 
 
 def case_zeptomail():

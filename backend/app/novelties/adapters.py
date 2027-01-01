@@ -748,11 +748,30 @@ class SearchConsole(Adapter):
 
 
 class GoogleCloud(Adapter):
+    """Un proyecto que se borra, una facturación que se prende y avisos al teléfono que Google rechaza.
+
+    Un teléfono dado de baja es normal y no cuenta como falla. Un dato que no se pudo leer no es un cambio: no genera nada.
+    """
+
     id, every, role = "googlecloud", 12 * HOUR, "ingeniera"
+    FAILURES, SHARE = 10, 0.05
 
     def items(self, data, now, memo):
-        return Poll([Item(p["id"], f"Google Cloud: el proyecto {clean(p['nombre'] or p['id'], 40)} está {p['estado']}", self.role, state=str(p["estado"]),
-                          level=LOG if p["estado"] == "activo" else URGENT, topic="googlecloud:proyectos") for p in data["proyectos"]])
+        poll = Poll()
+        for p in data["proyectos"]:
+            name = clean(p["nombre"] or p["id"], 40)
+            poll.items.append(Item(p["id"], f"Google Cloud: el proyecto {name} está {p['estado']}", self.role, state=str(p["estado"]),
+                                   level=LOG if p["estado"] == "activo" else URGENT, topic="googlecloud:proyectos"))
+            billing, pushes = p.get("facturacion_activa"), p.get("avisos")
+            if billing is not None:
+                poll.items.append(Item(f"{p['id']}:facturacion", f"Google Cloud: {name} " + ("tiene la facturación activa: puede cobrar" if billing else "está sin facturación"),
+                                       self.role, state=str(billing), level=NORMAL if billing else LOG, topic="googlecloud:facturacion"))
+            if pushes is not None:
+                bad = pushes["fallas"] >= self.FAILURES and pushes["fallas"] >= pushes["pedidos"] * self.SHARE
+                poll.items.append(Item(f"{p['id']}:avisos", f"Fallan avisos al teléfono en {name}: {pushes['fallas']} de {pushes['pedidos']} en {data['dias']} días" if bad
+                                       else f"Los avisos al teléfono de {name} salen bien", self.role, state="mal" if bad else "bien",
+                                       level=NORMAL if bad else LOG, topic="googlecloud:avisos"))
+        return poll
 
 
 class ZeptoMail(Adapter):

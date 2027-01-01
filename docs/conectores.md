@@ -37,7 +37,8 @@ Tercera tanda (`role_connectors_extra.py`):
 | `gastos` | Gastos de la tarjeta ICBC: resumen del Gmail de Bruno, Mercado Pago y recibos. Nienfos / personal (no se nombra) / dudoso | `meses=3` |
 | `searchconsole` | Clics, impresiones y mapas por sitio; búsquedas, páginas e indexación (página por página) | `ver`, `sitio`, `dias`, `url` |
 | `zeptomail` | Correos que mandan las apps, rebotes con su categoría y crédito estimado: ZeptoMail no da el crédito por API | `dias=7` |
-| `googlecloud`, `anthropic`, `mercadolibre`, `facebook`, `web`, `bancos` | Programados y probados con simulador: falta el permiso | |
+| `googlecloud` | Proyectos de Google Cloud y Firebase: estado, facturación activa (sí o no) y cómo respondió Google a los avisos al teléfono. `ver=servicios`: qué usa cada uno, con pedidos y errores. `ver=avisos`: fallas por motivo y entrega en Android. `ver=consumo`: los cupos más usados y los que se pasaron | `ver`, `proyecto`, `dias=7` |
+| `anthropic`, `mercadolibre`, `facebook`, `web`, `bancos` | Programados y probados con simulador: falta el permiso | |
 
 Lo que se detecta solo está en [novedades.md](novedades.md).
 
@@ -78,6 +79,10 @@ Una máquina apagada sale como dato y aviso de `servicios`, no como falla de lec
 - **Drive:** permiso `drive.readonly`: Google responde 403 a cualquier escritura. Si el acceso trae otro permiso, no se usa.
   Es la cuenta personal de Bruno: se lee sólo cuando él pregunta, no queda en memoria ni en el registro, y `?probar=si` no
   mira ningún archivo. Se autoriza con `nienfos-conectores autorizar`.
+- **Google Cloud:** cuenta de servicio propia, aparte del permiso que comparten Drive, Gmail y las reuniones. Cada proyecto le da
+  `serviceusage.serviceUsageViewer` y `firebasecloudmessaging.viewer` (o `browser` si no usa Firebase). Nunca `viewer` ni `firebase.viewer`: dejan
+  leer usuarios, archivos y bases de los clientes. Antes de leer, el conector le pregunta a Google si esa cuenta puede cambiar algo, mandar avisos
+  o ver datos; si puede, no la usa.
 - **Cloudflare:** clave propia (`Workers Scripts: Read` y `Account Analytics: Read`).
 - **Cupo de Google Play:** la lista de lanzamientos tiene un cupo chico y sin publicar (se agotó con unas 30 lecturas
   seguidas; responde 403 «quota exceeded»). Se pide sólo la app preguntada, cada dato vale una hora y, si no deja leer,
@@ -86,6 +91,20 @@ Una máquina apagada sale como dato y aviso de `servicios`, no como falla de lec
 
 Lo que traen es información de terceros. La respuesta y las instrucciones del rol
 lo dicen, y ninguna lectura cuenta como orden de Bruno.
+
+## Google Cloud: qué no se puede saber
+
+- **El importe gastado.** Google sólo lo entrega por programa si se exporta a BigQuery, que puede cobrar y exige facturación. No se activa.
+- **Si un aviso llegó a un iPhone o a la web.** La entrega existe sólo para Android, con hasta 5 días de demora y de teléfonos que comparten datos
+  de uso. «Aceptado» es que Google lo tomó. Un 404 es un teléfono dado de baja: se cuenta aparte, no es una falla.
+- **Un proyecto nuevo.** No se ve hasta darle los dos roles. Los esperados se anotan en `proyectos`: si uno falta, se avisa.
+
+```json
+"googlecloud": {"acceso": "~/.private/nienfos-conectores/googlecloud.json", "proyectos": ["id-del-proyecto"]}
+```
+
+El acceso se crea y se renueva con `nienfos-conectores googlecloud` (platform, `packages/conectores`). Las consultas de uso son gratis hasta un
+millón de series por mes: el detector usa unos miles.
 
 ## Configuración (por máquina)
 

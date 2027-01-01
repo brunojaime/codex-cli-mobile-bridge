@@ -748,20 +748,6 @@ class SearchConsoleConnector(GoogleReader):
         return Reading(source="Google Search Console", warnings=warnings, data={"sitio": site, "paginas": out})
 
 
-class GoogleCloudConnector(GoogleReader):
-    id, name, service = "googlecloud", "Google Cloud y Firebase", "Google Cloud"
-    HOST = "https://cloudresourcemanager.googleapis.com"
-    PATHS = (r"/v1/projects",)
-    SCOPE = "https://www.googleapis.com/auth/cloudplatformprojects.readonly"
-    params: frozenset[str] = frozenset()
-    usage = "googlecloud: proyectos y su estado"
-
-    def read(self, params: dict[str, str]) -> Reading:
-        return Reading(source="Google Cloud", data={"proyectos": [
-            {"id": p["projectId"], "nombre": p.get("name"), "estado": {"ACTIVE": "activo", "DELETE_REQUESTED": "pedido de borrado"}.get(
-                p.get("lifecycleState"), p.get("lifecycleState"))} for p in self._get("/v1/projects", pageSize=100).get("projects") or []]})
-
-
 def shape_of(body: Any, depth: int = 0) -> Any:
     """Sólo la forma de una respuesta (nombres de campos y tipos). Nunca un valor."""
     if isinstance(body, dict):
@@ -1051,7 +1037,7 @@ class BanksConnector:
 
 
 EXTRA_CONNECTORS = (MercadoPagoConnector, WhopConnector, PayPalConnector, ElevenLabsConnector, ExpoConnector, DomainsConnector,
-                    GroupsConnector, HouseBillsConnector, MeetingsConnector, MeetingNotesConnector, SearchConsoleConnector, GoogleCloudConnector, ZeptoMailConnector,
+                    GroupsConnector, HouseBillsConnector, MeetingsConnector, MeetingNotesConnector, SearchConsoleConnector, ZeptoMailConnector,
                     AnthropicConnector, MercadoLibreConnector, FacebookConnector, WebConnector, BanksConnector)
 # Programadas y probadas con respuestas simuladas; falta el permiso.
-WAITING = ("searchconsole", "googlecloud", "zeptomail", "anthropic", "mercadolibre", "facebook", "web", "bancos")
+WAITING = ("searchconsole", "zeptomail", "anthropic", "mercadolibre", "facebook", "web", "bancos")
