@@ -3,16 +3,22 @@
 Usa una cuenta de servicio propia con dos roles de lectura por proyecto (docs/conectores.md), ajena al permiso de Google con que se
 leen Drive, Gmail y las reuniones. Antes de leer le pregunta a Google qué puede hacer esa cuenta: si puede cambiar algo o
 ver datos de clientes, no se usa. Nunca se piden mensajes, destinatarios, claves ni usuarios: sólo nombres y cantidades.
+
+Contar pedidos, fallas y cupos va por Cloud Monitoring, que exige facturación en el proyecto de la cuenta aunque el uso sea gratis. Por eso está
+apagado (``contar``) y, encendido, frena solo al llegar a ``MONTH_LIMIT``: una décima parte de lo que Google regala por mes.
 """
 from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import threading
 import urllib.parse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable
 
 from backend.app.application.services.role_connectors import BadQuery, ConnectorError, Reading, _int, http_json, local
@@ -24,6 +30,9 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
 API = "serviceruntime.googleapis.com"
 NO_LIMIT = 2 ** 62
+MONTH_LIMIT, PAGE = 100_000, 1000
+NOT_COUNTED = ("Cuántos pedidos hubo, cuántos fallaron y cuánto cupo se usó no se lee todavía: Google exige facturación para contarlo. "
+               "«null» es «no se sabe», no cero.")
 
 
 def service_assertion(access: dict, scope: str, now: float) -> str:
@@ -55,9 +64,8 @@ class GoogleCloudConnector(Closed):
     permission = READ_ONLY
     params = frozenset({"ver", "proyecto", "dias"})
     cache_seconds = 900.0
-    usage = ("googlecloud: proyectos de Google Cloud y Firebase, si tienen facturación activa y cómo salieron los avisos al teléfono (dias=7); "
-             "ver=servicios (qué usa cada uno), ver=avisos (fallas por motivo y entrega en Android), ver=consumo (uso frente a los cupos); "
-             "con proyecto=<id> mira uno solo")
+    usage = ("googlecloud: proyectos de Google Cloud y Firebase y si tienen facturación activa; ver=servicios (qué usa cada uno), ver=avisos (entrega de "
+             "los avisos en Android y fallas por motivo), ver=consumo (uso frente a los cupos, dias=7); con proyecto=<id> mira uno solo")
     # Lista cerrada: dirección y el permiso más chico que Google acepta para ella.
     READS = (
         (rf"https://cloudresourcemanager\.googleapis\.com/v1/projects(/{PROJECT})?", "cloud-platform.read-only"),
@@ -79,6 +87,7 @@ class GoogleCloudConnector(Closed):
     OUTCOMES = {"delivered": "entregados", "pending": "pendientes", "collapsed": "reemplazados por otro más nuevo",
                 "droppedTooManyPendingMessages": "descartados: demasiados pendientes", "droppedAppForceStopped": "descartados: app detenida a la fuerza",
                 "droppedDeviceInactive": "descartados: teléfono inactivo", "droppedTtlExpired": "descartados: vencieron"}
+    DELIVERY = "fcmdata.deliverydata.list"
     PAGES = 20
 
     def __init__(self, config: dict, get: Get = get_json, form=http_form, now: Callable[[], datetime] = utcnow, ask=http_json) -> None:
@@ -87,7 +96,9 @@ class GoogleCloudConnector(Closed):
         listed = config.get("proyectos")
         self._expected = [p for p in listed if isinstance(p, str)] if isinstance(listed, list) else []
         self._sessions: dict[tuple[str, str], tuple[datetime, str]] = {}
-        self._safe: dict[tuple[str, str], datetime] = {}
+        self._safe: dict[tuple[str, str], tuple[datetime, bool]] = {}
+        self._counting = config.get("contar") is True
+        self._used = Path(self._file).expanduser().with_suffix(".uso")
         self._lock = threading.Lock()
 
     # -- pedidos ----------------------------------------------------------------------------------------
@@ -123,6 +134,8 @@ class GoogleCloudConnector(Closed):
     def _rejected(self, status: int, body: Any) -> ConnectorError:
         error = body.get("error") if isinstance(body, dict) else None
         details = error.get("details") if isinstance(error, dict) else None
+        if status == 403 and isinstance(error, dict) and "requires billing" in str(error.get("message")):
+            return ConnectorError("falta_facturacion", "Google exige facturación activa para esa lectura.")
         if status == 403 and any(isinstance(d, dict) and d.get("reason") == "SERVICE_DISABLED" for d in details or []):
             return ConnectorError("sin_habilitar", "Esa lectura no está habilitada en Google Cloud.")
         return rejected(self.service, status)
@@ -132,8 +145,12 @@ class GoogleCloudConnector(Closed):
         rows: list[dict] = []
         page = ""
         for _ in range(self.PAGES):
+            if key == "timeSeries":
+                self._spend(PAGE, PAGE)  # Se reserva la página entera: dos lecturas a la vez no pasan juntas el tope.
             body = self._read(url, **query, pageToken=page)
             found = body.get(key, [])
+            if key == "timeSeries" and isinstance(found, list):
+                self._spend(max(1, len(found)) - PAGE)
             if not isinstance(found, list) or (key not in body and set(body) - {"nextPageToken", "unit"}):
                 raise self._unknown(200, body)
             rows += found
@@ -142,29 +159,54 @@ class GoogleCloudConnector(Closed):
                 return rows
         raise ConnectorError("respuesta", "Google Cloud tiene más datos de los que puedo leer de una vez: pedí un solo proyecto.")
 
-    def _check(self, project: str) -> None:
-        """Le pregunta a Google qué puede hacer esta cuenta ahí. No cambia nada, y se repite cada hora."""
+    def _check(self, project: str) -> bool:
+        """Le pregunta a Google qué puede hacer esta cuenta ahí, y devuelve si ve la entrega de avisos. No cambia nada, y se repite cada hora."""
         key = (str(self.access().get("key_id")), project)
-        if self._safe.get(key, self._now()) > self._now():
-            return
+        held = self._safe.get(key)
+        if held and held[0] > self._now():
+            return held[1]
         status, body = self._post("POST", f"https://cloudresourcemanager.googleapis.com/v1/projects/{project}:testIamPermissions",
-                                  self._session("cloud-platform.read-only"), {"permissions": list(self.FORBIDDEN)})
+                                  self._session("cloud-platform.read-only"), {"permissions": [*self.FORBIDDEN, self.DELIVERY]})
         if status != 200:
             raise self._rejected(status, body)
         if not isinstance(body, dict) or set(body) - {"permissions"}:
             raise self._unknown(status, body)
-        if body.get("permissions"):
+        can = set(body.get("permissions") or [])
+        if can - {self.DELIVERY}:
             raise ConnectorError("permiso_excesivo", "El acceso permite más que leer: no lo uso.")
-        self._safe[key] = self._now() + timedelta(hours=1)
+        self._safe[key] = (self._now() + timedelta(hours=1), bool(can))
+        return bool(can)
+
+    def _spend(self, series: int, reserve: int = 0) -> None:
+        """Anota lo leído en el mes. Sin lugar para otra página entera, o sin poder anotar, no se pide: así no puede salir del tramo gratis."""
+        with self._lock:
+            month = self._now().strftime("%Y-%m")
+            try:
+                held = json.loads(self._used.read_text(encoding="utf-8"))
+                used = int(held["series"]) if held["mes"] == month else 0
+            except FileNotFoundError:
+                used = 0
+            except (OSError, ValueError, KeyError, TypeError):
+                raise ConnectorError("tope_propio", "No pude leer cuánto se usó este mes de lo que Google regala: no cuento más.") from None
+            if used + reserve > MONTH_LIMIT:
+                raise ConnectorError("tope_propio", "Se llegó al tope propio de este mes para no salir de lo que Google regala: se vuelve a contar el mes que viene.")
+            try:
+                tmp = self._used.with_suffix(".uso.tmp")
+                tmp.write_text(json.dumps({"mes": month, "series": used + series}), encoding="utf-8")
+                os.replace(tmp, self._used)
+            except OSError:
+                raise ConnectorError("tope_propio", "No pude anotar cuánto se usa de lo que Google regala: no cuento más.") from None
 
     def _series(self, project: str, filter: str, days: int, align: str, by: tuple[str, ...], reduce: str = "REDUCE_SUM",
                 seconds: int | None = None, **more: Any) -> list[dict]:
+        if not self._counting:
+            raise ConnectorError("falta_facturacion", NOT_COUNTED)
         end = self._now().replace(microsecond=0)
         stamp = lambda at: at.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
         return self._all(f"https://monitoring.googleapis.com/v3/projects/{project}/timeSeries", "timeSeries", **{
             "filter": filter, "interval.startTime": stamp(end - timedelta(days=days)), "interval.endTime": stamp(end),
             "aggregation.alignmentPeriod": f"{seconds or days * 86400}s", "aggregation.perSeriesAligner": align,
-            "aggregation.crossSeriesReducer": reduce, "aggregation.groupByFields": list(by), "pageSize": 1000, **more})
+            "aggregation.crossSeriesReducer": reduce, "aggregation.groupByFields": list(by), "pageSize": PAGE, **more})
 
     @staticmethod
     def _labels(row: dict) -> dict[str, str]:
@@ -184,9 +226,8 @@ class GoogleCloudConnector(Closed):
             found = [p for p in found if p["id"] == wanted]
             if not found:
                 raise BadQuery("No veo ese proyecto. Se puede: " + ", ".join(sorted(seen)) + ".")
-        for p in found:
-            if p["estado"] == "activo":
-                self._check(p["id"])
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(self._check, [p["id"] for p in found if p["estado"] == "activo"]))
         return sorted(found, key=lambda p: p["id"])
 
     def _services(self, project: str) -> list[dict]:
@@ -194,12 +235,13 @@ class GoogleCloudConnector(Closed):
                          filter="state:ENABLED", pageSize=200, fields="nextPageToken,services(name,config(name,title))")
         return [{"servicio": s["name"].rsplit("/", 1)[-1], "nombre": (s.get("config") or {}).get("title")} for s in rows]
 
-    def _billing(self, project: str) -> bool:
+    def _billing(self, project: str) -> tuple[bool, bool]:
+        """Si puede cobrar, y si tiene una cuenta de facturación vinculada: con la cuenta cerrada, hay vínculo y no cobra."""
         # Google omite el campo cuando es «no».
         body = self._read(f"https://cloudbilling.googleapis.com/v1/projects/{project}/billingInfo")
         if "name" not in body and "projectId" not in body:
             raise self._unknown(200, body)
-        return body.get("billingEnabled", False) is True
+        return body.get("billingEnabled", False) is True, bool(body.get("billingAccountName"))
 
     def _requests(self, project: str, days: int, by: tuple[str, ...], service: str | None = None) -> list[tuple[dict, int]]:
         only = f' AND resource.labels.service="{service}"' if service else ""
@@ -223,13 +265,16 @@ class GoogleCloudConnector(Closed):
         for app in apps:
             rows = self._all(f"https://fcmdata.googleapis.com/v1beta1/projects/{project}/androidApps/{app['appId']}/deliveryData",
                              "androidDeliveryData", pageSize=1000)
-            days = []
+            days, unknown = [], 0
             for r in rows:
                 data, day = r.get("data") or {}, r.get("date") or {}
+                if "countMessagesAccepted" not in data:
+                    unknown += 1  # Google manda el día vacío cuando no da el número. No es cero.
+                    continue
                 percents = data.get("messageOutcomePercents") or {}
-                days.append({"dia": f"{day.get('year', 0):04}-{day.get('month', 0):02}-{day.get('day', 0):02}", "aceptados": int(data.get("countMessagesAccepted") or 0),
+                days.append({"dia": f"{day.get('year', 0):04}-{day.get('month', 0):02}-{day.get('day', 0):02}", "aceptados": int(data["countMessagesAccepted"]),
                              "porcentajes": {self.OUTCOMES[k]: round(float(v), 1) for k, v in percents.items() if k in self.OUTCOMES and v}})
-            out.append({"app": app.get("packageName") or app.get("displayName"), "dias": sorted(days, key=lambda d: d["dia"])})
+            out.append({"app": app.get("packageName") or app.get("displayName"), "dias": sorted(days, key=lambda d: d["dia"]), "dias_sin_dato": unknown})
         return out
 
     @staticmethod
@@ -282,18 +327,28 @@ class GoogleCloudConnector(Closed):
         projects = self.projects(params.get("proyecto"), warnings)
         active = {p["id"]: p for p in projects if p["estado"] == "activo"}
         every = lambda job, label: together({i: lambda i=i: job(i) for i in active}, warnings, label) if active else {}  # noqa: E731
+
+        def counted(job, label):
+            """Lo que se cuenta aparte: si falla en todos, se dice una vez y el resto de la lectura sale igual."""
+            try:
+                return every(job, label) if self._counting else {}
+            except ConnectorError as exc:
+                warnings.append(f"No pude leer {label}: {exc.reason}")
+                return {}
+
         data: dict[str, Any] = {"dias": days, "proyectos": projects}
         if what == "resumen":
             services, billing = every(self._services, "los servicios"), every(self._billing, "la facturación")
-            pushes = every(lambda i: self._pushes(i, days), "los avisos al teléfono")
+            pushes = counted(lambda i: self._pushes(i, days), "los avisos al teléfono")
             for i, p in active.items():
                 names = {s["servicio"] for s in services[i]} if i in services else None
-                p |= {"facturacion_activa": billing.get(i), "servicios_habilitados": None if names is None else len(names),
+                p |= {"facturacion_activa": billing[i][0] if i in billing else None, "cuenta_de_facturacion_vinculada": billing[i][1] if i in billing else None,
+                      "servicios_habilitados": None if names is None else len(names),
                       "firebase": None if names is None else "firebase.googleapis.com" in names, "avisos": pushes.get(i)}
             warnings.append("El importe gastado no se puede leer: Google sólo lo entrega si se exporta a BigQuery, que puede cobrar. Está en su consola.")
         elif what == "servicios":
             services = every(self._services, "los servicios")
-            used = every(lambda i: self._requests(i, days, ("resource.labels.service", "metric.labels.response_code_class")), "el uso de los servicios")
+            used = counted(lambda i: self._requests(i, days, ("resource.labels.service", "metric.labels.response_code_class")), "el uso de los servicios")
             for i, p in active.items():
                 calls: dict[str, list[int]] = defaultdict(lambda: [0, 0])
                 for labels, count in used.get(i, []):
@@ -302,24 +357,29 @@ class GoogleCloudConnector(Closed):
                 p["servicios"] = None if i not in services else sorted(
                     ({**s, "pedidos": calls[s["servicio"]][0] if i in used else None, "con_error": calls[s["servicio"]][1] if i in used else None}
                      for s in services[i]), key=lambda s: (-(s["pedidos"] or 0), s["servicio"]))
-            warnings.append("Un servicio sin pedidos puede estar en uso desde la consola: Google cuenta sólo los que se hacen por programa.")
+            if self._counting:
+                warnings.append("Un servicio sin pedidos puede estar en uso desde la consola: Google cuenta sólo los que se hacen por programa.")
         elif what == "avisos":
-            pushes = every(lambda i: self._pushes(i, days), "los avisos al teléfono")
-            sending = [i for i in active if i in pushes and pushes[i]["pedidos"]]
-            arrived = together({i: lambda i=i: self._delivery(i) for i in sending}, warnings, "la entrega en Android") if sending else {}
+            pushes = counted(lambda i: self._pushes(i, days), "los avisos al teléfono")
+            firebase = [i for i in active if self._check(i)]
+            arrived = together({i: lambda i=i: self._delivery(i) for i in firebase}, warnings, "la entrega en Android") if firebase else {}
             for i, p in active.items():
                 p |= {"avisos": pushes.get(i), "entrega_android": arrived.get(i)}
+            if any(app["dias_sin_dato"] for apps in arrived.values() for app in apps):
+                warnings.append("Google no dio el número de algunos días («dias_sin_dato»): no significa que no hubo avisos ni que llegaron.")
             warnings += ["«Aceptado» es que Google lo tomó, no que llegó.",
                          "La entrega sólo se conoce en Android, con hasta 5 días de demora y de teléfonos que comparten datos de uso. En iPhone y web Google no la informa por acá."]
         else:
-            quotas = every(lambda i: self._quotas(i, days), "el consumo")
+            quotas = every(lambda i: self._quotas(i, days), "el consumo") if self._counting else {}
             for i, p in active.items():
                 p["consumo"] = quotas.get(i)
             if any(q["sin_comparar"] for q in quotas.values()):
                 warnings.append("Algunos usos no tienen un cupo comparable (son por persona o Google no lo informa): van contados en «sin_comparar».")
-            warnings.append("Son los 15 cupos más usados de cada proyecto, con su pico en esos días.")
-        if what != "resumen" or len(active) < len(projects):
-            off = [p["id"] for p in projects if p["id"] not in active]
-            if off:
-                warnings.append("No leí el detalle de los proyectos que no están activos: " + ", ".join(off) + ".")
+            if self._counting:
+                warnings.append("Son los 15 cupos más usados de cada proyecto, con su pico en esos días.")
+        if not self._counting:
+            warnings.insert(0, NOT_COUNTED)
+        off = [p["id"] for p in projects if p["id"] not in active]
+        if off:
+            warnings.append("No leí el detalle de los proyectos que no están activos: " + ", ".join(off) + ".")
         return Reading(source="Google Cloud y Firebase", warnings=warnings, data={"desde": local(self._now() - timedelta(days=days)), **data})

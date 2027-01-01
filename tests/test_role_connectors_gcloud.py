@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import base64
 import json
+import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -11,7 +13,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from backend.app.application.services.role_connectors import BadQuery, ConnectorError
-from backend.app.application.services.role_connectors_gcloud import GoogleCloudConnector
+from backend.app.application.services.role_connectors_gcloud import MONTH_LIMIT, GoogleCloudConnector
 
 NOW = datetime(2027, 1, 1, 18, 0, tzinfo=timezone.utc)
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -22,8 +24,8 @@ def series(labels, *values, resource=None):
     return {"metric": {"labels": labels}, "resource": {"labels": resource or {}}, "points": [{"value": {"int64Value": str(v)}} for v in values]}
 
 
-def cloud(answers=None, allowed=(), **config):
-    """El conector contra un Google simulado. ``answers`` pisa la respuesta de lo que contenga ese texto."""
+def cloud(answers=None, allowed=(), delivery=True, **config):
+    """El conector contra un Google simulado, con el conteo encendido salvo que se pida ``contar=False``. ``answers`` pisa la respuesta de lo que contenga ese texto."""
     seen = {"gets": [], "scopes": [], "posts": []}
     push = [series({"response_code": "200"}, 90), series({"response_code": "404"}, 6), series({"response_code": "403"}, 4)]
     base = {
@@ -53,8 +55,10 @@ def cloud(answers=None, allowed=(), **config):
 
     def ask(method, url, token, body):
         seen["posts"].append((url, body))
-        return 200, {"permissions": list(allowed)} if allowed else {}
+        can = [*allowed, *([GoogleCloudConnector.DELIVERY] if delivery else [])]
+        return 200, {"permissions": can} if can else {}
 
+    config = {"contar": True, "acceso": str(Path(tempfile.mkdtemp()) / "googlecloud.json"), **config}
     c = GoogleCloudConnector(config, get=get, form=form, now=lambda: NOW, ask=ask)
     c.access = lambda: {"token": PEM, "client_email": "lectura@x.iam.gserviceaccount.com", "key_id": "k1"}
     return c, seen
@@ -71,7 +75,9 @@ def test_summary_tells_billing_services_and_push_results():
     assert "ABC-123" not in str(r.data)  # La cuenta de facturación no se muestra.
     assert all(s.endswith(("read-only", "readonly", "monitoring.read")) for s in seen["scopes"])
     off = cloud({"billingInfo": {"name": "projects/nienfos-uno/billingInfo", "projectId": "nienfos-uno"}})[0].read({})
-    assert off.data["proyectos"][0]["facturacion_activa"] is False
+    assert off.data["proyectos"][0]["facturacion_activa"] is False and off.data["proyectos"][0]["cuenta_de_facturacion_vinculada"] is False
+    closed = cloud({"billingInfo": {"projectId": "nienfos-uno", "billingAccountName": "billingAccounts/ABC-123", "billingEnabled": False}})[0].read({})
+    assert closed.data["proyectos"][0]["facturacion_activa"] is False and closed.data["proyectos"][0]["cuenta_de_facturacion_vinculada"] is True
 
 
 def test_an_account_that_can_do_more_is_never_used():
@@ -105,7 +111,9 @@ def test_what_failed_is_told_and_never_looks_like_zero():
     for answer, code in (((403, None), "sin_permiso"), ((429, None), "rate_limited"), ((500, None), "servicio"), ((200, None), "respuesta"),
                          ({"timeSeries": "x"}, "respuesta"), ({"executionErrors": [{}]}, "respuesta"), ({"timeSeries": [series({}, 1) | {"points": [{"value": {}}]}]}, "respuesta")):
         with pytest.raises(ConnectorError) as failure:
-            cloud({"timeSeries": answer})[0].read({"ver": "avisos"})
+            cloud({"timeSeries": answer})[0]._pushes("nienfos-uno", 7)
+        r = cloud({"timeSeries": answer})[0].read({})
+        assert r.data["proyectos"][0]["avisos"] is None and any("No pude leer los avisos" in w for w in r.warnings)
         assert failure.value.code == code
     with pytest.raises(ConnectorError) as failure:
         cloud({"/v1/projects?": {}})[0].read({})
@@ -122,10 +130,57 @@ def test_pushes_explain_reasons_and_delivery():
     p = c.read({"ver": "avisos"}).data["proyectos"][0]
     assert [(m["codigo"], m["cantidad"]) for m in p["avisos"]["motivos"]] == [("404", 6), ("403", 4)]
     assert p["entrega_android"] == [{"app": "com.nienfos.x", "dias": [{"dia": "2026-12-27", "aceptados": 80, "porcentajes": {
-        "entregados": 91.3, "descartados: teléfono inactivo": 8.7}}]}]
-    quiet, asked = cloud({"timeSeries": {}})
+        "entregados": 91.3, "descartados: teléfono inactivo": 8.7}}], "dias_sin_dato": 0}]
+    quiet, asked = cloud({"timeSeries": {}}, delivery=False)
     p = quiet.read({"ver": "avisos"}).data["proyectos"][0]
     assert p["avisos"]["pedidos"] == 0 and p["entrega_android"] is None and not any("androidApps" in u for u in asked["gets"])
+
+
+def test_without_billing_everything_else_is_read_and_counts_are_unknown():
+    for view in ("resumen", "servicios", "avisos", "consumo"):
+        c, seen = cloud(contar=False)
+        r = c.read({"ver": view})
+        p = r.data["proyectos"][0]
+        assert not any("timeSeries" in u for u in seen["gets"])
+        assert sum("exige facturación para contarlo" in w for w in r.warnings) == 1
+        if view == "resumen":
+            assert p["avisos"] is None and p["facturacion_activa"] is True and p["servicios_habilitados"] == 2
+        elif view == "servicios":
+            assert len(p["servicios"]) == 2 and all(s["pedidos"] is None and s["con_error"] is None for s in p["servicios"])
+        elif view == "avisos":
+            assert p["avisos"] is None and p["entrega_android"][0]["dias"][0]["aceptados"] == 80
+        else:
+            assert p["consumo"] is None
+
+
+def test_billing_switched_off_later_does_not_hide_the_rest():
+    no = (403, {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "This API method requires billing to be enabled. Please enable billing on project #1"}})
+    with pytest.raises(ConnectorError) as failure:
+        cloud({"timeSeries": no})[0]._pushes("nienfos-uno", 7)
+    assert failure.value.code == "falta_facturacion"
+    r = cloud({"timeSeries": no})[0].read({})
+    assert r.data["proyectos"][0]["avisos"] is None and r.data["proyectos"][0]["servicios_habilitados"] == 2
+    assert any("exige facturación" in w for w in r.warnings)
+
+
+def test_a_day_google_left_empty_is_unknown_and_not_zero():
+    day = {"date": {"year": 2026, "month": 12, "day": 27}, "data": {}}
+    r = cloud({"deliveryData": {"androidDeliveryData": [day]}})[0].read({"ver": "avisos"})
+    assert r.data["proyectos"][0]["entrega_android"] == [{"app": "com.nienfos.x", "dias": [], "dias_sin_dato": 1}]
+    assert any("no significa que no hubo avisos" in w for w in r.warnings)
+
+
+def test_counting_stops_before_leaving_what_google_gives_for_free():
+    c, seen = cloud()
+    c.read({})
+    assert json.loads(c._used.read_text()) == {"mes": "2027-01", "series": 3}
+    for held in (json.dumps({"mes": "2027-01", "series": MONTH_LIMIT - 1}), "roto"):
+        c, seen = cloud()
+        c._used.write_text(held)
+        r = c.read({})
+        assert not any("timeSeries" in u for u in seen["gets"]) and r.data["proyectos"][0]["avisos"] is None and r.data["proyectos"][0]["servicios_habilitados"] == 2
+    c._used.write_text(json.dumps({"mes": "2026-12", "series": MONTH_LIMIT}))
+    assert c.read({}).data["proyectos"][0]["avisos"]["pedidos"] == 100
 
 
 def test_services_with_their_use():

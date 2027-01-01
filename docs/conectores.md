@@ -37,7 +37,7 @@ Tercera tanda (`role_connectors_extra.py`):
 | `gastos` | Gastos de la tarjeta ICBC: resumen del Gmail de Bruno, Mercado Pago y recibos. Nienfos / personal (no se nombra) / dudoso | `meses=3` |
 | `searchconsole` | Clics, impresiones y mapas por sitio; búsquedas, páginas e indexación (página por página) | `ver`, `sitio`, `dias`, `url` |
 | `zeptomail` | Correos que mandan las apps, rebotes con su categoría y crédito estimado: ZeptoMail no da el crédito por API | `dias=7` |
-| `googlecloud` | Proyectos de Google Cloud y Firebase: estado, facturación activa (sí o no) y cómo respondió Google a los avisos al teléfono. `ver=servicios`: qué usa cada uno, con pedidos y errores. `ver=avisos`: fallas por motivo y entrega en Android. `ver=consumo`: los cupos más usados y los que se pasaron | `ver`, `proyecto`, `dias=7` |
+| `googlecloud` | Proyectos de Google Cloud y Firebase: estado, facturación activa y servicios. `ver=servicios`: qué usa cada uno. `ver=avisos`: entrega en Android. Con `contar` (exige facturación): pedidos, fallas por motivo y `ver=consumo` | `ver`, `proyecto`, `dias=7` |
 | `anthropic`, `mercadolibre`, `facebook`, `web`, `bancos` | Programados y probados con simulador: falta el permiso | |
 
 Lo que se detecta solo está en [novedades.md](novedades.md).
@@ -94,17 +94,20 @@ lo dicen, y ninguna lectura cuenta como orden de Bruno.
 
 ## Google Cloud: qué no se puede saber
 
+- **Cuántos pedidos, cuántas fallas y cuánto cupo se usó, sin facturación.** Google la exige en el proyecto de la cuenta
+  (`nienfos-equipo-lectura`) para contar, aunque el uso sea gratis. Está apagado: esos datos van en `null` con el motivo. Se enciende con
+  `"contar": true` después de activar la facturación, sólo con el sí de Bruno. Regala un millón de series por mes y después cobra; el conector
+  frena solo en 100.000 (anotadas en `googlecloud.uso`, junto al acceso). Ese tope es del conector, no de Google.
 - **El importe gastado.** Google sólo lo entrega por programa si se exporta a BigQuery, que puede cobrar y exige facturación. No se activa.
 - **Si un aviso llegó a un iPhone o a la web.** La entrega existe sólo para Android, con hasta 5 días de demora y de teléfonos que comparten datos
-  de uso. «Aceptado» es que Google lo tomó. Un 404 es un teléfono dado de baja: se cuenta aparte, no es una falla.
+  de uso. Un día que Google manda vacío va en `dias_sin_dato`: no es cero. «Aceptado» es que Google lo tomó. Un 404 es un teléfono dado de baja: se cuenta aparte, no es una falla.
 - **Un proyecto nuevo.** No se ve hasta darle los dos roles. Los esperados se anotan en `proyectos`: si uno falta, se avisa.
 
 ```json
 "googlecloud": {"acceso": "~/.private/nienfos-conectores/googlecloud.json", "proyectos": ["id-del-proyecto"]}
 ```
 
-El acceso se crea y se renueva con `nienfos-conectores googlecloud` (platform, `packages/conectores`). Las consultas de uso son gratis hasta un
-millón de series por mes: el detector usa unos miles.
+El acceso se crea y se renueva con `nienfos-conectores googlecloud` (platform, `packages/conectores`).
 
 ## Configuración (por máquina)
 
