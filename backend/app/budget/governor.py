@@ -133,6 +133,7 @@ class Governor:
         self.guides: dict[str, str] = {}  # Lo que necesita saber un trabajo según de dónde vino.
         self.guarded: set[str] = set()    # A cuáles el servidor les frena producción, terceros y plata.
         self.silent: set[str] = set()     # De dónde vienen los que no avisan al terminar: su resultado se cuenta en otro lado.
+        self.quiet: Callable[[str], bool] = lambda _id: False  # Lo mismo, para un trabajo suelto.
         self.holds: Callable[[str], bool] = lambda _source: False  # Lo que está en la cola pero apagado.
         self.waits: Callable[[dict], str] = lambda _item: ""        # Por qué un trabajo todavía no puede salir (otro está sobre la misma app).
         self.seeks: Callable[[], bool] = lambda: False             # Si con la cola vacía sale solo a buscar.
@@ -648,7 +649,7 @@ class Governor:
             brief = BRIEF.format(title=item["title"], why=item["why"], evidence=item["evidence"], done=item["done"], size=item["size"], points=points) + self._keep_off() + self.guides.get(item["source"], "") + back
             # Lo automático lo pide la Ingeniera; si es de un cliente o un enlatado, queda del Encargado (docs/duenos.md).
             app = self.apps.get(item["source"], lambda _i: "")(item)
-            launched = self._delegation.launch(item["project"], brief, role="ingeniera", app=app, automatic=item["title"], key=f"cola-{item['id']}-{item['started'] or ''}", **({"silent": True} if item["source"] in self.silent else {}),
+            launched = self._delegation.launch(item["project"], brief, role="ingeniera", app=app, automatic=item["title"], key=f"cola-{item['id']}-{item['started'] or ''}", **({"silent": True} if item["source"] in self.silent or self.quiet(item["id"]) else {}),
                                               **({"guarded": True} if back or item["source"] in self.guarded else {}), **({"host": host} if host else {}))
             self._set(item["id"], state=RUNNING, delegation=launched.delegation_id, chat=launched.session_id, started=item["started"] or now, launched=now)
         except Exception as exc:  # noqa: BLE001 - un trabajo que no arranca no frena a los demás.

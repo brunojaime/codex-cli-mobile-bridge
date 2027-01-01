@@ -461,7 +461,7 @@ def test_by_default_integrations_are_looked_for(tmp_path):
     d = radar(tmp_path)
     del d.config["radar"]["temas"]
     d.radar.tick()
-    assert "tema-integraciones-2026-52" in [j["id"] for j in d.jobs]
+    assert "tema-integraciones-2026-12-23" in [j["id"] for j in d.jobs]
     d.config["radar"]["temas"] = "mal escrito"
     d.radar.tick()  # Una configuración rota no frena el radar.
 
@@ -507,3 +507,191 @@ def test_the_next_date_of_a_topic_is_in_sight(tmp_path):
     assert see()[0] is None
     d.config["radar"]["temas"] = []
     assert d.radar.view()["temas"] == []
+
+
+# -- todos los días, y lo bueno se integra ---------------------------------------------------
+def daily(tmp_path, **topic):
+    d = radar(tmp_path)
+    d.states = {}
+    d.config["radar"]["temas"] = [{"id": "integraciones"} | topic]
+    d.radar.explored, d.radar._state = lambda: True, d.states.get
+    return d
+
+
+def good(title, **kw):
+    return card(title, **({"costo": "gratis", "argentina": "si", "valor": 4, "acceso": "libre", "ya_tenemos": "nada parecido"} | kw))
+
+
+def pass_of(day, tag, *cards):
+    return {"pasada": f"tema-integraciones-{day}", "busquedas": searches(1, 1, tag), "fichas": list(cards)}
+
+
+def next_day(d, days=1):
+    d.clock[0] += timedelta(days=days)
+    d.radar.tick(), d.radar.tick()
+    return [j["id"] for j in d.jobs]
+
+
+def test_one_small_pass_a_day_each_with_another_front(tmp_path):
+    d = daily(tmp_path)
+    assert next_day(d, 0) == ["tema-integraciones-2026-12-23"]
+    for _ in range(len(tech.FRONTS) + 1):
+        d.states[d.jobs[-1]["id"]] = "hecha"
+        next_day(d)
+    fronts = [j["title"].split(". ", 1)[1] for j in d.jobs]
+    assert len(d.jobs) == len(tech.FRONTS) + 2 == len({j["id"] for j in d.jobs})
+    assert fronts[: len(tech.FRONTS)] == list(tech.FRONTS) and fronts[-2:] == list(tech.FRONTS[:2])
+    assert all(j["size"] == "chico" and len(j["title"]) <= 160 and len(j["done"]) <= 400 for j in d.jobs)
+    d.clock[0] = d.clock[0].replace(hour=3) + timedelta(days=1)
+    before = len(d.jobs)
+    d.radar.tick()
+    assert len(d.jobs) == before  # Antes de la hora, nada.
+
+
+@pytest.mark.parametrize("state", ["lista", "corriendo", "en_pausa"])
+def test_a_pass_still_in_the_queue_is_the_one_of_the_day_and_lost_days_do_not_pile_up(tmp_path, state):
+    d = daily(tmp_path)
+    next_day(d, 0)
+    d.states[d.jobs[0]["id"]] = state
+    assert len(next_day(d)) == len(next_day(d)) == 1
+    d.states[d.jobs[0]["id"]] = "hecha"
+    assert len(next_day(d, 0)) == 1  # Salió hoy la de ayer: no hay dos en un día.
+    assert next_day(d)[1:] == ["tema-integraciones-2026-12-26"]
+    d.states[d.jobs[1]["id"]] = "hecha"
+    assert next_day(d, 10)[2:] == ["tema-integraciones-2027-01-05"]  # Diez días apagada: una sola.
+
+
+def test_going_from_weeks_to_days_does_not_repeat_todays(tmp_path):
+    d = daily(tmp_path, semanas=2)
+    next_day(d, 0)
+    week = d.jobs[0]["id"]
+    d.states[week] = "hecha"
+    assert week == "tema-integraciones-2026-52" and d.radar.view()["temas"][0]["frecuencia"] == "cada 2 semanas"
+    d.radar.deliver({"pasada": week, "busquedas": searches(1, 3)})
+    with d.radar._lock:
+        d.radar._db.execute("DELETE FROM meta WHERE key LIKE 'tema-dia:%'")  # Como la dejó la versión anterior.
+    d.config["radar"]["temas"] = [{"id": "integraciones"}]
+    assert d.radar.view()["temas"][0]["proxima"] == "2026-12-24" and len(next_day(d, 0)) == 1
+    assert next_day(d)[1:] == ["tema-integraciones-2026-12-24"]
+
+
+@pytest.mark.parametrize("wrong", [{"dias": "x"}, {"dias": None}, {"frentes": "x"}, {"frentes": []}, {"minimo": "no"}])
+def test_a_badly_written_setting_does_not_stop_the_radar(tmp_path, wrong):
+    d = daily(tmp_path, **wrong)
+    assert next_day(d, 0) == ["tema-integraciones-2026-12-23"] and d.radar.view()["temas"][0]["frecuencia"] == "todos los días"
+
+
+def test_a_day_with_nothing_closes_cheap_and_silent_but_not_without_looking(tmp_path):
+    d = daily(tmp_path)
+    for searched, why in [(searches(1, 0), "2 o más"), (searches(0, 2), "libre")]:
+        with pytest.raises(BadCard, match=why):
+            d.radar.deliver({"pasada": "tema-integraciones-2026-12-23", "busquedas": searched})
+    assert d.radar.deliver(pass_of("2026-12-23", "a") | {"abierta": True})["fichas"] == 0 and d.radar.view()["pasadas"][0]["tipo"] == "tema integraciones" and d.told == [] and d.jobs == []
+    with pytest.raises(BadCard, match="nuevas"):  # Una repetida no cuenta.
+        d.radar.deliver({"pasada": "tema-integraciones-2026-12-24", "busquedas": [*searches(1, 0, "a"), *searches(0, 1, "b")]})
+    d.clock[0] += timedelta(days=100)
+    assert d.radar.deliver(pass_of("2027-04-02", "a"))["busquedas"] == 2  # Meses después es volver a mirar.
+
+
+def test_what_is_in_the_sdk_or_seen_or_discarded_does_not_come_back(tmp_path):
+    d = daily(tmp_path)
+    d.radar.have = lambda: ["Tarjeta en el iPhone", "Transferencias confirmadas solas (Talo)"]
+    d.radar.deliver(pass_of("2026-12-23", "a", good("Balanza con etiqueta"), good("Turnero de sala", veredicto="descartar")))
+    out = d.radar.deliver(pass_of("2026-12-24", "b", good("Tarjetas en el iPhone"), good("Balanza con etiquetas", proveedor="Otro"), good("Turnero para la sala", proveedor="Otro", veredicto="descartar")))
+    assert out["fichas"] == 0 and len(out["repetidas"]) == 3 and "«cambio»" in out["repetidas"][0]
+    assert d.radar.deliver(pass_of("2026-12-25", "c", good("Tarjetas en el iPhone", cambio="Ahora sin certificado propio")))["fichas"] == 1
+
+
+def test_only_what_is_ready_to_be_built_goes_to_be_built(tmp_path):
+    d = daily(tmp_path)
+    for wrong, why in [({"valor": 2}, "no se arma"), ({"valor": None}, "valor"), ({"valor": 9}, "valor"), ({"acceso": "gratis"}, "acceso"), ({"acceso": "pago"}, "falta"), ({"ya_tenemos": ""}, "ya_tenemos")]:
+        with pytest.raises(BadCard, match=why):
+            d.radar.deliver(pass_of("2026-12-23", "a", good("Cosa", **wrong)))
+    with pytest.raises(BadCard, match="Más de 2"):
+        d.radar.deliver(pass_of("2026-12-23", "a", *(good(f"Cosa {n}") for n in ("roja", "verde", "azul"))))
+
+
+def test_the_best_card_becomes_one_integration_at_a_time_and_bruno_hears_once_when_it_is_ready(tmp_path):
+    d = daily(tmp_path)
+    d.radar.deliver(pass_of("2026-12-23", "a", good("Impresora de tickets", valor=3), good("Firma a distancia", valor=5, acceso="pago", falta="Un plan: https://firma.dev/planes", esfuerzo="medio", urgente=True)))
+    d.web |= {"https://demo.dev": b"si", "https://demo.dev/i": b"si", "https://roto.dev": urllib.error.HTTPError("u", 404, "x", {}, None)}
+    job = d.jobs[0]
+    sign, printer = (next(c["id"] for c in d.radar.view()["probando"] if c["titulo"] == t) for t in ("Firma a distancia", "Impresora de tickets"))
+    assert len(d.jobs) == 1 and job["id"] == f"integra-integraciones-{sign}" and job["source"] == "radar" and job["size"] == "medio"
+    assert "packages/connectors" in job["done"] and "apagada" in job["done"] and "sin contratar" in job["done"] and len(job["done"]) <= 400 and d.told == []
+    d.states[job["id"]] = "corriendo"
+    assert len(next_day(d)) == 2 and "tema-" in d.jobs[1]["id"]  # Al otro día busca; no arma otra.
+    d.states[d.jobs[1]["id"]] = "hecha"
+    see = d.radar.view()["temas"][0]
+    assert see["integrando"] == {"id": sign, "titulo": "Firma a distancia", "estado": "corriendo"} and see["esperan_turno"] == ["Impresora de tickets"]
+    for kw, why in [({}, "enlace"), ({"link": "https://demo.dev"}, "falta"), ({"link": "https://demo.dev", "lack": "Contratar el plan chico"}, "enlace_falta"),
+                    ({"link": "https://roto.dev", "lack": "Contratar el plan chico", "lack_link": "https://firma.dev/planes"}, "no abre")]:
+        with pytest.raises(BadCard, match=why):
+            d.radar.settle(sign, "adoptada", "Firma con enlace, probada con ejemplos.", **kw)
+    for _ in range(2):
+        d.radar.settle(sign, "adoptada", "Firma con enlace, probada con ejemplos.", link="https://demo.dev", lack="Contratar el plan chico", lack_link="https://firma.dev/planes")
+    said = [i for t in d.told for i in t["items"]]
+    assert len(said) == 1 and said[0]["title"] == "Integración preparada, falta algo tuyo: Firma a distancia" and "https://firma.dev/planes" in said[0]["detail"] and "https://demo.dev" in said[0]["detail"]
+    assert len(d.jobs) == 2  # La ficha está cerrada, pero el trabajo sigue subiendo lo último.
+    d.states[job["id"]] = "hecha"
+    d.radar.tick()
+    assert d.jobs[-1]["id"] == f"integra-integraciones-{printer}" and len(d.jobs) == 3
+    d.radar.settle(printer, "adoptada", "Imprime y corta el papel.", link="https://demo.dev/i")
+    assert d.told[-1]["items"][0]["title"] == "Integración lista para ver: Impresora de tickets"
+    assert d.radar.view()["adoptado"][0]["enlace"] == "https://demo.dev/i"
+
+
+def test_what_was_already_being_tried_counts_and_a_stuck_one_does_not_block_forever(tmp_path):
+    d = daily(tmp_path, semanas=2)
+    d.radar.deliver({"pasada": "tema-integraciones-2026-52", "busquedas": searches(1, 3), "fichas": [card("Alertas de tormenta", costo="gratis", argentina="si")]})
+    old = d.jobs[0]["id"]
+    d.states[old] = "corriendo"
+    d.config["radar"]["temas"] = [{"id": "integraciones"}]
+    d.radar.deliver(pass_of("2026-12-23", "b", good("Impresora de tickets")))
+    assert old.startswith("prueba-") and len(d.jobs) == 1 and d.radar.view()["temas"][0]["integrando"]["titulo"] == "Alertas de tormenta"
+    d.states[old] = "frenada"
+    assert not any(i.startswith("integra-") for i in next_day(d))
+    assert sum(i.startswith("integra-") for i in next_day(d, 7)) == 1
+
+
+def test_an_integration_that_ends_without_closing_its_card_comes_back_once(tmp_path):
+    d = daily(tmp_path)
+    d.radar.deliver(pass_of("2026-12-23", "a", good("Impresora de tickets")))
+    first = d.jobs[0]["id"]
+    d.states[first] = "hecha"
+    d.states[d.jobs[0]["id"] + "-2"] = "hecha"
+    for _ in range(3):
+        next_day(d)
+    assert [i for i in (j["id"] for j in d.jobs) if i.startswith("integra-")] == [first, f"{first}-2"] and "sin cerrar" in next(j for j in d.jobs if j["id"].endswith("-2") and "integra" in j["id"])["evidence"]
+
+
+def test_turning_the_topic_off_stops_it_all_without_restarting(tmp_path):
+    d = daily(tmp_path)
+    next_day(d, 0)
+    d.radar.deliver(pass_of("2026-12-23", "a", good("Impresora de tickets"), good("Firma a distancia")))
+    search, build = ({"id": j["id"], "source": "radar"} for j in d.jobs)
+    assert d.radar.waits(search) == d.radar.waits(build) == d.radar.waits({"id": "prueba-x", "source": "radar"}) == ""
+    assert d.radar.quiet(search["id"]) and d.radar.quiet(build["id"]) and not d.radar.quiet("radar-2026-12-23")
+    d.states |= {search["id"]: "hecha", build["id"]: "hecha"}
+    d.config["radar"]["temas"] = []
+    assert len(next_day(d, 3)) == 2 and all("apagado" in d.radar.waits(i) for i in (search, build)) and d.radar.view()["temas"] == []
+    d.config["radar"]["temas"] = [{"id": "integraciones", "integra": False}]
+    assert d.radar.waits(search) == "" and d.radar.waits(build)
+
+
+def test_the_view_says_how_often_when_and_what_it_cost(tmp_path):
+    d = daily(tmp_path)
+    d.radar.used = {"tema-integraciones-2026-12-23": .04}.get
+    next_day(d, 0)
+    d.radar.deliver(pass_of("2026-12-23", "a"))
+    see = d.radar.view()["temas"][0]
+    assert (see["frecuencia"], see["cada_dias"], see["proxima"], see["frente"], see["proximo_frente"]) == ("todos los días", 1, "2026-12-24", *tech.FRONTS[:2])
+    assert see["gasto"] == [{"pasada": "tema-integraciones-2026-12-23", "puntos": .04}]
+
+
+def test_the_catalog_of_the_sdk_is_read_and_its_absence_does_not_stop_a_delivery(tmp_path, monkeypatch):
+    monkeypatch.setattr(tech.subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout="const c = (id, title) => 1;\n  c('talo', 'Transferencias (Talo)', ALL, 'Escribirles.'),\n  c('zapier', 'Zapier', ALL),\n"))
+    assert tech.catalog_titles(tmp_path) == ["Transferencias (Talo)", "Zapier"]
+    monkeypatch.undo()
+    assert tech.catalog_titles(tmp_path / "no-esta") == []
+    assert "integraciones-demo-dev" in tech.GUIDE.format(url="http://x") and "{" not in tech.RULES.format(url="u", role="r").split("{")[0]

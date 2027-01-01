@@ -4054,6 +4054,9 @@ class FaultAnswerRequest(BaseModel):
 class RadarOutcomeRequest(BaseModel):
     estado: Literal["probando", "adoptada", "descartada"]
     resultado: str = Field(default="", max_length=1000)
+    enlace: str = Field(default="", max_length=300)
+    falta: str = Field(default="", max_length=600)
+    enlace_falta: str = Field(default="", max_length=300)
 
 
 class RadarSourceRequest(BaseModel):

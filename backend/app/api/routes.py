@@ -377,7 +377,7 @@ from backend.app.novelties.inbox import BadNews
 from backend.app.novelties.model import clean
 from backend.app.testers.whatsapp import ReplyDesk
 from backend.app.novelties.reels import Reels
-from backend.app.novelties.radar import GUIDE as RADAR_GUIDE, BadCard, Radar
+from backend.app.novelties.radar import GUIDE as RADAR_GUIDE, BadCard, Radar, catalog_titles
 from backend.app.api import claude_usage_routes
 from backend.app.infrastructure.execution.cloud_sessions import CloudDown, CloudSessions
 from backend.app.novelties.cloud import CLOUD, JOIN, JOIN_GUIDE, Cloud, Mirror
@@ -8388,6 +8388,8 @@ def _start_news(container: AppContainer, service: VoiceModeService, delegation: 
     desk.hunt = _start_hunt(container, desk)
     desk.fixes = _start_fixes(container, desk, delegation)
     desk.cases = _start_cases(container, desk, delegation, service)
+    others = desk.budget.waits
+    desk.budget.waits = lambda item: desk.radar.waits(item) or others(item)
     held = desk.budget.holds
     try:
         desk.cloud = _start_cloud(container, desk, delegation)
@@ -8436,6 +8438,10 @@ def _start_radar(container: AppContainer, desk: NoveltyDesk) -> Radar:
     radar = Radar(path=Path(container.settings.voice_mode_state_path).parent / "radar.sqlite3", config=desk._config, now=desk._now, queue=desk.budget.add, state=desk.budget.state,
                   notify=desk.inbox.receive, url=url)
     desk.budget.guides["radar"] = RADAR_GUIDE.format(url=url)
+    desk.budget.quiet, radar.used = radar.quiet, desk.budget.used
+    platform = Path(container.settings.projects_root) / "nienfos-platform"
+    # Lo que arma el radar mismo ya está entre sus fichas.
+    radar.have = lambda: [*catalog_titles(platform), *(t for t in desk.budget.titles() if not t.startswith("Radar: "))]
 
     def loop() -> None:
         while True:
@@ -9560,7 +9566,7 @@ async def settle_radar_card(card_id: str, request: Request, payload: RadarOutcom
     await run_in_threadpool(_radar_worker, request, container)
     radar = _radar(container)
     try:
-        return await run_in_threadpool(radar.settle, card_id, payload.estado, payload.resultado)
+        return await run_in_threadpool(lambda: radar.settle(card_id, payload.estado, payload.resultado, link=payload.enlace.strip(), lack=payload.falta, lack_link=payload.enlace_falta.strip()))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Esa ficha no existe.") from exc
     except BadCard as exc:
