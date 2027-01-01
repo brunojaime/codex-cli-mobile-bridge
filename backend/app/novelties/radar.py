@@ -46,6 +46,9 @@ PRESSING = re.compile(r"\bCVE-\d{4}|\bGHSA-|vulnerabilit|security (?:release|upd
                       r"no longer (?:be )?(?:supported|available|maintained)|(?:price|pricing|rate) (?:increase|change)|(?:raising|increasing) the price|new pricing|must (?:migrate|upgrade|update)|"
                       r"vulnerabilidad|falla de seguridad|deja de (?:funcionar|tener soporte)|fin de soporte|(?:aumento|cambio) de precio", re.I)
 FAILS_TO_TELL = 3
+# Pasadas que vuelven sobre un tema, pedidas por Bruno. `dia`: 0 = lunes. `semanas`: cada cuántas. `pide`: lo que cada ficha tiene que decir aunque sea «no se sabe».
+TOPICS = ({"id": "integraciones", "titulo": "integraciones con otras marcas", "dia": 2, "semanas": 2, "pide": ("costo", "argentina"), "guia": "packages/connectors/docs/BUSQUEDA.md de la plataforma"},)
+LEAST_IN_TOPIC = 4
 READER = "2"                                                              # Sube cuando cambia cómo se arma el título de una página: ver Radar._known.
 ANCHOR = re.compile(r"\{#[\w:.-]{1,200}\}\s*$")                             # «## December 22, 2026 {#12-22-2026}»
 POINT, NOT_MORE = re.compile(r" *[-*] +(\S.*)"), re.compile(r"\s*(?:$|#|>|\||```|~~~|[-*+] |\d{1,3}[.)] |[-=*_]{3,}\s*$)")
@@ -72,6 +75,11 @@ GUIDE = (
     "semanas anteriores y sumá fuentes que valgan la pena, de cualquier tema: negocios y productos también, no sólo tecnología.\n"
     "- Entregá con POST {url}/voice/radar/fichas: {{\"pasada\", \"abierta\": true|false, \"busquedas\", \"fichas\", \"fuentes\", \"vistas\": [ids]}}. El Bridge rechaza lo "
     "que no cumple y dice por qué.\n"
+    "- Pasada de un tema (tema-…): leé la guía que nombra el trabajo. Lo nombrado por Bruno son ejemplos, no una lista: buscá por rubro y por marca, también lo que cambió de precio, abrió en "
+    "Argentina o se dio de baja. Cada ficha dice costo y si anda en Argentina, con la página oficial abierta; lo que no se pudo confirmar va como «no se sabe». Sin nada bueno, se entrega sin "
+    "fichas y no se avisa.\n"
+    "- Probar una integración: con las cuentas de Bruno ya conectadas y con sesión abierta, sólo lectura y datos ficticios. Crear una cuenta, aceptar términos en su nombre, dar teléfono, código o "
+    "tarjeta, escribirle a una marca o postularse a un programa de socios NO se hace: la ficha queda en observar, con «volver_a_mirar»: «cuando Bruno cree la cuenta», y el enlace y los pasos en el motivo.\n"
     "- Una prueba se construye en dev y se mide contra lo actual. Al terminar: POST {url}/voice/radar/fichas/<id> {{\"estado\": \"adoptada|descartada\", "
     "\"resultado\"}}."
 )
@@ -79,6 +87,11 @@ GUIDE = (
 
 def mark(*parts: str) -> str:
     return uid("radar", "\x00".join(str(p) for p in parts), "1")
+
+
+def _same(title: str, others: list[str]) -> str:
+    from backend.app.novelties.hunt import repeats  # Acá adentro: la búsqueda propia ya importa de este archivo.
+    return repeats(title, others)
 
 
 class BadCard(ValueError):
@@ -298,11 +311,27 @@ class Radar:
 
     def _rule(self) -> dict:
         section = self._config().get("radar")
-        return {"activo": False, "hora": 6, "dia_abierta": 0, **(section if isinstance(section, dict) else {})}
+        return {"activo": False, "hora": 6, "dia_abierta": 0, "temas": TOPICS, **(section if isinstance(section, dict) else {})}
 
     @property
     def active(self) -> bool:
         return bool(self._config().get("activo") and self._rule()["activo"])
+
+    def _topics(self) -> list[dict]:
+        rows = self._rule()["temas"]
+        return [{"titulo": t["id"], "dia": 0, "semanas": 1, "pide": (), "guia": "docs/radar.md", **t} for t in rows if isinstance(t, dict) and re.fullmatch(r"[a-z][a-z-]{2,30}", str(t.get("id") or ""))] if isinstance(rows, (list, tuple)) else []
+
+    def _due(self, now: datetime) -> list[dict]:
+        """Los temas que tocan: pasaron sus semanas, llegó su día y la pasada anterior ya no ocupa lugar en la cola."""
+        monday = now.date() - timedelta(days=now.weekday())
+        out = []
+        for topic in self._topics():
+            last = self._meta(f"tema:{topic['id']}")
+            weeks = (monday - datetime.fromisoformat(last).date()).days // 7 if last else None
+            job = self._meta(f"tema-trabajo:{topic['id']}")
+            if (weeks is None or weeks >= max(1, int(topic["semanas"]))) and now.weekday() >= int(topic["dia"]) and not (job and self._state(job) in IN_QUEUE):
+                out.append(topic)
+        return out
 
     def _meta(self, key: str, value: str | None = None) -> str | None:
         with self._lock:
@@ -444,7 +473,8 @@ class Radar:
         rule, now = self._rule(), self._now().astimezone(ART)
         today, week = now.date().isoformat(), "{}-{:02d}".format(*now.isocalendar()[:2])
         wide = self._meta("abierta") != week and not self.explored()
-        if now.hour < int(rule["hora"]) or self._meta("leido") == today and not wide:
+        due = self._due(now)
+        if now.hour < int(rule["hora"]) or self._meta("leido") == today and not wide and not due:
             return
         if self._meta("leido") != today:
             self.read()
@@ -463,6 +493,12 @@ class Radar:
             self._work(f"abierta-{week}", f"Radar: pasada abierta de la semana {week}", "Buscar lo que nadie nombró: necesidades de comercios y del estudio, no marcas.", "docs/radar.md, pasada abierta", "medio",
                        "La pasada quedó entregada al Bridge y aceptada, con sus búsquedas, el origen de cada ficha y un resumen corto.")
             self._meta("abierta", week)
+        for topic in due:
+            job = f"tema-{topic['id']}-{week}"
+            self._work(job, f"Radar: {topic['titulo']}, semana {week}", "Bruno pidió que se busque cada tanto, sin repetir lo ya visto o descartado.", f"Guía: {topic['guia']}. Lo ya mirado: /voice/radar?todo=1", "chico",
+                       f"La pasada «{job}» quedó entregada al Bridge y aceptada, con sus búsquedas y cada ficha con {' y '.join(topic['pide']) or 'su fuente'}; o entregada sin fichas, si no apareció nada que valga la pena.")
+            self._meta(f"tema-trabajo:{topic['id']}", job)
+            self._meta(f"tema:{topic['id']}", (now.date() - timedelta(days=now.weekday())).isoformat())
 
     def _newest(self) -> str:
         with self._lock:
@@ -528,10 +564,22 @@ class Radar:
         wide = bool(body.get("abierta")) or plain(run).startswith("abierta")
         if not run:
             raise BadCard("Falta el nombre de la pasada.")
+        topic = next((t for t in self._topics() if run.startswith(f"tema-{t['id']}-")), None)
+        if run.startswith("tema-") and topic is None:
+            raise BadCard("Ese tema no está en el radar.")
+        if topic:
+            if len(searches) < LEAST_IN_TOPIC:
+                raise BadCard(f"Son {len(searches)} búsquedas distintas; un tema pide {LEAST_IN_TOPIC} o más, también las que no dieron nada.")
+            for c in cards:
+                lacking = [k for k in topic["pide"] if not c.get(k)]
+                if lacking or not str(c.get("fuente_oficial") or "").startswith("https://"):
+                    raise BadCard(f"«{c['titulo']}»: falta {', '.join([*lacking, *([] if c.get('fuente_oficial') else ['fuente_oficial'])]) or 'una fuente https'}. Lo que no se sabe se escribe «no se sabe».")
         free, own = sum(s["tipo"] == FREE for s in searches), sum(c["origen"] == "radar" for c in cards)
         with self._whole():
             known = {plain(r["query"]) for r in self._db.execute("SELECT query FROM searches WHERE run<>?", (run,))}
             repeated = [s["busqueda"] for s in searches if plain(s["busqueda"]) in known]
+            if topic and len(repeated) * 2 > len(searches):
+                raise BadCard("Más de la mitad de las búsquedas ya se hicieron en otra pasada: cambialas.")
             if wide:
                 if not searches or free * 3 < len(searches):
                     raise BadCard(f"Exploración libre: {free} de {len(searches)} búsquedas; tiene que ser al menos un tercio.")
@@ -548,9 +596,13 @@ class Radar:
             if crowded:
                 raise BadCard(f"Más de {PER_VENDOR} propuestas de un mismo proveedor: {', '.join(crowded)}.")
             now, new, skipped, urgent = iso(self._now()), [], [], []
+            titles = [r["title"] for r in self._db.execute("SELECT title FROM cards")] if topic else []
             for c in cards:
                 key = self._key(c)
                 old = self._db.execute("SELECT * FROM cards WHERE id=?", (key,)).fetchone()
+                if topic and not old and not c.get("cambio") and (same := _same(c["titulo"], titles)):
+                    skipped.append(f"{c['titulo']} (ya está como «{same}»)")  # Lo mismo dicho con otras palabras.
+                    continue
                 if old and not (c.get("cambio") or old["verdict"] == WATCH and c["veredicto"] != WATCH):
                     skipped.append(c["titulo"])  # Ya evaluado: vuelve sólo si cambió algo.
                     continue
@@ -572,13 +624,15 @@ class Radar:
                 except BadCard as exc:
                     skipped.append(f"fuente {clean(str(f.get('nombre')), 40)}: {exc}")
             out = {"fichas": len(new), "repetidas": skipped, "busquedas": len(searches), "exploracion_libre": free, "encontradas_por_el_radar": own, "fuentes_nuevas": added}
-            self._db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?)", (run, "abierta" if wide else "novedades", now, json.dumps(out, ensure_ascii=False)))
+            self._db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?)", (run, "abierta" if wide else f"tema {topic['id']}" if topic else "novedades", now, json.dumps(out, ensure_ascii=False)))
         self._enqueue()
         for c in urgent:
             self._send("urgente", f"Tecnología, urgente: {c['titulo']}", f"{c['que_es']} {c['motivo']}", c["titulo"], URGENT)
         if wide and new:
             tries = [c["titulo"] for c in cards if c["veredicto"] == TRY]
             self._send("semana", f"Radar de la semana: {len(new)} cosas miradas, {len(tries)} para probar", "; ".join(tries[:3]), run)
+        if topic and (worth := [c for c in cards if c["veredicto"] == TRY and self._key(c) in new]):  # Sin nada para probar no se molesta a nadie.
+            self._send("tema", f"{topic['titulo'][:1].upper()}{topic['titulo'][1:]}: {len(worth)} para probar", "; ".join(f"{c['titulo']} ({c['costo'] if c.get('costo') else 'sin costo informado'})" for c in worth[:3]), run)
         return out
 
     def _mark(self, seen: list[str], useful: set) -> None:

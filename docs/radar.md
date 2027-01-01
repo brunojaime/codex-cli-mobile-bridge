@@ -18,6 +18,9 @@ fichas para probar ─ de a tres ───────────────�
   ítems también es «no leída».
 - **Semanal abierta:** sólo si la [búsqueda propia](busqueda.md) está apagada: encendida, explora ella y le suma fuentes al radar. Parte de necesidades. El Bridge rechaza la entrega si menos de un tercio de las búsquedas es exploración libre, si
   menos de la mitad de lo evaluado lo encontró el radar, o si más de la mitad de las búsquedas ya se habían hecho.
+- **Por tema, cada tanto:** `temas` en la configuración. Hoy uno, pedido por Bruno el 01/01/2027: **integraciones con otras marcas**, cada dos semanas desde el miércoles. Es un
+  trabajo «chico» más de la cola, con el mismo presupuesto, y no se amontona si el anterior sigue esperando. Cada ficha dice costo, si anda en Argentina y su página oficial; lo ya
+  mirado no entra de nuevo ni con otras palabras, salvo que diga qué cambió. Avisa sólo si hay algo para probar. No crea cuentas, no acepta términos ni le escribe a nadie.
 - **Fichas:** probar (con fuente oficial), observar (con fecha o condición: con fecha, vuelve sola) o descartar con motivo. Como mucho dos
   propuestas por proveedor y pasada. Lo ya evaluado no entra de nuevo sin decir qué cambió.
 - **Frente:** una etiqueta libre para agrupar. No limita qué se lee.
@@ -50,4 +53,5 @@ Entregar una pasada:
   "vistas": ["ids de novedades que no merecían ficha"] }
 ```
 
-En `novedades.json`: `"radar": { "activo": true, "hora": 6, "dia_abierta": 0 }` (0 = lunes). Datos en `.data/radar.sqlite3`.
+En `novedades.json`: `"radar": { "activo": true, "hora": 6, "dia_abierta": 0 }` (0 = lunes). Para cambiar o apagar los temas, sin reiniciar: `"temas": []`, o
+`"temas": [{ "id": "integraciones", "titulo": "integraciones con otras marcas", "dia": 2, "semanas": 2, "pide": ["costo", "argentina"], "guia": "…" }]`. Datos en `.data/radar.sqlite3`.

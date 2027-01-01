@@ -25,7 +25,7 @@ def feed(*items):
 
 
 def radar(tmp_path):
-    d = SimpleNamespace(clock=[NOW], web={}, jobs=[], told=[], config={"activo": True, "radar": {"activo": True}})
+    d = SimpleNamespace(clock=[NOW], web={}, jobs=[], told=[], config={"activo": True, "radar": {"activo": True, "temas": []}})
 
     def get(url):
         found = d.web.get(url)
@@ -420,3 +420,67 @@ def test_changing_the_reader_does_not_bring_back_what_was_already_published(tmp_
     d.web["https://f.dev/"] = ("<h3>Latest posts</h3>" + row("Sam", TRAILER) + row("Eve", DAMPERS)).encode()
     d.clock[0] += timedelta(days=1)
     assert d.radar.read()["ejemplos"] == [DAMPERS]
+
+
+TEMA = {"id": "integraciones", "titulo": "integraciones con otras marcas", "dia": 2, "semanas": 2, "pide": ["costo", "argentina"], "guia": "g.md"}
+
+
+def themed(tmp_path, **topic):
+    d = radar(tmp_path)
+    d.config["radar"]["temas"] = [TEMA | topic]
+    d.radar.explored = lambda: True  # Con la búsqueda propia encendida, como está hoy.
+    return d
+
+
+def test_a_topic_comes_back_every_so_many_weeks_through_the_same_queue(tmp_path):
+    d = themed(tmp_path)
+    states = {}
+    d.radar._state = lambda id: states.get(id)
+    d.clock[0] = NOW - timedelta(days=1)  # Martes: todavía no.
+    d.radar.tick()
+    assert d.jobs == []
+    d.clock[0] = NOW
+    d.radar.tick(), d.radar.tick()
+    assert [(j["id"], j["size"], j["source"]) for j in d.jobs] == [("tema-integraciones-2026-52", "chico", "radar")]
+    d.clock[0] = NOW + timedelta(days=7)
+    d.radar.tick()
+    assert len(d.jobs) == 1  # Es cada dos semanas.
+    d.clock[0], states["tema-integraciones-2026-52"] = NOW + timedelta(days=14), "lista"
+    d.radar.tick()
+    assert len(d.jobs) == 1  # La anterior sigue esperando lugar: no se amontonan.
+    states.clear()
+    d.radar.tick()
+    assert [j["id"] for j in d.jobs] == ["tema-integraciones-2026-52", "tema-integraciones-2027-01"]
+    d.config["radar"]["temas"] = []
+    d.clock[0] += timedelta(days=28)
+    d.radar.tick()
+    assert len(d.jobs) == 2
+
+
+def test_by_default_integrations_are_looked_for(tmp_path):
+    d = radar(tmp_path)
+    del d.config["radar"]["temas"]
+    d.radar.tick()
+    assert "tema-integraciones-2026-52" in [j["id"] for j in d.jobs]
+    d.config["radar"]["temas"] = "mal escrito"
+    d.radar.tick()  # Una configuración rota no frena el radar.
+
+
+def test_a_topic_says_what_it_costs_and_repeats_nothing_even_in_other_words(tmp_path):
+    d = themed(tmp_path)
+    run = {"pasada": "tema-integraciones-2026-52", "busquedas": searches(1, 3)}
+    full = {"costo": "gratis", "argentina": "no se sabe"}
+    for body, why in [({"busquedas": searches(1, 2)}, "búsquedas"), ({"fichas": [card(argentina="si")]}, "costo"), ({"fichas": [card(veredicto="descartar", fuente_oficial=None, **full)]}, "fuente"),
+                      ({"pasada": "tema-otro-2026-52"}, "no está en el radar")]:
+        with pytest.raises(BadCard, match=why):
+            d.radar.deliver(run | body)
+    out = d.radar.deliver(run | {"fichas": [card("Turnos en Apple Wallet", **full), card("Google Business Messages", veredicto="descartar", **full)]})
+    assert out["fichas"] == 2 and d.told[-1]["items"][0]["title"] == "Integraciones con otras marcas: 1 para probar" and "gratis" in d.told[-1]["items"][0]["detail"]
+    with pytest.raises(BadCard, match="cambialas"):
+        d.radar.deliver(run | {"pasada": "tema-integraciones-2027-01"})
+    told = len(d.told)
+    again = d.radar.deliver({"pasada": "tema-integraciones-2027-01", "busquedas": searches(2, 2, "b"), "fichas": [card("Turno en el Apple Wallet", proveedor="Apple", **full), card("Mensajes de Google Business", veredicto="descartar", cambio="Volvió", proveedor="Google", **full)]})
+    assert again["fichas"] == 1 and "ya está como «Turnos en Apple Wallet»" in again["repetidas"][0]
+    assert len(d.told) == told  # Sin nada para probar, no se avisa.
+    assert d.radar.deliver({"pasada": "tema-integraciones-2027-03", "busquedas": searches(2, 2, "c")})["fichas"] == 0
+    assert d.radar.view()["pasadas"][0]["tipo"] == "tema integraciones"
