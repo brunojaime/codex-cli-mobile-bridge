@@ -1,27 +1,41 @@
-# De quién es cada tema del Equipo (24/12/2026)
+# De quién es cada cosa del Equipo (31/12/2026)
 
-Lo decide **el proyecto**, no quién lanzó el trabajo ni de qué fuente vino.
+**Lo que Bruno pide queda con el rol a quien se lo pidió**, sea del proyecto que sea: el avance, las preguntas y el resultado los cuenta ese rol.
+Cambia sólo si él lo dice («pasáselo al Tesorero»). Ni el tema, ni un reinicio, ni otra máquina lo mueven.
+
+**Lo que sale solo** (cola, correcciones, búsqueda, novedades, oportunidades) se reparte por tema:
 
 | Rol | Se ocupa de |
 |---|---|
-| Encargado | Todo lo de clientes y todo lo de los enlatados, aunque se trabaje desde `nienfos-platform` |
-| Ingeniera | Cómo trabajamos: tareas programadas, lo automático (cola, radar, búsqueda propia), uso y presupuesto de Claude, computadoras, SDK, fábrica de apps, Bridge y lo que toca a todas las apps |
-| Vendedora y Tesorero | Sin cambios: lo que piden sigue siendo suyo |
+| Encargado | Clientes y enlatados, aunque se trabaje desde `nienfos-platform` |
+| Ingeniera | Cómo trabajamos: tareas programadas, lo automático, uso de Claude, computadoras, SDK, fábrica, Bridge y lo que toca a todas las apps |
+| Vendedora y Tesorero | Ventas y plata: lo que traen no se reparte |
 
-## La regla
+Reemplaza la regla del 24/12, que repartía también lo pedido: Bruno le encargaba algo a un rol y se lo contaba otro.
 
-Una sola, en `backend/app/domain/topic_owner.py` (`Owners`). En orden:
+## Lo pedido
 
-1. **Carpeta propia** del cliente o enlatado → Encargado. Las internas (`nienfos-…`) no dicen nada por sí solas.
-2. **App nombrada aparte** (`app`: «Sureste», «peluquerias-dev», «plataforma»).
-3. **De qué trata el pedido**: su primera frase, sin «OBJETIVO (…)». Si nombra a un cliente y a la plataforma, gana el cliente sólo si encabeza («En Sureste, …»).
-4. Nada claro → **queda con quien lo pidió**. No se adivina.
+- `POST /voice/executions` `{role, project, app?, brief}`: queda a nombre de `role`, el que oyó la orden.
+- Una orden a un rol no aprueba la decisión que espera otro, y sin orden sigue el 409.
+- Si a una ejecución automática Bruno le contesta algo, se queda con el rol que la tiene.
 
-En las novedades, el texto sólo puede llevar un tema al Encargado. A la Ingeniera va por la app: lo que escribe un tercero no la elige.
+## Pasarlo
 
-## La lista
+`POST /voice/handoffs` `{role, to, execution?, project?, app?, text?}`. El Bridge comprueba que lo último que dijo Bruno en la charla de `role` sea
+pasárselo a alguien (`passes_to`), y que sea a `to`. Si no, 409.
 
-Va en `novedades.json` (`NEWS_CONFIG`), que se relee solo. No va en el repo: son nombres de clientes.
+- **Con `execution`:** cambia de rol ese trabajo, con su pregunta y su resultado sin ver. No toca su chat ni avisa de nuevo.
+- **Sin `execution`:** lo charlado queda en Pendientes del otro. No lanza nada ni vale como orden.
+
+«Pasáselo al Tesorero» lo recibe quien tiene el tema, no el Tesorero.
+
+## Lo automático
+
+Una sola regla, `backend/app/domain/topic_owner.py` (`Owners`), en orden: carpeta propia del cliente o enlatado; `app` nombrada aparte; de qué trata, en su
+primera frase. Sin nada claro queda con quien lo traía. En las novedades, el texto sólo puede llevar un tema al Encargado: lo que escribe un tercero no
+elige a la Ingeniera.
+
+La lista va en `novedades.json` (`NEWS_CONFIG`), que se relee solo. No va en el repo: son nombres de clientes.
 
 ```json
 "duenos": {
@@ -31,35 +45,23 @@ Va en `novedades.json` (`NEWS_CONFIG`), que se relee solo. No va en el repo: son
 }
 ```
 
-Los proyectos con carpeta propia se reconocen aunque no estén. Falta anotar los que se trabajan desde `nienfos-platform`.
+## El resumen general
 
-## Dónde se usa
+Lo puede contar cualquier rol, porque junta lo de todos. Por eso ([resumen.md](resumen.md)):
 
-- `POST /voice/executions` (`app` opcional): queda a nombre del dueño. `asked_by` guarda quién la pidió y la respuesta trae `role`.
-- Cola automática, correcciones, búsqueda propia, oportunidades y novedades de cualquier fuente.
-- Tablero: cada rol ve lo suyo y lo ajeno en una línea.
-- Pendientes que llegan de otra máquina: se reparten al entrar. La regla corre sólo donde vive el Equipo.
+- Dice de quién es cada cosa («Del Tesorero: …») siempre que haya de varios roles o lo cuente otro. Un tema nunca mezcla dos roles.
+- Si lo que Bruno pidió es todo de un rol, el resumen lo cuenta ése, aunque venga hablando con otro.
+- Si pregunta por algo de ahí («¿y lo de la caja?»), contesta su rol, hasta dos horas después y aunque hayan hablado de otra cosa.
 
-## Pasar un tema
+## Al arrancar
 
-- **Con orden de Bruno**: el rol que la recibió lanza con su propio rol. Vale ahí, no hay que repetirla, y el resultado va al dueño, que recibe una nota en su charla.
-- **Todavía charlando**: `POST /voice/handoffs` `{role, project?, app?, text}`. La charla textual queda como pendiente del dueño. **No lanza nada ni vale como orden**: para ejecutar, el dueño necesita la suya (409 si no). Un rol sin charla abierta tampoco puede lanzar.
-
-## Lo que ya estaba
-
-- Al arrancar, `reassign_open()` pasa a su dueño lo que corre, espera algo o tiene un resultado sin ver. No toca los chats, no crea avisos y no vuelve a anunciar. Lo ya visto queda igual.
-- La bandeja hace lo mismo con lo que no se contó.
-- `separate_carry()` reparte el resumen de la charla anterior. El modelo sólo dice de quién es cada frase; se mueven textuales. Lo que no está claro no se mueve; lo mezclado queda en la Ingeniera y también le llega al Encargado. Si falla, el resumen queda entero y se reintenta a los 30 minutos.
+- `settle_owners()`: lo pedido que se había movido vuelve a quien se lo pidió, y lo automático abierto queda con el dueño de su tema. Lo que Bruno pasó
+  (`passed`) no se toca. No escribe en los chats ni crea o repite avisos.
+- `settle_talks()`: saca la nota «el resultado te llega a vos» de lo que volvió. Una sola vez, devuelve al rol con el que se habló las frases que la versión
+  anterior repartía por tema entre los resúmenes de las charlas (`separate_carry`, que ya no existe).
 
 ## Volver atrás
 
-Volver al commit anterior y reiniciar: la versión anterior lee los mismos archivos. Para devolver también los dueños, con el Bridge apagado:
+Volver al commit anterior y reiniciar: lee los mismos archivos. Esa versión vuelve a repartir por tema lo que esté abierto.
 
-```
-python3 scripts/devolver_duenos.py ~/BridgeProd/.data            # muestra
-python3 scripts/devolver_duenos.py ~/BridgeProd/.data --aplicar  # guarda copia y devuelve
-```
-
-Pruebas: `tests/test_topic_owner.py`.
-
-El [resumen único](resumen.md) junta lo de todos, pero no cambia el dueño: al profundizar o decidir, contesta el rol de ese tema.
+Pruebas: `tests/test_topic_owner.py` y el final de `tests/test_voice_briefing.py`.

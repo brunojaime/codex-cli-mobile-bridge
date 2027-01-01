@@ -170,8 +170,8 @@ def test_pending_from_the_other_machine_shows_once_with_its_origin(h: Home) -> N
     results = h.delegation.results()
     assert {(r["id"], r["origin_label"]) for r in results} == {("n-fin", "Lenovo"), ("n-dec", "Lenovo")}
     assert {i["id"] for i in h.delegation.board()} == {"run", "fin", "dec"}
-    # Sureste es un cliente: allá los tenía la Ingeniera y acá llegan al Encargado.
-    assert h.delegation.pending_by_role() == {"encargado": 2, "vendedora": 0, "tesorero": 0, "ingeniera": 0}
+    # Lo que Bruno pidió allá sigue siendo de quien se lo pidió, aunque sea de un cliente.
+    assert h.delegation.pending_by_role() == {"encargado": 1, "vendedora": 0, "tesorero": 0, "ingeniera": 1}
     assert "corre en la Lenovo" in h.delegation.board_context("encargado")
     # Un solo aviso para todo, venga de donde venga.
     notice = h.delegation.next_notice()

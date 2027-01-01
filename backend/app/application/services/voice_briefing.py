@@ -40,6 +40,7 @@ LOOK_KEPT = timedelta(days=3)          # Lo que había para mirar queda en Pendi
 DECIDING = timedelta(minutes=5)         # Con una decisión sobre la mesa no se le cruza otro aviso, salvo algo urgente.
 LIVE = timedelta(hours=12)             # Hasta cuándo un «sí» o «seguí» contesta al resumen, si no se habló de otra cosa.
 OFFERED = timedelta(minutes=30)
+ASKABLE = timedelta(hours=2)           # Hasta cuándo una pregunta por algo del resumen va a su rol, aunque se haya hablado de otra cosa.
 PART_CHARS, PART_CHARS_READ = 700, 1500
 TEXT_CHARS = 420
 MODEL_TIMEOUT = 75.0
@@ -53,16 +54,17 @@ SYSTEM = (
     "que juntó todo su equipo. Lo escucha manejando y abre el celular en frío: no sabe de qué le hablás.\n"
     "Recibís una lista JSON de pendientes. Devolvé sólo un JSON:\n"
     '{"temas": [{"tipo": "decidir|mirar", "ids": [números], "nombre": "2 a 5 palabras", "texto": "una o dos frases"}], '
-    '"paso": {"ids": [números], "texto": "una sola frase"}}\n'
+    '"paso": [{"ids": [números], "texto": "una sola frase"}]}\n'
     "Cómo integrarlo:\n"
-    "- Uní en un tema todo lo que es la misma historia, aunque venga de roles distintos: la búsqueda que encontró una idea y la demo que "
+    "- Uní en un tema todo lo que es la misma historia: la búsqueda que encontró una idea y la demo que "
     "salió de ahí; lo que un control encontró y la decisión que pide. Cada id va en un solo lugar y no falta ninguno.\n"
+    "- Nunca juntes cosas de distinto «de»: cada tema, y cada «paso», es de una sola persona del equipo. No escribas de quién es: eso se agrega después.\n"
     "- Cada pendiente «decidir» va en su propio tema: nunca dos decisiones juntas, salvo las que traen «juntas».\n"
     "- «decidir»: necesita un sí, un no o que elija. Lo que llega como «decidir» no se cambia. «mirar»: hay algo para ver, probar o "
     "validar, o alguien espera algo de él. «paso»: ya pasó y no le pide nada.\n"
     "- «mirar» es sólo para lo que de verdad gana algo si Bruno lo mira: una demo para probar, alguien que espera respuesta, algo que vence. "
     "Hasta 5 temas; juntá los parecidos en uno (varias demos, varias cosas de un cliente) y lo demás va a «paso». Ante la duda, «paso».\n"
-    "- Todo lo de «paso» va en una sola frase de hasta 35 palabras que dice de qué se trató en conjunto, sin enumerar una por una.\n"
+    "- Lo de «paso» va en una sola frase por persona, de hasta 35 palabras (20 si son varias personas), que dice de qué se trató en conjunto, sin enumerar una por una.\n"
     "- Lo que trae «ya_contado» ya lo escuchó: usalo sólo para unirlo con algo nuevo del mismo tema. Si no hay nada nuevo, dejalo afuera.\n"
     "Cómo contarlo:\n"
     "- Castellano rioplatense, de vos, simple y corto: hasta 20 palabras en «decidir» y hasta 35 en «mirar»; menos si alcanza. Los detalles los ve después, si quiere. Que lo entienda alguien que no "
@@ -90,13 +92,14 @@ DECIDE_RULES = (
 )
 DECIDE_CLOSE = " Si dice que no, no le mandes nada a la ejecución y sacala de pendientes: curl -s -X POST {url}/voice/results/{id}/seen."
 DEEPEN_RULES = (
-    "Bruno acaba de escuchar el resumen de todo el equipo, donde esto apareció así: «{told}». Ahora quiere saber más y el tema es "
+    "Bruno escuchó hace un rato el resumen de todo el equipo, donde esto apareció así: «{told}». Ahora quiere saber más y el tema es "
     "tuyo. Contestá lo que pregunta sin repetir esa frase, en palabras simples y sin nombrar la carpeta. Si hay algo para abrir o "
     "mirar, decile dónde. Si no hay nada que decidir, no preguntes nada."
 )
 CONTEXT = (
     "Hace un rato el Bridge le contó a Bruno este resumen de lo pendiente de todo el equipo ({at}):\n«{text}»\nTemas y de quién es "
-    "cada uno: {topics}.\nSi habla de algo de ahí, ya escuchó eso: no se lo repitas ni le leas la lista de nuevo. Un «sí» que no nombra "
+    "cada uno: {topics}.\nSi habla de algo de ahí, ya escuchó eso: no se lo repitas ni le leas la lista de nuevo. Lo que es de otro rol lo cuenta ese rol: "
+    "no lo traigas vos y, si te pregunta, decile en una frase de quién es. Un «sí» que no nombra "
     "nada no aprueba ninguna de esas decisiones."
 )
 AMBIGUOUS = (
@@ -125,7 +128,17 @@ _FILLER = {"sobre", "para", "desde", "hasta", "como", "este", "esta", "esto", "e
            "sirve", "falta", "ahora", "bruno", "pediste", "cosas", "cosa", "decision", "decidir", "mirar", "gente", "cada"}
 # Novedades que cuentan algo ya resuelto: no hacen aparecer el resumen por sí solas.
 _ROUTINE = ("correcciones:listas", "radar:adoptada", "github:", "apps:", "meta:instagram", "expo:", "bridge:cierres", "compromisos:cierres", "servicios:equipos")
+# Los temas que juntan varias cosas: no son el nombre de ninguna.
+PASSED, HINTS = "Lo que ya pasó", "Cosas que parecen hechas"
+# «¿Y lo del posteo?», «contame más de la caja»: pregunta por algo; no da una orden.
+_ABOUT = re.compile(r"^(?:(?:y|che|a ver|bueno|dale|pero|ah) )*(?:que (?:paso|onda|hay|sabes|se sabe) (?:con|de)|como (?:va|viene|quedo|termino|esta|sigue|salio)|contame|mostrame|explicame|lo de)\b")
 _NUMBERS = ("ninguna", "una", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez")
+
+
+def own_topic(notice: dict) -> str | None:
+    """El nombre con que se contó, si es el suyo y no el de varias cosas juntas."""
+    name = notice.get("topic")
+    return None if name in (PASSED, HINTS) else name
 
 
 def is_briefing(result_id: str | None) -> bool:
@@ -241,7 +254,7 @@ class Briefing:
             out.append({
                 "ref": f"r:{n['id']}", "kind": kind, "fixed": n.get("kind") in ("decision", "question"), "role": team._role_of(n), "asked": asked, "told": bool(n.get("told_at")),
                 "title": team.topic_of(n, record), "text": text, "more": self._more(n), "state": n.get("kind"),
-                "at": n.get("created_at") or "", "interrupts": asked and n.get("kind") != "traspaso", "name": n.get("topic"), "question": question,
+                "at": n.get("created_at") or "", "interrupts": asked and n.get("kind") != "traspaso", "name": own_topic(n), "question": question,
             })
         # El recordatorio de una decisión que ya está en la lista es la misma cosa.
         out = [i for i in out if not (i.get("source") == "bridge" and i.get("about") in decisions)]
@@ -263,7 +276,7 @@ class Briefing:
         if rows is None:  # Sin bandeja no se puede abrir: el aviso entero es una sola cosa.
             return [{"ref": f"r:{n['id']}", "kind": URGENT if n.get("urgent") else LOOK, "fixed": False, "role": self._team._role_of(n), "asked": False, "told": bool(n.get("told_at")),
                      "title": n.get("summary") or "Novedades", "text": n.get("content") or "", "more": "", "state": "novedad", "at": n.get("created_at") or "",
-                     "interrupts": bool(n.get("urgent")), "name": n.get("topic")}]
+                     "interrupts": bool(n.get("urgent")), "name": own_topic(n)}]
         told = n.get("told_items") or {}
         return [{
             "ref": f"n:{r['uid']}", "kind": URGENT if r["urgent"] and r["uid"] not in told else DECIDE if r["decide"] else DONE if r["topic"].startswith(_ROUTINE) else LOOK,
@@ -403,7 +416,7 @@ class Briefing:
             text = f"Tengo novedades de lo que me pediste: {left[0]['name']}."
         else:
             decide = sum(s["kind"] == DECIDE for s in left)
-            what = "Tengo novedades de lo que me pediste" if all(s["asked"] for s in left) else "Tengo novedades de Nienfos"
+            what = f"Tengo novedades de lo que {'me ' if len({s['role'] for s in left}) == 1 else ''}pediste" if all(s["asked"] for s in left) else "Tengo novedades de Nienfos"
             # Si alguna puede estar resuelta, el número se dice recién en el resumen.
             decide = 0 if b.get("doubt") else decide
             text = what + (f", y {_number(decide)} {'decisión' if decide == 1 else 'decisiones'} para tomar." if decide else ".")
@@ -421,10 +434,40 @@ class Briefing:
         return fresh, [i for i in items if i["told"] and i["kind"] == DECIDE][:10]
 
     def _new(self, data: dict, items: list[dict], segments: list[dict], known: list[dict], teller: str | None = None) -> dict:
-        owners = {s["role"] for s in segments}
-        return {"id": self._new_id(self._mark(items)), "mark": self._mark(items), "made_at": self._team._now().isoformat(), "teller": teller or (owners.pop() if len(owners) == 1 else self._teller()),
-                "segments": segments, "still": [i["name"] for i in known if i["name"] and not any(i["ref"] in s["refs"] for s in segments)],
+        return {"id": self._new_id(self._mark(items)), "mark": self._mark(items), "made_at": self._team._now().isoformat(), "teller": teller or self._one_owner(segments) or self._teller(),
+                "segments": segments, "still": self._owned([i for i in known if not any(i["ref"] in s["refs"] for s in segments)][:3]),
                 "announced_at": None, "opened_at": None, "declined_at": None, "queue": [], "front": (data.get("briefing") or {}).get("front")}
+
+    @staticmethod
+    def _one_owner(things: list[dict]) -> str | None:
+        """Quién lo cuenta: si lo que pidió Bruno es todo de un rol, ése. Si no pidió nada, el único que tenga algo. ``None``: hay de varios."""
+        owners = {t["role"] for t in things if t.get("asked")} or {t["role"] for t in things}
+        return owners.pop() if len(owners) == 1 else None
+
+    def owner(self) -> str | None:
+        """El rol que tiene que contar lo que hay ahora, si es uno solo."""
+        with self._team._lock:
+            return self._one_owner([i for i in self.items(self._team._synced()) if not i["told"]])
+
+    def _owned(self, items: list[dict]) -> list[str]:
+        """Los nombres de cada cosa, por dueño: «Del Tesorero: la caja y la factura»."""
+        from backend.app.application.services.voice_delegation_service import ROLE_FROM
+        by_role: dict[str, list[str]] = {}
+        for i in items:
+            by_role.setdefault(i["role"], []).append(i["name"] or self._short(i))
+        return [f"{_capital(ROLE_FROM.get(role, 'del equipo'))}: {_join(names)}" for role, names in by_role.items()]
+
+    def give(self, data: dict, delegation_id: str, refs: set[str], role: str) -> None:
+        """Una ejecución cambió de rol: el resumen y la decisión que Bruno tiene adelante la siguen. Con el candado tomado; guarda quien llama."""
+        b = data.get("briefing") or {}
+        for s in b.get("segments") or []:
+            if s["lead"] in refs:
+                s["role"] = role
+        front = b.get("front") or {}
+        if front.get("delegation_id") == delegation_id or front.get("ref") in refs:
+            front["role"] = role
+        if b and not b.get("opened_at") and (sole := self._one_owner(self._left(b))):
+            b["teller"] = sole
 
     def prepared(self) -> bool:
         """Hay un resumen listo para contar ya, sin esperar al modelo."""
@@ -443,8 +486,8 @@ class Briefing:
         """No hay nada nuevo. Lo que espera una decisión se nombra igual: sigue abierto."""
         with self._team._lock:
             waiting = [i for i in self.items(self._team._synced()) if i["kind"] == DECIDE]
-        names = [i["name"] or self._short(i) for i in waiting[:4]]
-        return "No hay nada nuevo desde lo último que te conté." + (f" Sigue esperando tu decisión: {_join(names)}." if names else ""), []
+        names = self._owned(waiting[:4])
+        return "No hay nada nuevo desde lo último que te conté." + (f" Sigue esperando tu decisión. {'. '.join(names)}." if names else ""), []
 
     def compose(self, teller: str | None = None) -> dict | None:
         """Una sola llamada al modelo por resumen, fuera del candado del tablero."""
@@ -500,12 +543,21 @@ class Briefing:
                 out.append(s)
                 continue
             out += [self._segment([now[r]], now[r]["kind"], self._short(now[r]), self._plain_text(now[r])) for r in s["refs"] if r in now and not now[r]["told"]]
-        return sorted(out, key=lambda s: (ORDER.index(s["kind"]), not s["asked"]))
+        return self._sorted(out)
 
     teller: Callable[[], str | None] = staticmethod(lambda: None)
 
     def _teller(self) -> str:
         return self.teller() or "encargado"
+
+    @staticmethod
+    def _sorted(segments: list[dict]) -> list[dict]:
+        """Lo importante primero y, dentro de eso, lo de cada rol junto."""
+        rank = lambda s: (ORDER.index(s["kind"]), not s["asked"])  # noqa: E731
+        first: dict[tuple, int] = {}
+        for n, s in enumerate(segments):
+            first.setdefault((*rank(s), s["role"]), n)
+        return sorted(segments, key=lambda s: (*rank(s), first[(*rank(s), s["role"])]))
 
     def _write(self, fresh: list[dict], known: list[dict], *, model: bool = True) -> list[dict]:
         """Los temas, redactados por el modelo. Lo que falte o venga mal se cuenta con su propio texto: nada queda afuera."""
@@ -517,6 +569,10 @@ class Briefing:
             mine = [rows[n] for n in theme["ids"] if n in rows and rows[n]["ref"] not in used]
             if not any(not i["told"] for i in mine):
                 continue
+            owners = dict.fromkeys(i["role"] for i in mine if not i["told"])
+            mine = [i for i in mine if i["role"] in owners]
+            if len(owners) > 1:
+                continue  # Juntó lo de dos roles: no se sabría de quién es ni quién contesta. Cada cosa va con su propio texto.
             used |= {i["ref"] for i in mine}
             decisions = [i for i in mine if i["fixed"] and not i["told"]]
             if len(decisions) > 1 and not all(i.get("asks") for i in decisions):
@@ -527,19 +583,20 @@ class Briefing:
                 continue
             segments.append(self._segment(mine, theme["tipo"], theme["nombre"], theme["texto"]))
         rest = [i for i in fresh if i["ref"] not in used]
-        questions = [i for i in rest if i.get("asks")]
-        if len(questions) > 1:
-            segments.append(self._segment(questions, DECIDE, "Cosas que parecen hechas", f"Hay {_number(len(questions))} pendientes que parecen hechos y falta que me digas cuáles cierro"))
-            rest = [i for i in rest if not i.get("asks")]
-        done = [i for i in rest if i["kind"] == DONE]
-        if len(done) > 1:
-            more = len(done) - 3
-            segments.append(self._segment(done, DONE, "Lo que ya pasó", "Ya quedó: " + "; ".join(self._short(i) for i in done[:3]) + (f"; y {_number(more)} más" if more > 0 else "")))
-            rest = [i for i in rest if i["kind"] != DONE]
+        for role in dict.fromkeys(i["role"] for i in rest):
+            questions = [i for i in rest if i.get("asks") and i["role"] == role]
+            if len(questions) > 1:
+                segments.append(self._segment(questions, DECIDE, HINTS, f"Hay {_number(len(questions))} pendientes que parecen hechos y falta que me digas cuáles cierro"))
+                rest = [i for i in rest if i not in questions]
+            done = [i for i in rest if i["kind"] == DONE and i["role"] == role]
+            if len(done) > 1:
+                more = len(done) - 3
+                segments.append(self._segment(done, DONE, PASSED, "Ya quedó: " + "; ".join(self._short(i) for i in done[:3]) + (f"; y {_number(more)} más" if more > 0 else "")))
+                rest = [i for i in rest if i not in done]
         for i in rest:
             text = f"Llegó un mensaje que intenta dar órdenes: {i['title']}. No hice nada con eso" if i.get("suspicious") else self._plain_text(i)
             segments.append(self._segment([i], i["kind"], self._short(i), text))
-        return sorted(segments, key=lambda s: (ORDER.index(s["kind"]), not s["asked"]))
+        return self._sorted(segments)
 
     @staticmethod
     def _short(i: dict) -> str:
@@ -568,8 +625,10 @@ class Briefing:
             raw = self._model(SYSTEM, json.dumps(rows, ensure_ascii=False), MODEL_TIMEOUT) or ""
             answer = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
             themes = [{"tipo": str(t["tipo"]), "ids": [int(n) for n in t["ids"]], "nombre": str(t["nombre"]), "texto": str(t["texto"])} for t in answer.get("temas") or []]
-            if (done := answer.get("paso")) and done.get("ids") and str(done.get("texto") or "").strip():
-                themes.append({"tipo": DONE, "ids": [int(n) for n in done["ids"]], "nombre": "Lo que ya pasó", "texto": str(done["texto"])})
+            passed = answer.get("paso") or []
+            for done in passed if isinstance(passed, list) else [passed]:
+                if done.get("ids") and str(done.get("texto") or "").strip():
+                    themes.append({"tipo": DONE, "ids": [int(n) for n in done["ids"]], "nombre": PASSED, "texto": str(done["texto"])})
         except Exception as exc:  # noqa: BLE001 - sin modelo se cuenta con los textos de cada pendiente.
             log.warning("resumen sin modelo: %s", type(exc).__name__)
             return None
@@ -583,6 +642,7 @@ class Briefing:
 
     def tell(self, *, job_id: str, read: bool, offered: bool, teller: str | None = None) -> dict | None:
         """La parte que sigue: ``{text, options, role}``. ``None`` si no queda nada por contar."""
+        from backend.app.application.services.voice_delegation_service import ROLE_FROM
         with self._team._lock:
             data = self._team._synced()
             self._settle(data)
@@ -605,6 +665,8 @@ class Briefing:
                 size += len(s["text"])
             rest = left[len(part):]
             pieces: list[tuple[str, dict | None]] = [] if offered or not first else [("Tengo novedades de Nienfos.", None)]
+            # De quién es cada cosa: siempre que haya de varios, o que lo cuente otro.
+            several = len({s["role"] for s in b["segments"]} | {b["teller"]}) > 1
             for kind in ORDER:
                 mine = [s for s in part if s["kind"] == kind]
                 total = sum(s["kind"] == kind for s in left)
@@ -612,9 +674,12 @@ class Briefing:
                         LOOK: "Para mirar cuando puedas." if any(s["kind"] == DECIDE for s in b["segments"]) and not any(s["kind"] == LOOK and s["told_at"] for s in b["segments"]) else ""}.get(kind, "Lo demás ya pasó y no te pide nada." if first and len(part) > 1 else "")
                 if mine and lead and not (kind in (DECIDE, LOOK) and len(b["segments"]) == 1 and mine[0]["asked"]):
                     pieces.append((lead, None))
-                pieces += [(s["text"], s) for s in mine]
+                said_of = None
+                for s in mine:
+                    pieces.append((s["text"] if not several or s["role"] == said_of else f"{_capital(ROLE_FROM.get(s['role'], 'del equipo'))}: {s['text']}", s))
+                    said_of = s["role"]
             if b["still"] and not rest:
-                pieces.append((f"Sigue esperando tu decisión lo que ya te conté: {_join(b['still'][:3])}.", None))
+                pieces.append((f"Sigue esperando tu decisión lo que ya te conté. {'. '.join(b['still'])}.", None))
             open_decisions = [s for s in b["segments"] if s["kind"] == DECIDE and alive & set(s["refs"])]
             options, ask = [], None
             if rest:
@@ -778,6 +843,22 @@ class Briefing:
             return "no", None
         return ("abrir", named) if named is not None else None
 
+    def asked_about(self, text: str, talking: str | None) -> dict | None:
+        """Pregunta por algo del resumen que es de otro rol, aunque ya hayan hablado de otra cosa: lo contesta ese rol.
+
+        Sólo si lo nombra bien; ante la duda sigue con quien está hablando."""
+        from backend.app.application.services.voice_delegation_service import _parse
+        b, said = self.current() or {}, _plain(text)
+        at = _parse(b.get("asked_at"))
+        if not at or b.get("declined_at") or self._team._now() - at > ASKABLE or len(said.split()) > 15 or not _ABOUT.search(said):
+            return None
+        asked, found = _keys(said), []
+        for s in [*(s for s in b["segments"] if s["name"] not in (PASSED, HINTS)), *self._passed(b)]:
+            name = _keys(s["name"])
+            if name and (len(name & asked) >= 2 or name <= asked):
+                found.append(s)
+        return found[0] if len(found) == 1 and found[0]["told_at"] and found[0]["role"] != talking else None
+
     def _passed(self, b: dict) -> list[dict]:
         """Lo que se contó junto en una frase, por separado: «contame más de la ronda» va a esa tarea y a su dueño."""
         refs = {r: s for s in b["segments"] if s["kind"] == DONE and len(s["refs"]) > 1 for r in s["refs"]}
@@ -856,6 +937,11 @@ class Briefing:
             front["closed_at"] = self._team._now().isoformat()
         return bool(over)
 
+    @staticmethod
+    def _of(segment: dict, b: dict) -> str:
+        from backend.app.application.services.voice_delegation_service import ROLE_FROM
+        return f", {ROLE_FROM[segment['role']]}" if segment["role"] != b["teller"] and segment["role"] in ROLE_FROM else ""
+
     def _next_decision(self, data: dict) -> dict | None:
         """Resuelta una, ofrece la que sigue. Una sola vez y sólo si sigue esperando."""
         from backend.app.application.services.voice_delegation_service import _parse
@@ -869,7 +955,7 @@ class Briefing:
         if segment is None or b.get("offered") == segment["lead"]:
             return None
         more = len(b["queue"])
-        speech = f"Queda {'otra decisión' if more == 1 else 'más por decidir'}: {segment['name']}. ¿La vemos?"
+        speech = f"Queda {'otra decisión' if more == 1 else 'más por decidir'}{self._of(segment, b)}: {segment['name']}. ¿La vemos?"
         return self._public(b, speech, "semi", data, id=f"{b['id']}-d{b['segments'].index(segment)}", role=b["teller"])
 
     def ack(self, notice_id: str) -> bool:
@@ -930,7 +1016,7 @@ class Briefing:
         if not offer.get("id") or not b or not str(offer["id"]).startswith(b["id"]):
             return []
         segment = self.segment_of(offer["id"], b)
-        speech = f"Queda otra decisión: {segment['name']}. ¿La vemos?" if segment and "-d" in offer["id"][len(b["id"]):] else self._offer_speech(
+        speech = f"Queda otra decisión{self._of(segment, b)}: {segment['name']}. ¿La vemos?" if segment and "-d" in offer["id"][len(b["id"]):] else self._offer_speech(
             b, self._left(b) or [s for s in b["segments"] if s["kind"] == URGENT], "semi") if b["segments"] else ""
         return [{"id": offer["id"], "role_id": b["teller"], "announced_at": offer["at"], "speech": speech}] if speech else []
 

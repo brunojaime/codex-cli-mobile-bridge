@@ -249,7 +249,7 @@ def test_model_title_replaces_the_clean_one_unless_renamed(tmp_path: Path) -> No
     delegation._refine_title_later = lambda *args: None  # sin hilos en la prueba
     out = delegation.launch("patsa", "Pedido de Bruno: cambiar el login a azul", role="ingeniera")
     session = bridge.sessions[out.session_id]
-    assert session.title == "Cambiar el login a azul" and session.origin_role == "encargado"  # PATSA es un cliente
+    assert session.title == "Cambiar el login a azul" and session.origin_role == "ingeniera"  # Se lo pidió a ella
     assert delegation._refine_title(session.id, session.title, "x") == "Login en azul de PATSA"
     assert session.title == "Login en azul de PATSA"
     # Si Bruno lo renombró, no se pisa.
@@ -721,10 +721,12 @@ def test_execution_api_against_the_app(tmp_path: Path) -> None:
         json={"role": "encargado", "project": "demo-encargo", "brief": "Agregar una línea al README"},
     )
     assert refused.status_code == 409
-    # Pasarle a otro rol lo que ya es suyo no tiene sentido, y nunca lanza nada.
-    handoff = {"role": "encargado", "project": "demo-encargo", "text": "Agregar una línea al README"}
-    assert client.post("/voice/handoffs", json=handoff).status_code == 422
-    passed = client.post("/voice/handoffs", json=handoff | {"project": None, "app": "Bridge"})
+    # Pasárselo a otro rol, sólo si Bruno lo dijo. Y nunca lanza nada.
+    handoff = {"role": "encargado", "to": "ingeniera", "project": "demo-encargo", "text": "Agregar una línea al README"}
+    assert client.post("/voice/handoffs", json=handoff).status_code == 409
+    wait_job(client.post("/voice/turn/text", json={"text": "pasáselo a la Ingeniera"}).json()["job_id"])
+    assert client.post("/voice/handoffs", json=handoff | {"to": "nadie"}).status_code == 422
+    passed = client.post("/voice/handoffs", json=handoff)
     assert passed.status_code == 201 and passed.json()["role"] == "ingeniera"
     assert client.get("/voice/board").json()["items"] == []
     assert client.post(f"/voice/results/{passed.json()['id']}/seen").status_code < 300

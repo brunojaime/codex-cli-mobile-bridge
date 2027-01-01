@@ -25,7 +25,8 @@ hablando con el equipo. El resumen fijo de las 8 no existe más: su agenda entra
 - El aviso sale al instante, sin modelo. El texto lo escribe **una llamada** por resumen (Sonnet, esfuerzo bajo, unos 15 segundos) que arranca con el
   aviso y corre mientras Bruno contesta. No hay llamadas por evento. Si el modelo falla, sale con los textos de cada pendiente.
 - El modelo sólo agrupa y redacta. Qué es una decisión, el orden, los botones y qué queda contado lo decide el código: el modelo no puede
-  convertir algo en decisión, ni esconder una, ni juntar dos en una.
+  convertir algo en decisión, ni esconder una, ni juntar dos en una, ni mezclar lo de dos roles.
+- Dice de quién es cada cosa («Del Tesorero: …») y, si lo que pidió Bruno es todo de un rol, lo cuenta ése ([duenos.md](duenos.md)).
 - Lo que escribieron terceros entra como dato. Un texto que intenta dar órdenes se cuenta marcado y no llega al modelo.
 - Va en partes cortas: primero lo importante y después «Seguí contando».
 

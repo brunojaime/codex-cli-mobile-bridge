@@ -4093,9 +4093,12 @@ class VoiceExecutionRequest(BaseModel):
 
 class VoiceHandoffRequest(BaseModel):
     role: str
+    # A quién se lo pasa y, si ya está lanzado, qué ejecución.
+    to: str | None = Field(default=None, max_length=20)
+    execution: str | None = Field(default=None, max_length=40)
     project: str | None = Field(default=None, max_length=120)
     app: str | None = Field(default=None, max_length=60)
-    text: str = Field(min_length=1, max_length=8000)
+    text: str = Field(default="", max_length=8000)
 
 
 class VoiceResultOpenRequest(BaseModel):

@@ -1,10 +1,9 @@
-"""De quién es cada tema del Equipo: lo decide el proyecto, no quién lo pidió ni de qué fuente vino.
+"""De quién es lo que sale solo en el Equipo: lo decide el tema. Lo que pide Bruno queda con quien se lo pidió y no pasa por acá (docs/duenos.md).
 
 Clientes y enlatados son del Encargado. Cómo trabajamos (SDK, fábrica, Bridge, lo automático, el uso de Claude, las computadoras y lo que toca a
-todas las apps) es de la Ingeniera. Ventas y plata no cambian: lo que pide la Vendedora o el Tesorero sigue siendo suyo. Si no está claro se queda
-con quien lo pidió: acá no se adivina.
+todas las apps) es de la Ingeniera. Lo de la Vendedora y el Tesorero no se reparte. Si no está claro se queda con quien lo traía: acá no se adivina.
 
-Es la única regla. La usan los lanzamientos, lo automático, las correcciones, la búsqueda, los avisos y los pendientes (docs/duenos.md).
+La usan lo automático, las correcciones, la búsqueda, las novedades y los pendientes.
 """
 from __future__ import annotations
 

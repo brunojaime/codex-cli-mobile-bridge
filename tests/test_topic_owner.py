@@ -1,12 +1,13 @@
-"""De quién es cada tema: lo decide el proyecto, no quién lo pidió. La regla y todo lo que la usa (docs/duenos.md)."""
+"""Lo que pide Bruno queda con quien se lo pidió; lo que sale solo se reparte por tema (docs/duenos.md)."""
 from __future__ import annotations
 
 import json
-import re
 from datetime import timedelta
 
 import pytest
 
+from backend.app.application.services.voice_delegation_service import passes_to
+from backend.app.application.services.voice_mode_service import detect_named_role
 from backend.app.domain.topic_owner import Owners
 from backend.app.novelties.desk import NoveltyDesk
 from backend.app.novelties.model import MISSING
@@ -81,39 +82,43 @@ def test_words_of_other_people_never_hand_news_to_the_engineer():
 
 # -- ejecuciones ----------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("project,brief,app", [
-    ("rd-gestion-hse", "Arreglar el audio del informe", None),
-    ("nienfos-platform", "OBJETIVO: conectar el calendario de Sureste Automotores", None),
-    ("nienfos-platform", "Sumar un botón para cancelar el turno", "Polo"),
+def _asks(voice, bridge, role, project, brief, app=None):
+    """Bruno charla con ``role``, le da la orden y ese rol lanza."""
+    for said in (f"{role}, eso lo quiero con letra grande", f"{role}, dale, mandalo a ejecutar"):
+        bridge.finish(voice.submit_text(said).session_id, "Perfecto.")
+    return voice.launch_execution(role_id=role.lower(), project=project, brief=brief, app=app)
+
+
+@pytest.mark.parametrize("role,project,brief,app", [
+    ("Encargado", "nienfos-platform", "Publicar el posteo de cierre de año", "plataforma"),
+    ("Encargado", "nienfos-platform", "Que el Bridge avise antes de reiniciar", None),
+    ("Ingeniera", "rd-gestion-hse", "Arreglar el audio del informe", None),
+    ("Ingeniera", "nienfos-platform", "OBJETIVO: conectar el calendario de Sureste Automotores", "Sureste"),
+    ("Tesorero", "nienfos-platform", "Sumar los retiros de los socios a la caja", "plataforma"),
+    ("Tesorero", "sureste", "Cargar la primera cuota", None),
+    ("Vendedora", "polo-barber", "Preparar la demo para mostrar", "Polo"),
 ])
-def test_a_client_order_given_to_the_engineer_is_the_managers(team, project, brief, app):
+def test_what_bruno_asks_stays_with_who_he_asked(tmp_path, team, role, project, brief, app):
     voice, delegation, bridge, clock = team
-    turn = voice.submit_text("Ingeniera, el cliente quiere eso con letra grande")
-    bridge.finish(turn.session_id, "Perfecto.")
-    turn = voice.submit_text("Ingeniera, dale, mandalo a ejecutar")
-    bridge.finish(turn.session_id, "Lo lanzo.")
-    out = voice.launch_execution(role_id="ingeniera", project=project, brief=brief, app=app)  # Sin repetir la orden ni 409.
-    assert out["role"] == "encargado" and "Encargado" in out["speech"]
+    out, mine = _asks(voice, bridge, role, project, brief, app), role.lower()
+    assert out["role"] == mine and "Te aviso" in out["speech"]
     item = delegation.get(out["execution_id"])
-    assert (item["role"], item["asked_by"]) == ("encargado", "ingeniera")
-    exec_text = next(s["exec"] for s in bridge.submitted if s["session_id"] == out["session_id"])
-    assert "letra grande" in exec_text  # La charla textual va igual.
+    assert (item["role"], item["asked_by"]) == (mine, None) and bridge.sessions[out["session_id"]].origin_role == mine
+    assert not voice._load_state().get("handed")  # A nadie más le queda una nota de esto.
 
-    bridge.finish(out["session_id"], CLOSED)
-    delegation.refresh()
-    assert delegation.pending_by_role() == {"encargado": 1, "vendedora": 0, "tesorero": 0, "ingeniera": 0}
-    assert delegation.next_notice(role_id="ingeniera") is None
-    assert delegation.next_notice(role_id="encargado")["role_id"] == "encargado"
-    [result] = delegation.results(role_id="encargado")
-    opened = voice.open_result(result["id"])
-    assert opened.role.id == "encargado" and brief in bridge.submitted[-1]["exec"]
-
-
-def test_platform_work_stays_with_the_engineer_even_if_asked_to_the_manager(team):
-    voice, delegation, bridge, _ = team
-    child = _launch(voice, bridge, "nienfos-platform", "Sumar el medidor de mensajes al SDK", role="Ingeniera")
-    other = _launch(voice, bridge, "nienfos-platform", "Que el Bridge avise antes de reiniciar", role="Encargado")
-    assert {i["session_id"]: i["role"] for i in delegation.board()} == {child: "ingeniera", other: "ingeniera"}
+    # Avance, pregunta y resultado: siempre él. Un reinicio en el medio no lo mueve.
+    pending = lambda: {r: n for r, n in delegation.pending_by_role().items() if n}  # noqa: E731
+    assert brief in delegation.board_context(mine)
+    for end in ("DECISIÓN: ¿Lo dejo así?", CLOSED):
+        assert delegation.settle_owners() == []
+        bridge.finish(out["session_id"], end)
+        delegation.refresh()
+        assert pending() == {mine: 1}
+        [result] = delegation.results(role_id=mine)
+        assert voice.open_result(result["id"]).role.id == mine
+        bridge.finish(bridge.submitted[-1]["session_id"], "Eso.")
+        if end != CLOSED:
+            delegation.forward(out["execution_id"], "Sí, dejalo así", by_role=mine)
 
 
 def test_without_an_order_nothing_is_launched_whoever_owns_it(team):
@@ -128,21 +133,75 @@ def test_without_an_order_nothing_is_launched_whoever_owns_it(team):
 
 def test_the_board_of_each_role_has_only_its_own(team):
     voice, delegation, bridge, _ = team
-    _launch(voice, bridge, "sureste", "Subir la portada nueva", role="Ingeniera")
+    _launch(voice, bridge, "sureste", "Subir la portada nueva", role="Encargado")
     _launch(voice, bridge, "nienfos-platform", "Sumar el medidor al SDK", role="Ingeniera")
     mine, theirs = delegation.board_context("ingeniera"), delegation.board_context("encargado")
     assert "Sumar el medidor" in mine and "Subir la portada" not in mine and mine.count("\nDe otros roles") + mine.startswith("De otros") == 1
     assert "Subir la portada" in theirs and "Sumar el medidor" not in theirs
 
 
-# -- pasarle un tema al otro ----------------------------------------------------------------------
+# -- «pasáselo a…» ---------------------------------------------------------------------------------
 
-def test_a_handoff_takes_the_talk_and_is_not_an_order(team):
+@pytest.mark.parametrize("said,to", [
+    ("Pasáselo al Tesorero", "tesorero"), ("pasale lo del posteo al Encargado", "encargado"), ("Dale, pasáselo a la Ingeniera y que lo mande", "ingeniera"),
+    ("Que lo siga la Vendedora", "vendedora"), ("que la Ingeniera se ocupe", "ingeniera"), ("mandáselo a la ingeniera", "ingeniera"), ("Dáselo al tesorero", "tesorero"),
+    ("sí, pasáselo", ""), ("mandalo a ejecutar", None), ("¿Se lo pasás a la Ingeniera?", None), ("no se lo pases a la Ingeniera", None),
+    ("¿qué le pasa a la Ingeniera?", None), ("la Ingeniera me comentó de esto", None), ("pasalo a QA", None), ("", None),
+])
+def test_only_these_words_pass_something(said, to):
+    assert passes_to(said) == to
+
+
+def test_naming_who_gets_it_is_not_talking_to_them():
+    assert detect_named_role("Pasáselo al Tesorero")[0] is None and detect_named_role("Tesorero, pasáselo a la Ingeniera")[0].id == "tesorero"
+    assert detect_named_role("Che, Tesorero, ¿cuánto hay?")[0].id == "tesorero"
+
+
+@pytest.mark.parametrize("when", ["corre", "pregunta", "terminó"])
+def test_passing_an_execution_takes_its_question_and_result_and_lasts(team, when):
     voice, delegation, bridge, clock = team
-    turn = voice.submit_text("Ingeniera, en Leif quiero que el alumno vea su deuda")
-    bridge.finish(turn.session_id, "Se lo paso al Encargado.")
+    bridge.set_session_origin_role = lambda session_id, role: setattr(bridge.sessions[session_id], "origin_role", role)
+    out = _asks(voice, bridge, "Encargado", "nienfos-platform", "Publicar el posteo de cierre de año", "plataforma")
+    id = out["execution_id"]
+    if when != "corre":
+        bridge.finish(out["session_id"], "DECISIÓN: ¿Lo publico?" if when == "pregunta" else CLOSED)
+        delegation.refresh()
+    notices = delegation.results()
+    with pytest.raises(PermissionError):  # Bruno no lo dijo.
+        voice.hand_over(role_id="encargado", to="ingeniera", execution=id)
+    turn = voice.submit_text("Pasáselo a la Ingeniera", forced_role_id="encargado")
+    assert turn.role.id == "encargado"
+    bridge.finish(turn.session_id, "Se lo paso.")
+    with pytest.raises(PermissionError):  # Ni a otro que el que nombró.
+        voice.hand_over(role_id="encargado", to="tesorero", execution=id)
+    sent = len(bridge.submitted)
+    assert voice.hand_over(role_id="encargado", to="ingeniera", execution=id)["speech"] == "Listo, se lo pasé a la Ingeniera: lo sigue y te lo cuenta ella."
+    assert (delegation.get(id)["role"], delegation.get(id)["asked_by"]) == ("ingeniera", "encargado") and bridge.sessions[out["session_id"]].origin_role == "ingeniera"
+    assert delegation.settle_owners() == [] and delegation.get(id)["role"] == "ingeniera"  # Un reinicio no lo devuelve.
+    strip = lambda rows: [{k: v for k, v in n.items() if k != "role_id"} for n in rows]  # noqa: E731
+    assert strip(delegation.results()) == strip(notices) and len(bridge.submitted) == sent  # Lo mismo, a nombre de otra: ni avisos ni mensajes nuevos.
+    if when == "corre":
+        bridge.finish(out["session_id"], CLOSED)
+        delegation.refresh()
+    assert {r: n for r, n in delegation.pending_by_role().items() if n} == {"ingeniera": 1}
+    voice.submit_text("Ingeniera, ¿cómo viene?")
+    assert "Bruno dijo que esto lo sigas vos" in bridge.submitted[-1]["exec"]
+
+
+def test_automatic_work_he_passed_does_not_come_back_by_topic(team):
+    voice, delegation, bridge, _ = team
+    id = delegation.launch("sureste", "Revisar la portada del sitio", role="ingeniera", automatic="Portada de Sureste").delegation_id
+    assert delegation.get(id)["role"] == "encargado"
+    delegation.pass_to(id, "vendedora")
+    assert delegation.settle_owners() == [] and delegation.get(id)["role"] == "vendedora"
+
+
+def test_a_passed_talk_is_not_an_order(team):
+    voice, delegation, bridge, clock = team
+    for said in ("Ingeniera, en Leif quiero que el alumno vea su deuda", "Ingeniera, pasáselo al Encargado"):
+        bridge.finish(voice.submit_text(said).session_id, "Se lo paso al Encargado.")
     before = len(bridge.submitted)
-    out = voice.hand_over(role_id="ingeniera", project=None, app="Leif", text="Que el alumno vea su deuda en la pantalla de inicio")
+    out = voice.hand_over(role_id="ingeniera", app="Leif", text="Que el alumno vea su deuda en la pantalla de inicio")  # Sin «to»: lo dijo Bruno.
     assert out["role"] == "encargado" and len(bridge.submitted) == before and delegation.board() == []  # No lanzó nada.
     clock[0] += timedelta(minutes=11)
     assert delegation.next_notice(role_id="ingeniera") is None and delegation.next_notice(role_id="encargado")["role_id"] == "encargado"
@@ -150,130 +209,117 @@ def test_a_handoff_takes_the_talk_and_is_not_an_order(team):
     assert notice["kind"] == "novedad" and "Leif" in notice["speech"]
     opened = voice.open_result(notice["id"])
     told = bridge.submitted[-1]["exec"]
-    assert opened.role.id == "encargado" and "quiero que el alumno vea su deuda" in told and "no es una orden" in told
+    assert opened.role.id == "encargado" and "quiero que el alumno vea su deuda" in told and "no es una orden" in told and "le dijo a la Ingeniera" in told
     bridge.finish(opened.session_id, "Haría esto.")
     with pytest.raises(PermissionError):  # Abrir el tema tampoco autoriza a lanzarlo.
         voice.launch_execution(role_id="encargado", project="nienfos-platform", app="Leif", brief="Mostrar la deuda del alumno")
     assert delegation.pending_by_role()["encargado"] == 0
 
 
-def test_a_handoff_is_refused_when_it_is_not_of_another_role(team):
+def test_nothing_is_passed_because_of_its_topic(team):
     voice, delegation, bridge, _ = team
     with pytest.raises(ValueError):
-        voice.hand_over(role_id="ingeniera", project="sureste", app=None, text="Cambiar la portada del sitio")  # Sin charla.
-    turn = voice.submit_text("Ingeniera, sumá el medidor")
-    bridge.finish(turn.session_id, "Sí.")
-    for text in ("Sumar el medidor de mensajes al SDK", "Ordenar los turnos de la semana"):
-        with pytest.raises(ValueError):
-            voice.hand_over(role_id="ingeniera", project="nienfos-platform", app=None, text=text)
+        voice.hand_over(role_id="ingeniera", to="encargado", project="sureste", text="Cambiar la portada del sitio")  # Sin charla.
+    bridge.finish(voice.submit_text("Ingeniera, en Sureste cambiá la portada").session_id, "Sí.")
+    with pytest.raises(PermissionError):
+        voice.hand_over(role_id="ingeniera", to="encargado", project="sureste", text="Cambiar la portada del sitio")
     assert delegation.results() == []
 
 
-def test_the_same_topic_handed_twice_is_one_pending(team):
+def test_the_same_topic_passed_twice_is_one_pending(team):
     voice, delegation, bridge, _ = team
-    turn = voice.submit_text("Ingeniera, en Sureste falta el botón")
-    bridge.finish(turn.session_id, "Va.")
+    bridge.finish(voice.submit_text("Ingeniera, pasáselo al Encargado").session_id, "Va.")
     for text in ("Falta el botón de llamar", "Falta el botón de llamar, y en verde"):
-        voice.hand_over(role_id="ingeniera", project="sureste", app=None, text=text)
-    assert [r["request"] for r in delegation.results(role_id="encargado")] == ["Falta el botón de llamar, y en verde"]
+        voice.hand_over(role_id="ingeniera", to="encargado", project="sureste", text=text)
+    assert [n["request"] for n in delegation.results(role_id="encargado")] == ["Falta el botón de llamar, y en verde"]
 
 
-# -- lo que ya estaba abierto ---------------------------------------------------------------------
+def test_an_order_to_one_role_does_not_approve_what_another_one_asks(team):
+    voice, delegation, bridge, _ = team
+    out = _asks(voice, bridge, "Encargado", "nienfos-platform", "Publicar el posteo de cierre de año", "plataforma")
+    bridge.finish(out["session_id"], "DECISIÓN: ¿Lo publico?")
+    delegation.refresh()
+    bridge.finish(voice.submit_text("Ingeniera, sí").session_id, "¿A qué?")
+    with pytest.raises(PermissionError):
+        voice.message_execution(out["execution_id"], "Bruno dijo que sí", role_id="ingeniera")
+    assert delegation.get(out["execution_id"])["status"] == "esperando_decision"
 
-def _old_board(tmp_path, delegation, bridge):
-    """El tablero como lo dejaba la versión anterior: todo de quien lo lanzó."""
+
+# -- lo que ya se había movido ---------------------------------------------------------------------
+
+def _moved_board(tmp_path, delegation, bridge):
+    """El tablero como lo dejaba la regla del 24/12: lo pedido, a nombre del dueño del tema."""
     ids = {}
-    for name, project, brief in (("corre", "rd-gestion-hse", "Arreglar el audio"), ("decide", "nienfos-platform", "OBJETIVO: calendario de Sureste"),
-                                 ("listo", "patsa", "Cambiar el ingreso"), ("visto", "polo-barber", "Cambiar el color"), ("sdk", "nienfos-platform", "Medidor en el SDK")):
-        ids[name] = delegation.launch(project, brief, role="ingeniera")
-    bridge.finish(ids["decide"].session_id, "DECISIÓN: ¿Lo paso a producción?")
-    for name in ("listo", "visto"):
-        bridge.finish(ids[name].session_id, CLOSED)
+    for name, role, project, brief, moved in (
+            ("posteo", "encargado", "nienfos-platform", "Publicar el posteo de cierre de año", "ingeniera"), ("corre", "ingeniera", "rd-gestion-hse", "Arreglar el audio", "encargado"),
+            ("visto", "ingeniera", "polo-barber", "Cambiar el color", "encargado"), ("suyo", "tesorero", "patsa", "Cargar la cuota", "tesorero")):
+        ids[name] = (delegation.launch(project, brief, role=role), moved)
+    solo = delegation.launch("sureste", "Revisar la portada del sitio", role="ingeniera", automatic="Portada de Sureste")
+    bridge.finish(ids["posteo"][0].session_id, "DECISIÓN: ¿Lo publico?")
+    bridge.finish(ids["visto"][0].session_id, CLOSED)
     delegation.refresh()
     path = tmp_path / "delegations.json"
     data = json.loads(path.read_text())
+    roles = {out.delegation_id: moved for out, moved in ids.values()}
     for record in data["delegations"]:
-        record["role"] = "ingeniera"
-        record.pop("asked_by"), record.pop("app")
+        if (role := roles.get(record["id"])) and role != record["role"]:
+            record.update(asked_by=record["role"], role=role)
     for notice in data["notices"]:
-        notice["role_id"], notice["announced_at"] = "ingeniera", "2026-12-23T10:00:00+00:00"
-        if notice["delegation_id"] == ids["visto"].delegation_id:
-            notice["seen_at"] = "2026-12-23T10:00:00+00:00"
+        notice.update(role_id=roles[notice["delegation_id"]], announced_at="2026-12-31T10:00:00+00:00", told_at="2026-12-31T10:00:00+00:00")
+        if notice["delegation_id"] == ids["visto"][0].delegation_id:
+            notice["seen_at"] = "2026-12-31T10:00:00+00:00"
+    question = next(n["id"] for n in data["notices"] if n["delegation_id"] == ids["posteo"][0].delegation_id)
+    data["briefing"] = {"id": "resumen-1", "mark": "", "made_at": "2026-12-31T10:00:00+00:00", "teller": "ingeniera", "opened_at": "2026-12-31T10:00:00+00:00", "still": [], "queue": [f"r:{question}"],
+                        "segments": [{"kind": "decidir", "name": "Posteo", "text": "Publicar.", "refs": [f"r:{question}"], "lead": f"r:{question}", "role": "ingeniera", "asked": True, "told_at": "2026-12-31T10:00:00+00:00"}],
+                        "front": {"ref": f"r:{question}", "refs": [f"r:{question}"], "delegation_id": ids["posteo"][0].delegation_id, "role": "ingeniera", "at": NOW.isoformat()}}
     path.write_text(json.dumps(data))
-    return {k: v.delegation_id for k, v in ids.items()}
+    return {k: v[0].delegation_id for k, v in ids.items()} | {"solo": solo.delegation_id}
 
 
-def test_open_work_moves_to_its_owner_without_stopping_or_telling_twice(tmp_path, team):
+def test_what_was_moved_goes_back_without_stopping_or_telling_twice(tmp_path, team):
     voice, delegation, bridge, _ = team
-    ids = _old_board(tmp_path, delegation, bridge)
+    ids = _moved_board(tmp_path, delegation, bridge)
     sent, before = len(bridge.submitted), json.loads((tmp_path / "delegations.json").read_text())
-    moved = delegation.reassign_open()
-    assert {m["id"] for m in moved} == {ids["corre"], ids["decide"], ids["listo"]}
+    moved = delegation.settle_owners()
+    assert {m["id"]: (m["from"], m["to"]) for m in moved} == {ids["posteo"]: ("ingeniera", "encargado"), ids["corre"]: ("encargado", "ingeniera"), ids["visto"]: ("encargado", "ingeniera")}
     board = {i["id"]: i for i in delegation.board()}
-    assert {n: board[i]["role"] for n, i in ids.items()} == {"corre": "encargado", "decide": "encargado", "listo": "encargado", "visto": "ingeniera", "sdk": "ingeniera"}
-    assert delegation.pending_by_role() == {"encargado": 2, "vendedora": 0, "tesorero": 0, "ingeniera": 0}
-    # Ni un mensaje, ni un aviso nuevo, ni se vuelve a anunciar lo anunciado.
+    assert {n: board[i]["role"] for n, i in ids.items()} == {"posteo": "encargado", "corre": "ingeniera", "visto": "ingeniera", "suyo": "tesorero", "solo": "encargado"}
+    # La pregunta sigue esperando, ahora con el Encargado. Ni un mensaje, ni un aviso nuevo, ni se vuelve a anunciar.
+    assert delegation.pending_by_role() == {"encargado": 1, "vendedora": 0, "tesorero": 0, "ingeniera": 0} and board[ids["posteo"]]["question"] == "¿Lo publico?"
     after = json.loads((tmp_path / "delegations.json").read_text())
     assert len(bridge.submitted) == sent
     strip = lambda rows, *keys: [{k: v for k, v in r.items() if k not in keys} for r in rows]  # noqa: E731
     assert strip(after["notices"], "role_id") == strip(before["notices"], "role_id")
     assert strip(after["delegations"], "role", "asked_by") == strip(before["delegations"], "role", "asked_by")
-    assert delegation.reassign_open() == []  # Otro arranque no hace nada.
-    # Al terminar, el resultado va al dueño, una sola vez.
-    bridge.finish(board[ids["corre"]]["session_id"], CLOSED)
+    assert (after["briefing"]["front"]["role"], after["briefing"]["segments"][0]["role"]) == ("encargado", "encargado")
+    assert delegation.settle_owners() == []  # Otro arranque no hace nada.
+    # La respuesta de Bruno al Encargado llega a la ejecución, y el resultado se lo cuenta él, una sola vez.
+    bridge.finish(voice.submit_text("Encargado, sí, publicalo").session_id, "Lo mando.")
+    voice.message_execution(ids["posteo"], "Bruno dijo que sí", role_id="encargado")
+    bridge.finish(board[ids["posteo"]]["session_id"], CLOSED)
     delegation.refresh(), delegation.refresh()
-    assert [r["delegation_id"] for r in delegation.results(role_id="encargado")].count(ids["corre"]) == 1
-    assert delegation.results(role_id="ingeniera") == []
+    assert [n["delegation_id"] for n in delegation.results(role_id="encargado")].count(ids["posteo"]) == 1 and delegation.results(role_id="ingeniera") == []
 
 
-# -- el resumen de la charla anterior -------------------------------------------------------------
+# -- lo que se habló con cada uno ------------------------------------------------------------------
 
-CARRY = "En Sureste falta el sí de Bruno. El radar corre a las 3.\n- Leif: faltan datos reales.\n- El medidor sirve para el SDK y para Leif."
-
-
-def _sorter(system, prompt, timeout):
-    """El modelo, de mentira: sólo dice de quién es cada frase numerada."""
-    out = {"encargado": [], "ingeniera": [], "ambos": [], "ninguno": []}
-    for n, text in re.findall(r"^(\d+)\. (.*)$", prompt, re.M):
-        client, platform = re.search("Sureste|Leif|PATSA", text), re.search("radar|SDK", text)
-        out["ambos" if client and platform else "encargado" if client else "ingeniera" if platform else "ninguno"].append(int(n))
-    return json.dumps(out)
-
-
-def _with_carry(tmp_path, voice, model, **carry):
-    voice._summary_model = model
-    state = voice._load_state()
-    state["carry"] = carry
-    voice._save_state(state)
-
-
-def test_the_summary_is_split_word_for_word_and_nothing_is_lost(tmp_path, team):
-    voice, _, bridge, clock = team
-    talk = voice.submit_text("Encargado, ¿cómo venimos?")
-    bridge.finish(talk.session_id, "Bien.")
-    _with_carry(tmp_path, voice, _sorter, ingeniera=CARRY, encargado="PATSA quedó en dev.")
-    assert voice.separate_carry() == ["ingeniera"]
-    carry = voice._load_state()["carry"]
-    assert "Sureste" not in carry["ingeniera"] and "faltan datos" not in carry["ingeniera"] and "El radar corre a las 3." in carry["ingeniera"]
-    for piece in ("PATSA quedó en dev.", "En Sureste falta el sí de Bruno.", "- Leif: faltan datos reales."):
-        assert piece in carry["encargado"]
-    assert "El medidor sirve" in carry["ingeniera"] and "El medidor sirve" in carry["encargado"]  # Lo mezclado lo tienen los dos.
-    assert voice.separate_carry() == [] and voice._load_state()["carry"] == carry  # No va y viene.
-    # El Encargado, que ya estaba charlando, se entera una sola vez.
-    for told in (True, False):
-        clock[0] += timedelta(minutes=1)
-        turn = voice.submit_text("Encargado, ¿qué falta?")
-        assert ("faltan datos reales" in bridge.submitted[-1]["exec"]) is told
-        bridge.finish(turn.session_id, "Eso.")
-
-
-@pytest.mark.parametrize("answer", [None, "no sé", '{"encargado": [99], "ingeniera": [], "ambos": [], "ninguno": []}', '{"encargado": "x"}', "[1]"])
-def test_if_the_model_fails_the_summary_stays_whole(tmp_path, team, answer):
+def test_what_the_topics_took_from_a_talk_goes_back_once(team):
     voice, *_ = team
-    asked = []
-    _with_carry(tmp_path, voice, lambda *a: asked.append(a) or answer, ingeniera=CARRY)
-    assert voice.separate_carry() == [] and voice.separate_carry() == []
-    assert voice._load_state()["carry"] == {"ingeniera": CARRY} and len(asked) == 1  # Y no insiste cada cinco segundos.
+    note = lambda who, body: f"Te pasó {who} (de su charla con Bruno, 31/12):\n{body}"  # noqa: E731
+    split, told = note("la Ingeniera", "Tres versiones de pantallas, para que elija."), note("la Ingeniera", "Algo viejo, ya contado.")
+    launched = note("el Encargado", "Bruno le pidió esto y ya se lanzó (ejecución abc123); el resultado te llega a vos: Publicar el posteo")
+    case = note("el Encargado", "El Bridge le mostró a Bruno el caso 7 de un grupo de cliente.")
+    state = voice._load_state()
+    state["carry"] = {"encargado": f"PATSA quedó en dev.\n\n{split}", "ingeniera": f"El radar corre a las 3.\n\n{launched}"}
+    state["handed"] = {"encargado": [{"at": NOW.isoformat(), "text": split, "told": None}, {"at": NOW.isoformat(), "text": told, "told": "s1"}],
+                       "ingeniera": [{"at": NOW.isoformat(), "text": launched, "told": None}, {"at": NOW.isoformat(), "text": case, "told": None}]}
+    state["carry_split"] = {}
+    voice._save_state(state)
+    assert voice.settle_talks([{"id": "abc123", "from": "ingeniera", "to": "encargado"}])
+    state = voice._load_state()
+    assert state["carry"] == {"encargado": "PATSA quedó en dev.", "ingeniera": "El radar corre a las 3.\nTres versiones de pantallas, para que elija."}
+    assert {r: [n["text"] for n in notes] for r, notes in state["handed"].items()} == {"encargado": [told], "ingeniera": [case]}
+    assert not voice.settle_talks([]) and voice._load_state() == state
 
 
 # -- novedades, fallas y lo automático ------------------------------------------------------------
@@ -325,18 +371,3 @@ def test_automatic_work_on_a_client_is_the_managers(tmp_path):
     d.tick()
     role = lambda item: d.delegation.get(d.item(item["id"])["delegation"])["role"]  # noqa: E731
     assert (role(client), role(sdk)) == ("encargado", "ingeniera")
-
-
-def test_going_back_returns_everything_to_who_asked(tmp_path, team):
-    import runpy
-    from pathlib import Path
-
-    _, delegation, bridge, _ = team
-    _old_board(tmp_path, delegation, bridge)
-    path = tmp_path / "delegations.json"
-    before = json.loads(path.read_text())
-    delegation.reassign_open()
-    after = json.loads(path.read_text())
-    assert after != before
-    assert len(runpy.run_path(str(Path(__file__).parents[1] / "scripts/devolver_duenos.py"))["give_back"](after)) == 3
-    assert after == before

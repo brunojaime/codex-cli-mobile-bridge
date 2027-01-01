@@ -116,9 +116,9 @@ def test_one_notice_one_summary_in_order_and_without_repeating(day):
     turn = day.says("sí")
     text = day.view(turn)["spoken_text"]
     assert text == (
-        "Necesito una decisión tuya. Lo que me pediste de la concesionaria está listo y falta tu sí para que lo usen de verdad. "
-        "Para mirar cuando puedas. Hay una demo para leer productos con la cámara del celular, lista para que la pruebes. "
-        "Lo demás ya pasó y no te pide nada. La computadora quedó revisada y las novedades de tecnología, evaluadas. ¿Lo vemos?")
+        "Necesito una decisión tuya. Del Encargado: Lo que me pediste de la concesionaria está listo y falta tu sí para que lo usen de verdad. "
+        "Para mirar cuando puedas. De la Ingeniera: Hay una demo para leer productos con la cámara del celular, lista para que la pruebes. "
+        "Lo demás ya pasó y no te pide nada. De la Ingeniera: La computadora quedó revisada y las novedades de tecnología, evaluadas. ¿Lo vemos?")
     assert day.view(turn)["options"] == ["Sí, veamos eso", "Después"] and day.view(turn)["track_heard"]
     assert len(day.asked) == 1  # Una llamada al modelo por resumen, no una por tarea.
     day.listen(turn)
@@ -270,7 +270,7 @@ def test_two_decisions_and_a_loose_yes_approves_nothing(tmp_path):
     day.bridge.finish(yes.session_id, "Mandado.")
     # Resuelta la primera, ofrece la otra: una sola vez y con su dueño.
     step = day.poll()
-    assert step["speech"].startswith("Queda otra decisión: ") and step["speech"].endswith("¿La vemos?")
+    assert step["speech"].startswith("Queda otra decisión, de la Ingeniera: ") and step["speech"].endswith("¿La vemos?")
     day.shown(step)
     assert day.poll() is None
     follow = day.says("sí")
@@ -338,7 +338,7 @@ def test_what_arrives_while_talking_goes_to_the_next_one(day):
     text = day.view(day.says("sí"))["spoken_text"]
     assert "panadería" in text and "cámara del celular" not in text
     # Lo que sigue esperando su decisión se recuerda en media frase, sin contarlo de nuevo.
-    assert "Sigue esperando tu decisión lo que ya te conté: Publicar la concesionaria." in text
+    assert "Sigue esperando tu decisión lo que ya te conté. Del Encargado: Publicar la concesionaria." in text
 
 
 def test_going_deeper_goes_to_the_owner_and_he_already_knows(day):
@@ -490,3 +490,58 @@ def test_dropping_what_was_already_told_keeps_the_text_to_copy_of_the_rest(tmp_p
     assert "Llegó un correo" not in notice["content"] and "otro texto" not in notice["content"]
     assert notice["content"] == f"- Está la lista de diciembre\n\nPara copiar:\n```\n{text}\n```"
     assert text in notice["marked"]
+
+
+# -- de quién es cada cosa (docs/duenos.md) ---------------------------------------------------------
+
+def _money_day(tmp_path, **more):
+    """El cruce del 31/12: algo que pidió al Tesorero termina junto con trabajos automáticos, y Bruno venía hablando con el Encargado."""
+    day = Day(tmp_path, **more)
+    day.task("Hacer la ronda nocturna", f"Bien.\nPARA BRUNO: La ronda terminó bien.{DONE}")
+    day.bridge.finish(day.says("Encargado, ¿cómo venimos?").session_id, "Bien.")
+    day.task("Cargar los retiros de los socios", f"Listo.\nPARA BRUNO: Los retiros de los socios ya están cargados.{DONE}", role="tesorero", asked=True)
+    return day
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_what_he_asked_the_treasurer_is_told_by_the_treasurer(tmp_path, ready):
+    day = _money_day(tmp_path)
+    notice = day.poll()
+    assert notice["role_id"] == "tesorero"
+    if not ready:  # Abre el aviso antes de que el modelo termine de redactar.
+        day.briefing.prepared = lambda: False
+    day.delegation.ack_notice(notice["id"])
+    turn = day.voice.open_result(notice["id"], via="semi")
+    text = day.view(turn)["spoken_text"]
+    assert turn.role.id == "tesorero" and "Del Tesorero: " in text and "De la Ingeniera: " in text
+
+
+def test_the_general_summary_says_whose_each_thing_is_and_the_owner_answers(tmp_path):
+    day = _money_day(tmp_path, mode="manual")
+    told = day.says("contame las novedades", forced_role_id="encargado")
+    text = day.view(told)["spoken_text"]
+    assert told.role.id == "encargado" and "Del Tesorero: Cargar los retiros de los socios" in text and "De la Ingeniera: " in text
+    day.listen(told)
+    # Aunque en el medio hablen de otra cosa, preguntar por eso lo contesta el Tesorero.
+    day.bridge.finish(day.says("anotá que mañana no trabajo", forced_role_id="encargado").session_id, "Anotado.")
+    assert day.says("¿y lo de los retiros de los socios?", forced_role_id="encargado").role.id == "tesorero"
+    # Nombrarlo mal, dar una orden u otra pregunta sigue con quien estaba.
+    for said in ("¿cómo viene la semana?", "mandá los retiros de los socios por correo", "contame de los turnos de mañana"):
+        assert day.says(said, forced_role_id="encargado").role.id == "encargado"
+
+
+def test_the_model_cannot_mix_two_roles_in_one_topic(tmp_path):
+    day = _money_day(tmp_path)
+    day.themes = lambda rows: {"temas": [{"tipo": "mirar", "ids": [r["id"] for r in rows], "nombre": "Todo junto", "texto": "Quedó todo."}], "paso": []}
+    notice = day.poll()
+    day.shown(notice)
+    text = day.view(day.voice.open_result(notice["id"], via="semi"))["spoken_text"]
+    assert "Quedó todo" not in text and "Del Tesorero: Cargar los retiros" in text and "De la Ingeniera: Hacer la ronda" in text
+
+
+def test_things_told_together_keep_their_own_name(tmp_path):
+    day = Day(tmp_path)
+    for n in ("uno", "dos"):
+        day.task(f"Revisar el paquete {n}", f"PARA BRUNO: El paquete {n} quedó revisado.{DONE}")
+    day.listen(day.says("contame las novedades"))
+    assert sorted(r["title"] for r in day.delegation.results(told=True)) == ["Revisar el paquete dos", "Revisar el paquete uno"]

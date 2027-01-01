@@ -8298,7 +8298,8 @@ def _voice_mode_service(container: AppContainer) -> VoiceModeService:
         _start_voice_rotation_loop(service)
         if delegation is not None:
             try:
-                moved = delegation.reassign_open()
+                moved = delegation.settle_owners()
+                service.settle_talks(moved)
             except Exception:
                 logging.getLogger(__name__).exception("no pude repartir lo abierto")
             else:
@@ -8364,10 +8365,6 @@ def _start_voice_delegation_loop(
                 service.compact_pending_sessions()
             except Exception:
                 logging.getLogger(__name__).exception("voice session compaction failed")
-            try:
-                service.separate_carry()
-            except Exception:
-                logging.getLogger(__name__).exception("voice carry split failed")
 
     Thread(target=loop, name="voice-delegations", daemon=True).start()
 
@@ -10099,13 +10096,14 @@ async def post_voice_handoff(
     payload: VoiceHandoffRequest,
     container: AppContainer = Depends(get_container),
 ) -> dict:
-    """Bruno told a role about something another role owns: it gets the talk. Never launches anything."""
+    """Bruno said «pasáselo a…»: the other role gets the execution, or the talk if nothing was launched. Never launches anything."""
     service = _voice_mode_service(container)
     if payload.role not in VOICE_DELEGATION_ROLES:
         raise HTTPException(status_code=422, detail="Rol desconocido.")
     try:
         return await run_in_threadpool(
-            lambda: service.hand_over(role_id=payload.role, project=payload.project, app=payload.app, text=payload.text)
+            lambda: service.hand_over(
+                role_id=payload.role, to=payload.to, execution=payload.execution, project=payload.project, app=payload.app, text=payload.text)
         )
     except (PermissionError, ValueError) as exc:
         raise _execution_errors(exc) from exc

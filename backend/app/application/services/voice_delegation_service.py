@@ -17,8 +17,9 @@ pedido más la charla textual de la que salió, y guarda un *pin* en el tablero.
   docs/resumen.md), que se cuenta según el modo de avisos que elige Bruno:
   automático (lo cuenta), semiautomático (pregunta «¿te cuento?») o manual (sólo
   la lista de pendientes). Una decisión sigue pendiente hasta que se resuelve.
-- Cada ejecución es del dueño del tema (``topic_owner.py``), aunque la haya
-  pedido otro rol: abrir un resultado lo lleva a la sesión de ese dueño.
+- Lo que Bruno pide queda con el rol a quien se lo pidió, sea del proyecto que
+  sea: avance, preguntas y resultado. Sólo cambia si él lo dice («pasáselo a…»,
+  ``pass_to``). Lo que sale solo se reparte por tema (``topic_owner.py``).
 """
 from __future__ import annotations
 
@@ -39,7 +40,7 @@ from uuid import uuid4
 from backend.app.novelties.dates import ART
 from backend.app.novelties.model import FACTS
 from backend.app.application.services.execution_space import Placement, Rejected, Unsure
-from backend.app.application.services.voice_briefing import Briefing, is_briefing
+from backend.app.application.services.voice_briefing import Briefing, is_briefing, own_topic
 from backend.app.domain.entities.codex_options import CodexRunOptions
 from backend.app.domain.topic_owner import MANAGER, Owners
 from backend.app.domain.execution_origin import (
@@ -91,7 +92,7 @@ MAX_REMOTE_KNOWN = 600
 QUESTION_MAX_AGE = timedelta(days=7)
 QUESTION = "question"
 NEWS = "novedad"
-# Lo que un rol le pasa al dueño del tema. La app lo muestra como una novedad.
+# Lo que un rol le pasa a otro porque Bruno lo dijo. La app lo muestra como una novedad.
 HANDOFF = "traspaso"
 _NEWS_ID = re.compile(r" \[[0-9a-f]{24}\]")
 OPENED_RESULT_PREFIX = "Ver resultado de "
@@ -239,6 +240,28 @@ _WORD = re.compile(r"[a-z0-9ñ]+")
 
 def words(text: str) -> list[str]:
     return _WORD.findall(normalize(text))
+
+
+_ROLE_WORD = r"(encargad[oa]|vendedor[a]?|tesorer[oa]|ingenier[oa])"
+_PASS_VERB = r"(?:pas|dej|asign|encarg|deriv|mand|entreg)[ae](?:se)?(?:lo|la|los|las|le|les)?|d[ae](?:se)?(?:lo|la|los|las|le|les)"
+# «Pasáselo al Tesorero», «pasale lo del posteo al Encargado», «que lo siga la Ingeniera», «que la Ingeniera se ocupe».
+_PASS = (
+    re.compile(rf"\b(?:{_PASS_VERB})\b(?: \w+){{0,8}}? (?:al|a la|a el) {_ROLE_WORD}\b"),
+    re.compile(rf"\bque (?:(?:lo|la|los|las|eso|esto|se) )*(?:siga|haga|vea|tenga|cuente|agarre|lleve|maneje|encargue|ocupe|quede)(?: \w+){{0,5}}? (?:el|la) {_ROLE_WORD}\b"),
+    re.compile(rf"\bque (?:el|la) {_ROLE_WORD} (?:(?:lo|la|los|las|se) )*(?:siga|haga|vea|tenga|cuente|agarre|lleve|maneje|encargue|ocupe|quede)\b"),
+)
+_PASS_SOMEONE = re.compile(r"\b(?:pasa|deja|asigna|encarga|deriva|da)sel[oa]s?\b")
+
+
+def passes_to(text: str) -> str | None:
+    """A qué rol dice Bruno que le pasen algo. ``""``: que lo pasen, sin nombrar a quién. ``None``: no lo dijo."""
+    n = " ".join(words(text))
+    if not n or "?" in (text or ""):
+        return None
+    asking = bool(_QUESTION_START.search(n))  # «Que lo siga la Ingeniera» también empieza con «que», y no pregunta.
+    if (found := next((m for p in (_PASS[1:] if asking else _PASS) if (m := p.search(n))), None)) is not None:
+        return next(role for role in ROLE_NAMES if role[:7] == found.group(1)[:7])
+    return "" if not asking and _PASS_SOMEONE.search(n) else None
 
 
 def project_display_name(name: str) -> str:
@@ -982,7 +1005,7 @@ class DelegationService:
         ``guarded``: el servidor le frena producción, terceros y plata.
         ``key``: qué orden es. Con la misma llave no sale dos veces, aunque quien la manda no se haya enterado de que salió.
         ``host``: en qué otra máquina, si es automática (la que devolvió ``elsewhere``). Si esa máquina no la toma, vuelve al regulador.
-        ``role`` es quien la pide; queda a nombre del dueño del tema (``app``: el cliente, el enlatado o «plataforma», si se sabe)."""
+        ``role`` es a quien se la pidió Bruno, y queda suya. Sólo lo automático se reparte por tema (``app``: el cliente, el enlatado o «plataforma»)."""
         brief = (brief or "").strip()
         if len(brief) < 10:
             raise ValueError("El pedido de la ejecución está vacío: armalo con todo lo acordado.")
@@ -992,7 +1015,7 @@ class DelegationService:
             raise ValueError(f"No encuentro el proyecto «{project_name}».")
         asker = role if role in ROLE_NAMES else DEFAULT_ROLE
         app = " ".join((app or "").split())[:60] or None
-        role = self.owners.owner(asker, folder=project.name, app=app, text=automatic or brief)
+        role = self.owners.owner(asker, folder=project.name, app=app, text=automatic) if automatic else asker
         kind = "platform" if directory.is_platform(project) else "project"
         lines = [line for line in (transcript or []) if line.strip()]
         title = clean_request_title(automatic or brief)
@@ -1630,48 +1653,77 @@ class DelegationService:
             return dict(saved)
 
     # -- de quién es ------------------------------------------------------------------
-    def _give(self, record: dict) -> bool:
-        """Lo pasa al dueño de su tema. ``asked_by`` guarda de quién era: sirve para volver atrás."""
+    def _own(self, record: dict) -> str:
+        """De quién tiene que ser. Lo que pidió Bruno, de quien lo recibió; lo que salió solo, del dueño de su tema. Lo que él pasó no se mueve."""
         role = record.get("role") or DEFAULT_ROLE
-        owner = self.owners.owner(role, folder=record.get("project"), app=record.get("app"), text=record.get("request"))
-        if owner == role:
-            return False
-        record["role"] = owner
-        record["asked_by"] = record.get("asked_by") or role
-        return True
+        if record.get("passed") or record.get("automatic") and record.get("asked_by_bruno"):
+            return role
+        if not record.get("automatic"):
+            return record.get("asked_by") if record.get("asked_by") in ROLE_NAMES else role
+        return self.owners.owner(role, folder=record.get("project"), app=record.get("app"), text=record.get("request"))
 
-    def reassign_open(self) -> list[dict]:
-        """Lo que sigue abierto (corre, espera a Bruno, espera un hecho o tiene un resultado sin ver) pasa a su dueño.
+    def _give(self, data: dict, record: dict, owner: str, *, passed: bool = False) -> dict | None:
+        """Lo deja a nombre de ``owner``, con todo lo suyo. No toca su chat, no crea avisos ni vuelve a contar los que hay."""
+        before = record.get("role") or DEFAULT_ROLE
+        if owner == before:
+            return None
+        first = record.get("asked_by") or before  # A quién se lo pidió, si ya no es suyo.
+        record.update(role=owner, asked_by=first if first != owner else None)
+        if passed:
+            record["passed"] = {"from": before, "at": _iso(self._now())}
+        refs = set()
+        for notice in data["notices"]:
+            if notice.get("delegation_id") == record["id"]:
+                notice["role_id"] = owner
+                refs.add(f"r:{notice['id']}")
+        self.briefing.give(data, record["id"], refs, owner)
+        return {"id": record["id"], "project_name": record["project_name"], "session_id": record["session_id"],
+                "from": before, "to": owner, "remote": bool(record.get("origin_host"))}
 
-        Se corre al arrancar. No toca los chats, no crea avisos ni vuelve a anunciar los que hay, y lo ya visto queda como estaba."""
-        moved: list[dict] = []
-        with self._lock:
-            data = self._load()
-            unseen = {n.get("delegation_id") for n in data["notices"] if not n.get("seen_at")}
-            for record in data["delegations"]:
-                if not (record["status"] in {WORKING, WAITING} or record.get("waits_for") or record["id"] in unseen):
-                    continue
-                before = record.get("role") or DEFAULT_ROLE
-                if not self._give(record):
-                    continue
-                for notice in data["notices"]:
-                    if notice.get("delegation_id") == record["id"] and not notice.get("seen_at"):
-                        notice["role_id"] = record["role"]
-                moved.append({"id": record["id"], "project_name": record["project_name"], "session_id": record["session_id"],
-                              "from": before, "to": record["role"], "remote": bool(record.get("origin_host"))})
-            if moved:
-                self._save(data)
+    def _label_chats(self, moved: list[dict]) -> None:
+        """La línea «vía …» de la lista de chats. Un chat de otro equipo no está acá."""
         for item in moved:
-            # La línea «vía …» de la lista de chats. Un chat de otro equipo no está acá.
             if not item["remote"] and hasattr(self._messages, "set_session_origin_role"):
                 try:
                     self._messages.set_session_origin_role(item["session_id"], item["to"])
                 except Exception:  # noqa: BLE001 - es sólo la etiqueta.
                     logging.getLogger(__name__).exception("etiqueta de %s", item["id"])
+
+    def settle_owners(self) -> list[dict]:
+        """Al arrancar: lo que Bruno pidió y se había movido vuelve a quien se lo pidió, y lo automático abierto queda con el dueño de su tema.
+
+        No toca los chats, no crea avisos ni vuelve a anunciar los que hay. Correrlo otra vez no cambia nada."""
+        moved: list[dict] = []
+        with self._lock:
+            data = self._load()
+            unseen = {n.get("delegation_id") for n in data["notices"] if not n.get("seen_at")}
+            for record in data["delegations"]:
+                live = record["status"] in {WORKING, WAITING} or record.get("waits_for") or record["id"] in unseen
+                if record.get("automatic") and not live:
+                    continue  # Lo automático ya visto queda como estaba.
+                if (item := self._give(data, record, self._own(record))) is not None:
+                    moved.append(item)
+            if moved:
+                self._save(data)
+        self._label_chats(moved)
         return moved
 
-    def hand_over(self, *, role: str, project: str | None, app: str | None, text: str, lines: list[str]) -> dict:
-        """Un rol le pasa a su dueño algo que Bruno le habló a él, con la charla. No lanza nada ni vale como orden."""
+    def pass_to(self, delegation_id: str, role: str) -> dict:
+        """Bruno dijo «pasáselo a…»: desde ahora esa ejecución es de ``role``, también después de un reinicio."""
+        with self._lock:
+            data = self._load()
+            record = self._record(data, delegation_id)
+            if record is None:
+                raise ValueError("Esa ejecución ya no está en el tablero.")
+            item = self._give(data, record, role, passed=True)
+            if item is None:
+                raise ValueError(f"Esa ejecución ya es {ROLE_FROM[role]}.")
+            self._save(data)
+        self._label_chats([item])
+        return item | {"request": record["request"], "role": role, "role_name": ROLE_NAMES[role]}
+
+    def hand_over(self, *, role: str, to: str, project: str | None, app: str | None, text: str, lines: list[str]) -> dict:
+        """Bruno dijo que un tema que charlaba con ``role`` lo siga ``to``: le queda pendiente, con la charla. No lanza nada ni vale como orden."""
         text = " ".join((text or "").split())
         if len(text) < 10:
             raise ValueError("Falta «text»: qué quiere Bruno, con lo que ya hablaron.")
@@ -1679,26 +1731,25 @@ class DelegationService:
         found = directory.by_name(project) if project else None
         if project and found is None and normalize(project) not in {"plataforma", "sdk"}:
             raise ValueError(f"No encuentro el proyecto «{project}».")
+        if to == role:
+            raise ValueError("Ese tema ya es tuyo: seguilo vos.")
         app = " ".join((app or "").split())[:60] or None
-        owner = self.owners.owner(role, folder=found.name if found else None, app=app, text=text)
-        if owner == role:
-            raise ValueError("Eso no es de otro rol, o no está claro de quién es: seguilo vos.")
         name = app or (found.display if found and not directory.is_platform(found) else "Un tema que hablaron")
         now = _iso(self._now())
         with self._lock:
             data = self._load()
             for old in data["notices"]:  # Siguió hablando de lo mismo: queda una sola, con lo último.
-                if old.get("kind") == HANDOFF and not old.get("seen_at") and (old.get("handoff_from"), old.get("project_name")) == (role, name):
+                if old.get("kind") == HANDOFF and not old.get("seen_at") and (old.get("handoff_from"), old.get("project_name"), self._role_of(old)) == (role, name, to):
                     self._close_notice(old)
             notice = {
-                "id": "t" + uuid4().hex[:11], "delegation_id": None, "session_id": None, "project_name": name, "role_id": owner, "kind": HANDOFF,
+                "id": "t" + uuid4().hex[:11], "delegation_id": None, "session_id": None, "project_name": name, "role_id": to, "kind": HANDOFF,
                 "handoff_from": role, "done": True, "speech": f"{ROLE_NAMES[role][0].upper()}{ROLE_NAMES[role][1:]} me pasó lo de {name}.",
                 "summary": spoken_excerpt(text), "request": text[:4000], "content": "\n".join(lines)[-RESULT_CONTENT_CHARS:],
                 "created_at": now, "announced_at": None, "seen_at": None, "delivered_at": None,
             }
             data["notices"].append(notice)
             self._save(data)
-        return {"id": notice["id"], "role": owner, "role_name": ROLE_NAMES[owner], "project_name": name}
+        return {"id": notice["id"], "role": to, "role_name": ROLE_NAMES[to], "project_name": name}
 
     # -- ejecuciones de otros equipos ----------------------------------------------
     # Corren y terminan donde se lanzaron. Acá se guarda el pin y el resultado con
@@ -1791,14 +1842,16 @@ class DelegationService:
                         key: item.get(key) for key in (
                             "id", "project", "project_name", "kind", "role", "request",
                             "session_id", "status", "summary", "question", "clients",
-                            "created_at", "updated_at",
+                            "created_at", "updated_at", "automatic", "asked_by", "app",
                         )
                     } | {
                         "workspace_path": "", "origin_session_id": None, "last_job_id": None,
                         "seen_message_id": None, "origin_host": host, "origin_label": label,
                         "remote_updated_at": item["updated_at"],
                     }
-                    self._give(record)
+                    record["role"] = self._own(record)
+                    if record["asked_by"] == record["role"]:
+                        record["asked_by"] = None
                     data["delegations"].append(record)
                     known.append(f"{host}:{item['id']}")
                     continue
@@ -2270,7 +2323,7 @@ class DelegationService:
         return f"{client}: {title}" if client and normalize(client) not in normalize(title) else title
 
     def topic_of(self, notice: dict, record: dict) -> str:
-        return notice.get("topic") or notice.get("title") or (self._title(record) if record.get("session_id") and not record.get("origin_host") else "") \
+        return own_topic(notice) or notice.get("title") or (self._title(record) if record.get("session_id") and not record.get("origin_host") else "") \
             or short_request(clean_request_title(notice.get("request") or ""), 90) or notice.get("project_name") or "un tema"
 
     def _spoken_summary(self, content: str, message_id: str | None = None) -> str:
@@ -2316,7 +2369,7 @@ class DelegationService:
             "request": n.get("request") or "",
             "content": n.get("content") or "",
             # De qué se trata, para mostrar: la carpeta sola no le dice nada.
-            "title": n.get("topic") or n.get("title") or n.get("project_name") or "",
+            "title": own_topic(n) or n.get("title") or n.get("project_name") or "",
             "automatic": bool(n.get("automatic")),
             "told_at": n.get("told_at"),
             "created_at": n.get("created_at"),
